@@ -5,6 +5,6 @@
 - Use `uv` and the existing lockfile for Python development. The native scaffold uses C++17, CUDA, CMake, and Ninja. Run the existing CUDA smoke test with `ctest --test-dir build --output-on-failure` after configuring and building.
 - Local target is an RTX 3080 with 10 GiB VRAM (SM 8.6), a Ryzen 7 5800X, and 30 GiB of reported system RAM. Host CUDA toolkit is 13.1. PyTorch 2.15.0+cu132 uses CUDA 13.2. GPU device files may be hidden in the sandbox.
 - Use only the Unsloth Inkling-2-Mini-UD-Q4_K_M.gguf pinned in src/inference_engine/checkpoint.py. Verify SHA-256 before loading. Preserve weight values, activation and KV precision, and generation semantics. Requantization is out of scope.
-- Establish a stock engine baseline first. Measure end-to-end latency, time to first token, prefill time, per-user decode tokens/s, and end-to-end throughput at concurrency 1.
+- Benchmark at concurrency 1. Record and discard warm-up before timing. Report steady-state decode alongside full-request decode, TTFT, prefill and end-to-end throughput. Reuse the pinned stock-engine baseline when its settings match.
 - Use three natural-stop repetitions of AIME 2026 for decode. Use recorded agentic trajectories for later KV prefix reuse experiments. Record each experiment's configuration, source commit, and results in `experiment_results/`.
 - Keep project and agent instructions concise. Add a dedicated agent or skill file when a recurring workflow needs one.

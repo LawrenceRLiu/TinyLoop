@@ -21,3 +21,38 @@ def test_short_completions_have_no_steady_rate():
         assert row["skipped_decode_steps"] == n - 1
         assert row["steady_decode_tokens"] == 0
         assert row["steady_decode_tok_s"] is None
+
+
+def test_llama_stream_with_buffered_tokens_starts_at_actual_boundary():
+    from types import SimpleNamespace
+
+    engine = bench["ChatEngine"](
+        SimpleNamespace(
+            engine="llama.cpp",
+            model=None,
+            temperature=1,
+            top_p=1,
+            top_k=0,
+            min_p=0,
+            reasoning_effort="medium",
+            steady_after=16,
+        )
+    )
+
+    def events(payload):
+        assert payload["timings_per_token"] and not payload["cache_prompt"]
+        for n, ms in [(1, 0), (15, 450), (19, 550), (25, 700)]:
+            event = {
+                "choices": [{"delta": {"content": "x"}}],
+                "timings": {"prompt_ms": 100, "predicted_n": n, "predicted_ms": ms},
+            }
+            if n == 25:
+                event["usage"] = {"prompt_tokens": 4, "completion_tokens": 25}
+                event["choices"][0]["finish_reason"] = "length"
+            yield event
+
+    engine.events = events
+    row = engine.generate("test", 25, None)
+    assert row["skipped_decode_steps"] == 18
+    assert row["steady_decode_tokens"] == 6
+    assert row["steady_decode_tok_s"] == 40
