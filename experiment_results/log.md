@@ -159,3 +159,23 @@ All smoke runs used AIME 2026 problem 1, a 128-token cap, medium reasoning, gree
 - [Detailed stats](20261128T005308Z-llama.cpp-4044d4c2/stats.json)
 - Mean throughput: 27.21 output tok/s
 - pass@1: 50.0% (2 problems)
+
+## Runtime profiling and reference feasibility
+
+- During stock decode, five one-second `nvidia-smi dmon -s u` samples reported 2–4% SM activity and 1% GPU memory-controller activity. Stock automatic placement reported 0 MiB of GPU model weights. This describes the stock run; it cannot attribute tuned decode time to CPU expert arithmetic.
+- CPU counter collection with `perf stat` failed because the host has `perf_event_paranoid=4`. The first tuned trace instead times synchronous ggml CPU graph calls and marks splits containing routed matrix multiplies (`GGML_OP_MUL_MAT_ID`). Follow up with a CUDA timeline for launches, copies, and synchronization.
+- Transformers 5.24.1 recognizes `inkling2_loop`, but its quantizer registry rejects the published official config’s `modelopt` tag and its GGUF reader does not support `inkling2_loop`. Accelerate’s ordinary mixed GPU/CPU device map stages offloaded weights to the execution device, which differs from running the host experts on the CPU. A reference matching the measured placement needs a packed expert loader and explicit CPU expert execution.
+
+## 20261128T005520Z-llama.cpp-5c3bc375
+
+- Status: completed
+- Source commit: `499f443708af81b56ddd756d69bc4dbd9157c7b5`
+- Engine: llama.cpp · f5e6915c28f10330885fcb9243a93ae98d3115ab
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 2 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: baselines/llama.cpp/build/bin/llama-server -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 18081 --parallel 1 --ctx-size 12288 --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --no-ui --log-verbosity 4
+- Experiment notes: quick-stock-auto-questions-2-3, 3 architectural passes, 544 MiB free VRAM at startup.
+- [Detailed stats](20261128T005520Z-llama.cpp-5c3bc375/stats.json)
+- Mean throughput: 6.23 output tok/s
+- pass@1: 50.0% (2 problems)
