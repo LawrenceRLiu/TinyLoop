@@ -82,10 +82,12 @@ class ChatEngine:
                 reasoning_format="deepseek",
                 top_k=args.top_k,
                 min_p=args.min_p,
+                timings_per_token=args.steady_after > 0,
             )
         first_token = first_answer = last_token = None
         reasoning, answer = [], []
         usage, timings = {}, {}
+        cutoff = (0, 0.0) if args.steady_after == 0 else None
         finish_reason = fingerprint = None
         start = time.perf_counter()
         for event in self.events(payload):
@@ -94,6 +96,11 @@ class ChatEngine:
                 raise RuntimeError(event["error"])
             usage = event.get("usage") or usage
             timings = event.get("timings") or timings
+            if args.engine == "llama.cpp" and cutoff is None and event.get("timings"):
+                # llama.cpp counts the token sampled at the end of prefill.
+                steps = timings["predicted_n"] - 1
+                if steps >= args.steady_after:
+                    cutoff = steps, timings["predicted_ms"]
             fingerprint = event.get("system_fingerprint") or fingerprint
             for choice in event.get("choices", []):
                 finish_reason = choice.get("finish_reason") or finish_reason
@@ -119,7 +126,13 @@ class ChatEngine:
         answer_text = "".join(answer)
         boxed = re.findall(r"\\boxed\s*\{\s*(\d{1,3})\s*\}", answer_text)
         output = json.dumps(["".join(reasoning), answer_text], ensure_ascii=False)
+        if args.engine in ("inkling", "inkling-ggml"):
+            cutoff = timings["skipped_decode_steps"], timings["skipped_decode_ms"]
+        steady = (
+            steady_window(timings, cutoff) if args.engine != "openai-compatible" else {}
+        )
         return {
+            **steady,
             **{
                 k: v
                 for k, v in timings.items()
@@ -179,7 +192,23 @@ class LocalEngine(ChatEngine):
             payload["messages"][0]["content"],
             payload["max_tokens"],
             payload["reasoning_effort"],
+            steady_after=self.args.steady_after,
         )
+
+
+def steady_window(timings, cutoff):
+    steps = max(0, timings["predicted_n"] - 1)
+    skipped, elapsed = cutoff or (steps, timings["predicted_ms"])
+    count = steps - skipped
+    ms = timings["predicted_ms"] - elapsed if count > 0 else 0.0
+    if count < 0 or ms < 0:
+        raise ValueError("Nonmonotonic server decode timing")
+    return {
+        "skipped_decode_steps": skipped,
+        "steady_decode_tokens": count,
+        "steady_decode_ms": ms,
+        "steady_decode_tok_s": 1000 * count / ms if ms > 0 else None,
+    }
 
 
 def distribution(values):
@@ -215,6 +244,10 @@ def summarize(rows, elapsed):
     }
     totals["aggregate_output_tok_s"] = totals["output_tokens"] / elapsed
     totals["requests_s"] = len(rows) / elapsed
+    if "steady_decode_tokens" in rows[0]:
+        tokens = sum(row["steady_decode_tokens"] for row in rows)
+        ms = sum(row["steady_decode_ms"] for row in rows)
+        totals["pooled_steady_decode_tok_s"] = 1000 * tokens / ms if ms else None
     scored = [row["correct"] for row in rows if row["correct"] is not None]
     totals["accuracy"] = statistics.fmean(scored) if scored else None
     return metrics, totals
@@ -365,6 +398,24 @@ def parse_args():
     parser.add_argument("--max-tokens", default=8192, type=int)
     parser.add_argument("--reps", default=3, type=int)
     parser.add_argument(
+        "--warmup-requests",
+        default=1,
+        type=int,
+        help="Discard this many requests before timing the first rep",
+    )
+    parser.add_argument(
+        "--warmup-tokens",
+        default=32,
+        type=int,
+        help="Independent output cap for each discarded request",
+    )
+    parser.add_argument(
+        "--steady-after",
+        default=16,
+        type=int,
+        help="Exclude this many initial decode steps per request from the additional steady-state rate",
+    )
+    parser.add_argument(
         "--limit", type=int, help="Maximum number of problems after skipping the offset"
     )
     parser.add_argument(
@@ -394,6 +445,10 @@ def parse_args():
         help="Self-attention implementation for the custom engine (default flash)",
     )
     args = parser.parse_args()
+    if args.warmup_requests < 0 or args.warmup_tokens < 1 or args.steady_after < 0:
+        parser.error(
+            "Warm-up requests and skipped steps must be nonnegative; warm-up token cap must be positive"
+        )
     if args.engine == "inkling" and args.attention is None:
         args.attention = "flash"
     if args.engine != "inkling" and args.attention is not None:
@@ -479,7 +534,7 @@ def main():
     path = RESULTS / identifier / "stats.json"
     path.parent.mkdir(parents=True)
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
         "id": identifier,
         "started_utc": started.isoformat(),
         "status": "running",
@@ -504,13 +559,31 @@ def main():
             "sha256": sha256_file(dataset_path),
             "requests": len(problems),
         },
+        "warmup": [],
         "reps": [],
     }
 
     save(path, result)
     try:
-        print(f"{identifier} · warm-up", flush=True)
-        engine.generate("What is 2 + 2?", min(32, args.max_tokens), args.seed)
+        for i in range(args.warmup_requests):
+            print(
+                f"{identifier} · discarded warm-up {i + 1}/{args.warmup_requests}",
+                flush=True,
+            )
+            warm = engine.generate("What is 2 + 2?", args.warmup_tokens, args.seed)
+            result["warmup"].append(
+                {
+                    k: warm[k]
+                    for k in (
+                        "output_tokens",
+                        "prefill_ms",
+                        "e2e_ms",
+                        "server_decode_tok_s",
+                        "finish_reason",
+                    )
+                }
+            )
+        save(path, result)
         for rep in range(1, args.reps + 1):
             seed = args.seed + rep - 1 if args.seed is not None else None
             run = {"rep": rep, "seed": seed, "requests": []}
@@ -538,11 +611,17 @@ def main():
         result["mean_metrics"] = mean_across_reps(result["reps"])
         result["mean_totals"] = {
             key: (
-                statistics.fmean(rep["totals"][key] for rep in result["reps"])
-                if value is not None
+                statistics.fmean(available)
+                if (
+                    available := [
+                        rep["totals"][key]
+                        for rep in result["reps"]
+                        if rep["totals"][key] is not None
+                    ]
+                )
                 else None
             )
-            for key, value in result["reps"][0]["totals"].items()
+            for key in result["reps"][0]["totals"]
         }
         print_summary(
             "Mean across repetitions", result["mean_metrics"], result["mean_totals"]

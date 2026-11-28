@@ -208,6 +208,7 @@ def main():
                 "execution": args.execution,
                 "attention": args.attention or "flash",
                 "steps_per_rep": count,
+                "discarded_prefix_decode_steps_per_rep": 4,
                 "nsys": args.nsys,
                 "results": results,
             },

@@ -96,7 +96,7 @@ class Runtime:
                 self.forward.decode(tokens[start:stop], stop == len(tokens))
                 start = stop
 
-    def stream(self, text, max_tokens, effort="medium"):
+    def stream(self, text, max_tokens, effort="medium", *, steady_after=0):
         tokens = self.prompt_tokens(text, effort)
         if not 0 < max_tokens <= 12288 - len(tokens):
             raise ValueError(
@@ -113,6 +113,7 @@ class Runtime:
         finish = "length"
         steps = 0
         decode_s = 0.0
+        skipped_s = 0.0
         for count in range(1, max_tokens + 1):
             token = self.forward.sample()
             if self.forward.is_end(token):
@@ -133,6 +134,8 @@ class Runtime:
                 self.forward.decode([token])
                 decode_s += perf_counter() - before
                 steps += 1
+                if steps <= steady_after:
+                    skipped_s = decode_s
         tail = decoder.decode(b"", final=True)
         if tail and channel:
             yield {"choices": [{"delta": {channel: tail}}]}
@@ -148,6 +151,9 @@ class Runtime:
                 **split_ms,
                 "prompt_ms": (prefilled - start) * 1000,
                 "predicted_ms": decode_s * 1000,
+                "predicted_n": steps + 1,
+                "skipped_decode_steps": min(steps, steady_after),
+                "skipped_decode_ms": skipped_s * 1000,
                 "predicted_per_second": steps / decode_s if steps else None,
             },
         }

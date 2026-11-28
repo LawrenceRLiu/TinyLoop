@@ -146,3 +146,9 @@ For a short, reproducible drift diagnosis use the recorded llama.cpp trace at `e
 uv run --locked python scripts/diagnose_forward.py capture experiment_results/profiling/arithmetic-forward-reference.json /tmp/inkling-activations.npz
 uv run --locked python scripts/diagnose_forward.py compare experiment_results/profiling/arithmetic-forward-reference.json /tmp/inkling-activations.npz
 ```
+
+### Warm-up and steady-state decode
+
+The single-turn harness defaults to one discarded request with an independent 32-token output cap. Configure it with `--warmup-requests` and `--warmup-tokens`. Zero requests is useful for cold-start comparisons. Warm-up timings are saved under `warmup` in `stats.json` and excluded from every repetition, percentile and accuracy calculation. Model load and warm-up are outside the repetition wall clock.
+
+`--steady-after 16` also excludes the first 16 decode steps of every measured request from `steady_decode_tok_s`. The first output token comes from prefill. For llama.cpp the harness subtracts cumulative server timestamps starting at the first reported boundary at or after the cutoff. For the local engines it times synchronized forward calls. Each row records the actual skipped steps, included tokens and milliseconds. A request ending before the cutoff has no steady rate. `pooled_steady_decode_tok_s` divides total included tokens by total included decode time in a repetition. TTFT, full-request decode rate and end-to-end latency retain their usual definitions. Generic OpenAI-compatible servers lack the required step counters. The fixed-token microbenchmark separately discards four decode steps after prefill in every repetition.
