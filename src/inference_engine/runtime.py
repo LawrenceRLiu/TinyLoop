@@ -18,59 +18,98 @@ GRAPH_SCOPES = ("module", "experts")
 DECODE_PATHS = ("torch", "packed", "shared", "attention", "native-moe")
 
 
+def resolve_decode_settings(
+    *,
+    backend="transformers",
+    diagnostic=False,
+    execution=None,
+    attention=None,
+    short_conv=None,
+    rms_norm=None,
+    graph_scope=None,
+    decode_path=None,
+):
+    if attention is not None and (
+        attention not in ATTENTION_MODES or backend != "transformers"
+    ):
+        raise ValueError(f"Unsupported attention {attention} for {backend}")
+    attention = attention or "flash"
+    # Explicit execution modes retain their original ablation settings.
+    optimized = (
+        backend == "transformers"
+        and not diagnostic
+        and attention == "flash"
+        and execution is None
+    )
+    if execution is None:
+        execution = "async-graphs" if optimized else "eager"
+    if execution not in EXECUTION_MODES or (
+        execution != "eager" and backend != "transformers"
+    ):
+        raise ValueError(f"Unsupported execution mode {execution} for {backend}")
+    decode_path = decode_path or ("native-moe" if optimized else "torch")
+    if decode_path not in DECODE_PATHS or (
+        decode_path != "torch"
+        and (backend != "transformers" or diagnostic or attention != "flash")
+    ):
+        raise ValueError(
+            f"Unsupported decode path {decode_path} for {backend} {attention}"
+        )
+    if short_conv is not None and (
+        short_conv not in SHORT_CONV_MODES or backend != "transformers" or diagnostic
+    ):
+        raise ValueError(f"Unsupported short convolution {short_conv} for {backend}")
+    if rms_norm is not None and (
+        rms_norm not in RMS_NORM_MODES or backend != "transformers" or diagnostic
+    ):
+        raise ValueError(f"Unsupported RMSNorm {rms_norm} for {backend}")
+    uses_graphs = execution in ("graphs", "async-graphs")
+    if graph_scope is not None and (
+        graph_scope not in GRAPH_SCOPES or backend != "transformers" or not uses_graphs
+    ):
+        raise ValueError(
+            f"Unsupported graph scope {graph_scope} for {backend} {execution}"
+        )
+    if graph_scope is None and uses_graphs:
+        graph_scope = "experts" if optimized else "module"
+    return {
+        "execution": execution,
+        "attention": attention,
+        "short_conv": short_conv or ("fused" if optimized else "torch"),
+        "rms_norm": rms_norm or ("fused" if optimized else "torch"),
+        "graph_scope": graph_scope,
+        "decode_path": decode_path,
+    }
+
+
 class Runtime:
     def __init__(
         self,
         *,
         backend="transformers",
         diagnostic=False,
-        execution="eager",
+        execution=None,
         attention=None,
         short_conv=None,
         rms_norm=None,
         graph_scope=None,
         decode_path=None,
     ):
-        if attention is not None and (
-            attention not in ATTENTION_MODES or backend != "transformers"
-        ):
-            raise ValueError(f"Unsupported attention {attention} for {backend}")
-        attention = attention or "flash"
-        decode_path = decode_path or "torch"
-        if decode_path not in DECODE_PATHS or (
-            decode_path != "torch"
-            and (backend != "transformers" or diagnostic or attention != "flash")
-        ):
-            raise ValueError(
-                f"Unsupported decode path {decode_path} for {backend} {attention}"
-            )
-        if short_conv is not None and (
-            short_conv not in SHORT_CONV_MODES
-            or backend != "transformers"
-            or diagnostic
-        ):
-            raise ValueError(
-                f"Unsupported short convolution {short_conv} for {backend}"
-            )
+        self.decode_settings = resolve_decode_settings(
+            backend=backend,
+            diagnostic=diagnostic,
+            execution=execution,
+            attention=attention,
+            short_conv=short_conv,
+            rms_norm=rms_norm,
+            graph_scope=graph_scope,
+            decode_path=decode_path,
+        )
+        attention = self.decode_settings["attention"]
+        decode_path = self.decode_settings["decode_path"]
         self.prefill_chunk = (
             64 if backend == "transformers" and attention == "flash" else 512
         )
-        if execution not in EXECUTION_MODES or (
-            execution != "eager" and backend != "transformers"
-        ):
-            raise ValueError(f"Unsupported execution mode {execution} for {backend}")
-        if rms_norm is not None and (
-            rms_norm not in RMS_NORM_MODES or backend != "transformers" or diagnostic
-        ):
-            raise ValueError(f"Unsupported RMSNorm {rms_norm} for {backend}")
-        if graph_scope is not None and (
-            graph_scope not in GRAPH_SCOPES
-            or backend != "transformers"
-            or execution not in ("graphs", "async-graphs")
-        ):
-            raise ValueError(
-                f"Unsupported graph scope {graph_scope} for {backend} {execution}"
-            )
         verify()
         library = ROOT / "build/_inkling.so"
         if not library.is_file():
@@ -89,9 +128,9 @@ class Runtime:
                     decode_path != "torch",
                     decode_path in ("shared", "attention", "native-moe"),
                 ),
-                execution,
+                self.decode_settings["execution"],
                 attention,
-                graph_scope=graph_scope or "module",
+                graph_scope=self.decode_settings["graph_scope"] or "module",
             )
             if decode_path != "torch":
                 from .decode_kv import DecodeKV
@@ -110,11 +149,11 @@ class Runtime:
                 if decode_path == "native-moe":
                     for layer in self.forward.model.model.layers:
                         layer.mlp.experts.enable_native()
-            if short_conv == "fused":
+            if self.decode_settings["short_conv"] == "fused":
                 from .short_convolution import install_short_convolution
 
                 install_short_convolution(self.forward.model, module._short_conv4)
-            if rms_norm == "fused":
+            if self.decode_settings["rms_norm"] == "fused":
                 from .rms_norm import install_rms_norm
 
                 install_rms_norm(self.forward.model, module._rms_norm_2304)

@@ -17,7 +17,7 @@ def main():
     parser.add_argument("prompt")
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--reasoning-effort", default="medium")
-    parser.add_argument("--execution", choices=EXECUTION_MODES, default="eager")
+    parser.add_argument("--execution", choices=EXECUTION_MODES)
     parser.add_argument("--attention", choices=ATTENTION_MODES, default="flash")
     parser.add_argument("--short-conv", choices=SHORT_CONV_MODES)
     parser.add_argument("--rms-norm", choices=RMS_NORM_MODES)

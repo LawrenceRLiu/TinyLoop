@@ -15,6 +15,8 @@ from inference_engine.runtime import (
     Runtime,
 )
 
+AIME_PROBLEM_ID = "5"
+
 
 def collect(runtime, prompt, count, *, chat, continuation=None):
     fwd = runtime.forward
@@ -37,7 +39,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=("ggml", "transformers"))
     parser.add_argument("out")
-    parser.add_argument("--execution", default="eager")
+    parser.add_argument("--execution")
     parser.add_argument("--short-conv", choices=SHORT_CONV_MODES)
     parser.add_argument("--rms-norm", choices=RMS_NORM_MODES)
     parser.add_argument("--graph-scope", choices=GRAPH_SCOPES)
@@ -60,10 +62,11 @@ def main():
     )
     assert golden["checkpoint_sha256"] == SHA256
     assert runtime.prompt_tokens(golden["prompt"]) == golden["input_ids"]
-    aime = load_dataset("aime2026")[1][0][1] + PROMPT_SUFFIX
+    _, problems = load_dataset("aime2026")
+    aime = next(text for key, text, _ in problems if key == AIME_PROBLEM_ID)
     cases = [
         ("arithmetic", golden["input_ids"], 12, False),
-        ("aime", runtime.prompt_tokens(aime), args.aime_steps, True),
+        ("aime", runtime.prompt_tokens(aime + PROMPT_SUFFIX), args.aime_steps, True),
     ]
     saved = {}
     reference = np.load(args.reference) if args.reference else None

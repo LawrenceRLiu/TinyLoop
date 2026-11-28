@@ -40,26 +40,22 @@ uv run --locked inference-engine 'What is 2 + 2?' --max-tokens 128
 uv run --locked python scripts/benchmark_single_turn.py --engine inkling --limit 1 --reps 1 --max-tokens 64
 ```
 
-The CLI and `--engine inkling` use the locked Transformers Inkling2LoopForCausalLM implementation. PyTorch runs the decoder, routing, nonlinearities, loop controllers, cache and sampling. The loader binds its projections to the packed GGUF matrices on their assigned devices. CUDA projections use explicit copies between Torch and ggml device buffers and synchronization. The eager baseline allocates scratch per projection. FP16 key/value tensors persist between decode steps. Short-convolution states use FP32. The customizations live in this repo and import the installed Transformers model.
+The CLI and `--engine inkling` use the locked Transformers Inkling2LoopForCausalLM implementation. PyTorch schedules the decoder and owns sampling. The loader binds the packed GGUF matrices on their assigned devices. The optimized decode path shares Torch buffers with Q8_0 matvecs and GPU routed experts and uses FP16 key/value storage and FP32 short-convolution state.
 
 The custom engine defaults to `--attention flash` for sliding and full token self-attention in prefill and decode. It calls the pinned ggml CUDA Flash Attention kernel on Torch tensors. Transformers' stock Inkling adapter disables Flash Attention because the learned per-query sink needs special handling. Our adapter subtracts the sink from the learned relative bias, applies the attention mask, rounds to FP16 and uses a zero sink in the fused softmax. Prefill uses up to 64 tokens per call. Depth mixing still uses Transformers. Use `--attention eager --execution eager` for the original baseline, or `--attention eager-fp16-mask` to isolate mask rounding.
 
 Use `--engine inkling-ggml` for the in-process libllama reference. Python owns prompt formatting, prefill chunking, KV reset, the single-token decode loop, stream parsing, and termination. The C++ binding calls the pinned libllama forward graph and categorical sampler directly. It uses three loop passes and the placement below. Each process verifies the entire GGUF against SHA-256 `78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae` before loading. The external benchmark adapter verifies the local artifact too. The external server operator must launch the recorded file.
 
-Both the CLI and the benchmark accept `--execution eager|async|graphs|async-graphs` for the Transformers engine. The default execution mode uses eager dispatch. For single-token GPU projections, `async` reuses packed workspaces and uses CUDA events between PyTorch and ggml streams. The `graphs` option replays fixed-shape GPU submodules, including loop message gates and routers, using a shared CUDA graph memory pool. The first single-token call captures the graphs, which survive request resets. CPU experts execute synchronously and the KV cache still grows dynamically. Use `async-graphs` to enable both optimizations.
+The default preset is `--attention flash --execution async-graphs --short-conv fused --rms-norm fused --graph-scope experts --decode-path native-moe`. The first single-token call captures fixed-shape Torch submodules and the graphs survive request resets. CPU experts execute synchronously.
 
-Use `--short-conv fused` to run static FP32 four-tap convolutions with a single CUDA launch per call during cached single-token decode. The kernel updates the convolution history in place and applies the residual and output scale. The default `--short-conv torch` runs the Transformers implementation for comparison. Rebuild `_inkling` before using the fused option.
-
-Use `--rms-norm fused` to run one CUDA kernel per supported single-token FP32 weighted RMSNorm using the locked PyTorch reduction order. With graph execution enabled, `--graph-scope experts` also captures the GPU expert activation and output reduction between packed projections. Both flags are independent ablations. The defaults are `--rms-norm torch` and `--graph-scope module`.
-
-Use `--decode-path native-moe` with Flash Attention for the cumulative single-token optimizations. The intermediate settings are `packed` for grouped Q8_0 rows, `shared` for direct Torch buffers in Q8_0 matvecs, and `attention` for in-place FP16 KV writes and fused attention-mask preparation. `native-moe` adds the native GPU experts with fused SiTU and weighted reduction. The default `torch` uses the original forward. These settings leave multi-token prefill and CPU expert computation on their existing paths.
+With no explicit `--execution`, individual flags override the preset. Use `--decode-path torch|packed|shared|attention|native-moe` to compare the original dispatch, grouped Q8_0 rows, shared Q8_0 buffers, in-place FP16 KV with fused mask preparation, and native GPU experts. An explicit execution mode keeps its original ablation defaults for the remaining flags. Use `--execution eager` for the Torch control with Flash Attention, or append `--short-conv fused --rms-norm fused --graph-scope experts` to `--execution async-graphs` for the pre-native control. The `experts` graph scope adds expert activation and reduction graphs on the Torch MoE path. Native experts use their fused kernels.
 
 ```sh
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy --execution async-graphs
 uv run --locked python scripts/profile_decode.py --execution async-graphs
-LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --execution async-graphs --attention flash --component-times
-uv run --locked python scripts/benchmark_single_turn.py --engine inkling --execution async-graphs --limit 1 --reps 1 --max-tokens 64
+LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --component-times
+uv run --locked python scripts/benchmark_single_turn.py --engine inkling --limit 1 --reps 1 --max-tokens 64
 ```
 
 Run the following checks sequentially. Collect the trace while the tuned server below is running, then stop that server to release VRAM before running the two local checks.
@@ -82,7 +78,7 @@ uv run --locked pytest -q --gpu-parity
 uv run --locked pytest -q --strict-llama-parity
 ```
 
-The GPU tests need the built extension, checkpoint and AIME dataset. They use argmax without a seed, repeat requests after cache reset, restart the optimized process and compare all vocabulary logits between eager dispatch and CUDA graphs using the same attention kernel. Cross-engine tests check greedy IDs and full-vocabulary probability differences on 12 arithmetic and 32 AIME positions. A separate check covers the known AIME token-37 near tie, flags any earlier divergence and reports an expected failure until the choice agrees. The strict option makes this reversal a failure and applies the original 0.0002 absolute top-eight log-probability tolerance and currently exposes residual cross-engine disagreement. Standard serving benchmarks continue to use unseeded sampling.
+The GPU tests need the built extension, checkpoint and AIME dataset. They check repeatability after cache reset and across processes, and compare every logit between the default path and the custom Torch control. Cross-engine cases check greedy IDs and full-vocabulary probabilities for 12 arithmetic positions and 37 positions on AIME problem 5. The AIME fixture checks for a minimum two-percentage-point top-two probability margin. The optional strict check applies a 0.0002 absolute top-eight log-probability tolerance and exposes the residual cross-engine numerical differences. Serving benchmarks use unseeded sampling.
 
 ## Run the baseline
 

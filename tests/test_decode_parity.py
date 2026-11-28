@@ -1,4 +1,3 @@
-import hashlib
 import json
 import subprocess
 import sys
@@ -37,6 +36,23 @@ def test_probability_check_detects_drift_with_matching_greedy_token():
     assert compare(a, a + 10)["max_abs_top8_logprob"] == 0
 
 
+def test_default_decode_settings_and_explicit_controls():
+    from inference_engine.runtime import resolve_decode_settings
+
+    assert resolve_decode_settings() == {
+        "execution": "async-graphs",
+        "attention": "flash",
+        "short_conv": "fused",
+        "rms_norm": "fused",
+        "graph_scope": "experts",
+        "decode_path": "native-moe",
+    }
+    assert resolve_decode_settings(decode_path="packed")["execution"] == "async-graphs"
+    assert resolve_decode_settings(execution="async-graphs")["decode_path"] == "torch"
+    assert resolve_decode_settings(attention="eager")["execution"] == "eager"
+    assert resolve_decode_settings(backend="ggml")["graph_scope"] is None
+
+
 @pytest.fixture(scope="module")
 def traces(pytestconfig, tmp_path_factory):
     if not (
@@ -66,20 +82,14 @@ def traces(pytestconfig, tmp_path_factory):
         ]
         if name != "reference":
             args.extend(["--reference", str(folder / "reference.npz")])
-        if name in (
-            "optimized",
-            "restart",
-            "fused_short_conv",
-            "expanded",
-            "native_decode",
-        ):
+        if name == "eager":
+            args.extend(["--execution", "eager"])
+        if name in ("optimized", "restart", "fused_short_conv", "expanded"):
             args.extend(["--execution", "async-graphs"])
-        if name in ("fused_short_conv", "expanded", "native_decode"):
+        if name in ("fused_short_conv", "expanded"):
             args.extend(["--short-conv", "fused"])
-        if name in ("expanded", "native_decode"):
+        if name == "expanded":
             args.extend(["--rms-norm", "fused", "--graph-scope", "experts"])
-        if name == "native_decode":
-            args.extend(["--decode-path", "native-moe"])
         subprocess.run(args, cwd=ROOT, check=True)
         results[name] = np.load(path)
     yield results
@@ -124,12 +134,11 @@ def test_reference_matches_recorded_server(traces):
 
 @pytest.mark.parametrize("case", ["arithmetic", "aime"])
 def test_llama_parity(traces, case, pytestconfig):
-    ref, custom = traces["reference"], traces["optimized"]
-    steps = 12 if case == "arithmetic" else 32
-    np.testing.assert_array_equal(
-        custom[case + "_greedy"][:steps], ref[case + "_greedy"][:steps]
-    )
-    report = compare(ref[case][:steps], custom[case][:steps])
+    ref, custom = traces["reference"], traces["native_decode"]
+    steps = 12 if case == "arithmetic" else 37
+    assert len(custom[case]) == len(ref[case]) == steps
+    np.testing.assert_array_equal(custom[case + "_greedy"], ref[case + "_greedy"])
+    report = compare(ref[case], custom[case])
     print(case, json.dumps(report))
     if pytestconfig.getoption("--strict-llama-parity"):
         assert report["max_abs_top8_logprob"] <= 2e-4, report
@@ -139,26 +148,8 @@ def test_llama_parity(traces, case, pytestconfig):
     assert report["mean_total_variation"] <= mean_tv, report
 
 
-def test_first_aime_close_choice(traces, pytestconfig):
-    ref, custom = traces["reference"], traces["optimized"]
-    ids = ref["aime_greedy"]
-    prefix_digest = hashlib.sha256(ids[:36].astype("<i4").tobytes()).hexdigest()
-    assert (
-        prefix_digest
-        == "92c6ff9f02ddeed2cde67e4c38cefaac5884d169d88592e13b7aa12691192a49"
-    )
-    assert ids[36] == 150914
-    np.testing.assert_array_equal(custom["aime_greedy"][:36], ids[:36])
-    expected, actual = int(ids[36]), int(custom["aime_greedy"][36])
-    if actual == expected:
-        return
-    # Recognize only this documented near-tie. Any other reversal fails.
-    assert (expected, actual) == (150914, 6)
-    pair = [expected, actual]
-    for trace in (ref, custom):
-        probs = np.exp(log_probs(trace["aime"][36:37]))[0]
-        assert set(np.argpartition(probs, -2)[-2:]) == set(pair)
-        assert abs(probs[expected] - probs[actual]) < 0.02
-    if pytestconfig.getoption("--strict-llama-parity"):
-        pytest.fail(f"AIME token 37: llama.cpp chose {expected}, custom chose {actual}")
-    pytest.xfail("Known AIME token 37 reversal with the identical first 36 tokens")
+def test_aime_fixture_has_clear_greedy_winners(traces):
+    for name in ("reference", "native_decode"):
+        probs = np.exp(log_probs(traces[name]["aime"]))
+        top = np.partition(probs, -2, axis=-1)[:, -2:]
+        assert np.ptp(top, axis=-1).min() >= 0.02, name

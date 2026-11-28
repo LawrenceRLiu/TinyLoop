@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from importlib.util import module_from_spec, spec_from_file_location
 
 import pytest
@@ -12,6 +14,11 @@ def test_decode_slots_preserve_chronological_kv(pytestconfig):
     ):
         pytest.skip("CUDA cache test, enable with --gpu-parity")
 
+    # Keep the pytest parent free of CUDA workspaces before the large model runs.
+    subprocess.run([sys.executable, __file__], cwd=ROOT, check=True)
+
+
+def check_kv_slots():
     import torch
     from transformers import Inkling2LoopTextConfig
 
@@ -40,3 +47,7 @@ def test_decode_slots_preserve_chronological_kv(pytestconfig):
                     assert torch.equal(padded[..., : logical.shape[-2], :], logical)
                     assert torch.count_nonzero(padded[..., logical.shape[-2] :, :]) == 0
             static.enabled = True
+
+
+if __name__ == "__main__":
+    check_kv_slots()

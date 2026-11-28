@@ -209,7 +209,7 @@ def main():
         type=Path,
         help="Summarize a CUDA capture using the same trace and warm-up step count",
     )
-    parser.add_argument("--execution", choices=EXECUTION_MODES, default="eager")
+    parser.add_argument("--execution", choices=EXECUTION_MODES)
     parser.add_argument("--attention", choices=ATTENTION_MODES)
     parser.add_argument("--short-conv", choices=SHORT_CONV_MODES)
     parser.add_argument("--rms-norm", choices=RMS_NORM_MODES)
@@ -294,7 +294,8 @@ def main():
     for measure_calls in (
         [False, True]
         if timer
-        and args.execution == "eager"
+        and runtime.decode_settings["execution"] == "eager"
+        and runtime.decode_settings["decode_path"] == "torch"
         and not (args.nsys or profiler or args.component_times)
         else [False]
     ):
@@ -366,22 +367,14 @@ def main():
                 ),
             }
         )
+    settings = runtime.decode_settings.copy()
+    if args.backend == "ggml":
+        settings.update(short_conv=None, rms_norm=None)
     print(
         json.dumps(
             {
                 "backend": args.backend,
-                "execution": args.execution,
-                "decode_path": args.decode_path or "torch",
-                "attention": args.attention or "flash",
-                "short_conv": (args.short_conv or "torch")
-                if args.backend == "transformers"
-                else None,
-                "rms_norm": (args.rms_norm or "torch")
-                if args.backend == "transformers"
-                else None,
-                "graph_scope": (args.graph_scope or "module")
-                if args.execution in ("graphs", "async-graphs")
-                else None,
+                **settings,
                 "steps_per_rep": count,
                 "discarded_prefix_decode_steps_per_rep": len(warmup),
                 "prefill_tokens": len(prompt_ids),

@@ -515,3 +515,21 @@ Nsight records whole graph intervals, which can contain internal gaps. Host sync
 The trace uses Nsight CUDA and NVTX capture, whole-graph tracing, `--nsys --forward-ranges` on both engines, and `--launch-scopes` on custom. The probe enables NVTX with `INKLING_TRACE_CPU_SPLITS=1`. The PNG shows the fifth matched forward. The Perfetto export contains all eight paired forwards, with starts aligned pairwise and all intra-forward durations preserved. [Timeline PNG](profiling/optimized-forward/decode-timeline.png) · [Perfetto trace](profiling/optimized-forward/decode-perfetto.json.gz) · [Timing and profiling details](profiling/optimized-forward/stats.json)
 
 The complete GPU parity suite reported 13 passes and the existing expected failure for the llama.cpp near-tie at AIME token 37. The optimized custom path was bitwise identical to its custom control on all logits and greedy IDs at 12 arithmetic and 37 AIME positions. The standalone KV regression covered prefill, allocation growth, the 1,024-token sliding-window boundary and a return to multi-token updates. The CUDA smoke test passed.
+
+## Default decode preset and replacement parity prompt
+
+The CLI, custom benchmark adapter and unqualified Transformers runtime now select the native decode preset. An explicit execution mode keeps the earlier ablation settings unless flags override them. The parity suite exercises the default without optimization flags and uses an explicit eager control. AIME problem 5 replaces problem 1 in the parity fixture. The engines agreed on all 37 greedy tokens, with minimum top-two probability margins of 4.27 percentage points for llama.cpp and 6.98 for custom. The fixture retains the same probability tolerances and checks for a two-point minimum margin. AIME problem 1 remains the profiling workload. The CUDA KV boundary test runs in its own process so it releases VRAM before the full-checkpoint tests.
+
+The optimized trace was reanalyzed by finding the longest interval between successive routed CPU graph calls for each forward. On this checkpoint and placement, it brackets the GPU-resident loop core. The interval includes the nearby work outside those two CPU graph markers. Figures below average the eight existing traced forwards.
+
+| Between the CPU expert sections | Optimized custom | Tuned llama.cpp |
+| --- | ---: | ---: |
+| Traced span | 70.39 ms | 14.61 ms |
+| Recorded GPU activity within the span | 16.06 ms | 14.34 ms |
+| Direct kernel submissions | 2,246 | 0 |
+| CUDA graph submissions | 280 | 20 |
+| Async CUDA copies submitted | 844 | 4 |
+
+The zero direct submissions for llama.cpp reflect whole-graph tracing. The kernels inside each replay still execute. In the custom engine each visit through the core returns to the Transformers loop for the next operation. ggml launches on a separate stream with CUDA event handoffs. Fixed-shape PyTorch graph modules still stage their inputs and clone outputs for repeated physical layers. The in-place KV write removed concatenation during decode, while full-attention buffers can grow and sliding-window views change offsets. A single capture of the existing forward would encounter synchronous CPU expert work and changing host-side cache metadata. A larger replay can target the GPU-resident interval once the planner uses persistent buffers, position updates and stream dependencies valid across replay. [Aligned timeline](profiling/optimized-forward/decode-timeline.png)
+
+The updated GPU suite passed all 15 tests. The default preserved all 49 tested full-vocabulary logit rows bit for bit against the custom Torch control. The benchmark parser resolved the full native preset by default and retained explicit eager and attention-only ablation settings.
