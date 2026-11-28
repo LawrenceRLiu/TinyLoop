@@ -27,3 +27,27 @@ target_compile_options(cuda_test PRIVATE
 
 enable_testing()
 add_test(NAME cuda_test COMMAND cuda_test)
+
+# Build after the pinned llama.cpp shared libraries (see README).
+option(BUILD_INKLING_ENGINE "Build the packed Inkling Python backend" ON)
+if(BUILD_INKLING_ENGINE)
+    set(LLAMA_ROOT "${CMAKE_SOURCE_DIR}/baselines/llama.cpp")
+    set(LLAMA_LIB "${LLAMA_ROOT}/build/bin")
+    set(Python3_EXECUTABLE "${CMAKE_SOURCE_DIR}/.venv/bin/python")
+    find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter Development.Module)
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -c
+        "import sysconfig; print(sysconfig.get_path('purelib') + '/torch/include')"
+        OUTPUT_VARIABLE TORCH_INCLUDE OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    Python3_add_library(_inkling MODULE csrc/inkling.cpp)
+    set_target_properties(_inkling PROPERTIES CXX_VISIBILITY_PRESET hidden)
+    target_include_directories(_inkling PRIVATE "${TORCH_INCLUDE}" "${LLAMA_ROOT}/include" "${LLAMA_ROOT}/ggml/include")
+    foreach(lib llama ggml ggml-base ggml-cpu)
+        find_library(${lib}_PATH NAMES ${lib} PATHS "${LLAMA_LIB}" NO_DEFAULT_PATH REQUIRED)
+        target_link_libraries(_inkling PRIVATE "${${lib}_PATH}")
+    endforeach()
+
+    add_library(cpu_splits SHARED csrc/cpu_splits.cpp)
+    target_include_directories(cpu_splits PRIVATE "${LLAMA_ROOT}/ggml/include")
+    target_link_options(cpu_splits PRIVATE -Wl,--no-as-needed)
+    target_link_libraries(cpu_splits PRIVATE "${ggml-cpu_PATH}" "${ggml-base_PATH}" ${CMAKE_DL_LIBS})
+endif()

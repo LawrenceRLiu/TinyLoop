@@ -15,6 +15,8 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from inference_engine.checkpoint import CHECKPOINT, IDENTITY, SHA256, verify
+
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "experiment_results"
 AIME = ROOT / "data/aime2026/data/train-00000-of-00001.parquet"
@@ -81,47 +83,33 @@ class ChatEngine:
                 top_k=args.top_k,
                 min_p=args.min_p,
             )
-        request = Request(
-            args.base_url.rstrip("/") + "/chat/completions",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
-        )
         first_token = first_answer = last_token = None
         reasoning, answer = [], []
         usage, timings = {}, {}
         finish_reason = fingerprint = None
-        done = False
         start = time.perf_counter()
-        with urlopen(request, timeout=args.timeout) as response:
-            for line in response:
-                received = time.perf_counter()
-                if not line.startswith(b"data:"):
-                    continue
-                data = line[5:].strip()
-                if data == b"[DONE]":
-                    done = True
-                    break
-                event = json.loads(data)
-                if event.get("error"):
-                    raise RuntimeError(event["error"])
-                usage = event.get("usage") or usage
-                timings = event.get("timings") or timings
-                fingerprint = event.get("system_fingerprint") or fingerprint
-                for choice in event.get("choices", []):
-                    finish_reason = choice.get("finish_reason") or finish_reason
-                    delta = choice.get("delta", {})
-                    thought = delta.get("reasoning_content") or ""
-                    content = delta.get("content") or ""
-                    if thought or content:
-                        if first_token is None:
-                            first_token = received
-                        last_token = received
-                        reasoning.append(thought)
-                        answer.append(content)
-                    if content.strip() and first_answer is None:
-                        first_answer = received
+        for event in self.events(payload):
+            received = time.perf_counter()
+            if event.get("error"):
+                raise RuntimeError(event["error"])
+            usage = event.get("usage") or usage
+            timings = event.get("timings") or timings
+            fingerprint = event.get("system_fingerprint") or fingerprint
+            for choice in event.get("choices", []):
+                finish_reason = choice.get("finish_reason") or finish_reason
+                delta = choice.get("delta", {})
+                thought = delta.get("reasoning_content") or ""
+                content = delta.get("content") or ""
+                if thought or content:
+                    if first_token is None:
+                        first_token = received
+                    last_token = received
+                    reasoning.append(thought)
+                    answer.append(content)
+                if content.strip() and first_answer is None:
+                    first_answer = received
         elapsed = time.perf_counter() - start
-        if not done or finish_reason is None or "completion_tokens" not in usage:
+        if finish_reason is None or "completion_tokens" not in usage:
             raise RuntimeError("Incomplete stream or missing completion usage")
         if args.engine == "llama.cpp" and "prompt_ms" not in timings:
             raise RuntimeError("llama.cpp stream did not supply final prefill timings")
@@ -132,6 +120,11 @@ class ChatEngine:
         boxed = re.findall(r"\\boxed\s*\{\s*(\d{1,3})\s*\}", answer_text)
         output = json.dumps(["".join(reasoning), answer_text], ensure_ascii=False)
         return {
+            **{
+                k: v
+                for k, v in timings.items()
+                if k.startswith(("cpu_expert_split_", "cpu_other_split_"))
+            },
             "ttft_ms": (first_token - start) * 1000
             if first_token is not None
             else None,
@@ -153,6 +146,36 @@ class ChatEngine:
             "output_sha256": hashlib.sha256(output.encode()).hexdigest(),
             "system_fingerprint": fingerprint,
         }
+
+    def events(self, payload):
+        request = Request(
+            self.args.base_url.rstrip("/") + "/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        )
+        with urlopen(request, timeout=self.args.timeout) as response:
+            for line in response:
+                if line.startswith(b"data:"):
+                    data = line[5:].strip()
+                    if data == b"[DONE]":
+                        return
+                    yield json.loads(data)
+        raise RuntimeError("Stream ended before [DONE]")
+
+
+class LocalEngine(ChatEngine):
+    def __init__(self, args):
+        from inference_engine.runtime import Runtime
+
+        super().__init__(args)
+        self.runtime = Runtime()
+
+    def events(self, payload):
+        return self.runtime.stream(
+            payload["messages"][0]["content"],
+            payload["max_tokens"],
+            payload["reasoning_effort"],
+        )
 
 
 def distribution(values):
@@ -300,23 +323,29 @@ def parse_args():
         "--dataset", default="aime2026", help="aime2026 or a JSONL/Parquet path"
     )
     parser.add_argument(
-        "--engine", choices=("llama.cpp", "openai-compatible"), default="llama.cpp"
+        "--engine",
+        choices=("llama.cpp", "openai-compatible", "inkling-ggml"),
+        default="llama.cpp",
     )
     parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
     parser.add_argument("--model", help="Model ID as advertised by the server")
     parser.add_argument(
-        "--checkpoint", required=True, help="Pinned checkpoint identity and revision"
+        "--checkpoint",
+        default=IDENTITY,
+        choices=(IDENTITY,),
+        help="Pinned checkpoint identity and revision",
     )
     parser.add_argument(
-        "--checkpoint-file", type=Path, help="Local artifact to hash before timing"
+        "--checkpoint-file",
+        type=Path,
+        default=CHECKPOINT,
+        help="Local artifact to hash before timing",
     )
     parser.add_argument(
         "--engine-revision",
         help="Server build revision; defaults to the local llama.cpp HEAD",
     )
-    parser.add_argument(
-        "--server-config", required=True, help="Exact server command or configuration"
-    )
+    parser.add_argument("--server-config", help="Exact server command or configuration")
     parser.add_argument(
         "--notes",
         default="Baseline",
@@ -359,6 +388,35 @@ def parse_args():
         )
     if args.offset < 0:
         parser.error("Offset must be nonnegative")
+    if args.engine == "inkling-ggml":
+        if (
+            args.loop_passes,
+            args.temperature,
+            args.top_p,
+            args.top_k,
+            args.min_p,
+            args.seed,
+        ) != (3, 1, 1, 0, 0, None):
+            parser.error(
+                "inkling uses three passes and unseeded checkpoint-recommended sampling"
+            )
+        if (
+            args.checkpoint_file.resolve() != CHECKPOINT
+            or args.server_config
+            or args.model
+            or args.engine_revision
+        ):
+            parser.error(
+                "inkling uses its built-in artifact, revision and placement configuration"
+            )
+        args.engine_revision = (
+            git("rev-parse", "HEAD")
+            + " / libllama "
+            + git("-C", str(ROOT / "baselines/llama.cpp"), "rev-parse", "HEAD")
+        )
+        args.server_config = "in-process packed forward, loop experts + attention on GPU, ctx 12288, batch 512, ubatch 64, threads 8, FP16 KV"
+    elif not args.server_config:
+        parser.error("--server-config is required for external engines")
     if args.engine_revision is None:
         if args.engine != "llama.cpp":
             parser.error("--engine-revision is required for other engines")
@@ -378,6 +436,8 @@ def main():
     problems = problems[args.offset :][: args.limit]
     if not problems:
         raise SystemExit("Dataset selection contains no problems")
+    engine = LocalEngine(args) if args.engine == "inkling-ggml" else ChatEngine(args)
+    digest = SHA256 if args.engine == "inkling-ggml" else verify(args.checkpoint_file)
     started = datetime.now(UTC)
     identifier = f"{started:%Y%m%dT%H%M%SZ}-{args.engine}-{uuid4().hex[:8]}"
     path = RESULTS / identifier / "stats.json"
@@ -395,9 +455,7 @@ def main():
             "checkpoint_file": str(args.checkpoint_file)
             if args.checkpoint_file
             else None,
-            "checkpoint_sha256": sha256_file(args.checkpoint_file)
-            if args.checkpoint_file
-            else None,
+            "checkpoint_sha256": digest,
             "concurrency": 1,
             "prompt_suffix": PROMPT_SUFFIX,
         },
@@ -413,7 +471,6 @@ def main():
         "reps": [],
     }
 
-    engine = ChatEngine(args)
     save(path, result)
     try:
         print(f"{identifier} · warm-up", flush=True)

@@ -1,0 +1,192 @@
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "llama.h"
+
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace py = pybind11;
+using Tokens = std::vector<llama_token>;
+template <typename T, void (*Free)(T *)>
+using Handle = std::unique_ptr<T, decltype(Free)>;
+
+// Diagnostic mode retains copies of one decode token's block-0 intermediates.
+// The two expert weight descriptors refer to immutable, model-owned CPU storage.
+struct BlockTrace {
+    py::dict values;
+    ggml_tensor * gate_up = nullptr;
+    ggml_tensor * down = nullptr;
+
+    static py::array read(ggml_tensor * t) {
+        if (!ggml_is_contiguous(t) || (t->type != GGML_TYPE_I32 && t->type != GGML_TYPE_F32))
+            throw std::runtime_error("Unexpected block trace tensor layout");
+        std::vector<py::ssize_t> shape = {t->ne[2], t->ne[1], t->ne[0]};
+        py::array a(t->type == GGML_TYPE_I32 ? py::dtype::of<int>() : py::dtype::of<float>(), shape);
+        ggml_backend_tensor_get(t, a.mutable_data(), 0, a.nbytes());
+        return a;
+    }
+
+    static bool observe(ggml_tensor * t, bool ask, void * user) {
+        auto & trace = *static_cast<BlockTrace *>(user);
+        std::string name = t->name;
+        const bool routed = t->op == GGML_OP_MUL_MAT_ID && t->ne[2] == 1;
+        std::string weight = routed ? t->src[0]->name : "";
+        const bool gate = weight == "blk.0.ffn_gate_up_exps.weight";
+        const bool down = weight == "blk.0.ffn_down_exps.weight";
+        const bool result = name == "ffn_moe_out-0" && t->ne[1] == 1;
+        if (ask) return gate || down || result;
+        if (gate) {
+            trace.gate_up = t->src[0];
+            trace.values["input"] = read(t->src[1]);
+            trace.values["ids"] = read(t->src[2]);
+        }
+        if (down) trace.down = t->src[0];
+        if (result) trace.values["output"] = read(t);
+        return true;
+    }
+};
+
+class Forward {
+    Handle<llama_model, llama_model_free> model{nullptr, llama_model_free};
+    BlockTrace trace;
+    Handle<llama_context, llama_free> ctx{nullptr, llama_free};
+    Handle<llama_sampler, llama_sampler_free> sampler{nullptr, llama_sampler_free};
+    Handle<llama_batch_ext, llama_batch_ext_free> batch{nullptr, llama_batch_ext_free};
+    const llama_vocab * vocab;
+    size_t used = 0;
+    bool have_logits = false;
+
+public:
+    Forward(const std::string & path, bool diagnostic) {
+        llama_log_set([](ggml_log_level level, const char * msg, void *) {
+            if (level != GGML_LOG_LEVEL_DEBUG) std::fputs(msg, stderr);
+        }, nullptr);
+        ggml_backend_load_all();
+        if (!ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU))
+            throw std::runtime_error("The tuned baseline requires a visible CUDA device");
+        llama_backend_init();
+        static const llama_model_tensor_buft_override placement[] = {
+            {R"(^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps)", ggml_backend_cpu_buffer_type()},
+            {nullptr, nullptr}
+        };
+        auto mp = llama_model_default_params();
+        mp.n_gpu_layers = 99;
+        mp.tensor_buft_overrides = placement;
+        model.reset(llama_model_load_from_file(path.c_str(), mp));
+        if (!model) throw std::runtime_error("Failed to load the pinned GGUF");
+        vocab = llama_model_get_vocab(model.get());
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 12288;
+        cp.n_batch = 512;
+        cp.n_ubatch = 64;
+        cp.n_outputs_max = cp.n_outputs_max_per_seq = cp.n_seq_max = 1;
+        cp.n_threads = cp.n_threads_batch = 8;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k = cp.type_v = GGML_TYPE_F16;
+        cp.op_offload = cp.kv_unified = cp.swa_full = false;
+        if (diagnostic) {
+            cp.cb_eval = BlockTrace::observe;
+            cp.cb_eval_user_data = &trace;
+        }
+        ctx.reset(llama_init_from_model(model.get(), cp));
+        if (!ctx) throw std::runtime_error("Failed to allocate the tuned context");
+        batch.reset(llama_batch_ext_init(ctx.get()));
+        if (!batch) throw std::runtime_error("Failed to allocate token batch");
+        reset();
+    }
+
+    void reset() {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        sampler.reset(llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+        used = 0;
+        have_logits = false;
+    }
+    std::string chat_template() const { return llama_model_chat_template(model.get(), nullptr); }
+    Tokens tokenize(const std::string & s, bool special) const {
+        if (s.size() > INT32_MAX - 4) throw std::invalid_argument("Text too long");
+        Tokens out(s.size() + 4);
+        int n = llama_tokenize(vocab, s.data(), s.size(), out.data(), out.size(), false, special);
+        if (n < 0) throw std::runtime_error("Tokenization failed");
+        out.resize(n);
+        return out;
+    }
+    void decode(const Tokens & tokens, bool want_logits) {
+        if (tokens.empty() || tokens.size() > 512 || used + tokens.size() > llama_n_ctx(ctx.get()))
+            throw std::invalid_argument("Invalid decode batch or context overflow");
+        for (auto token : tokens)
+            if (token < 0 || token >= llama_vocab_n_tokens(vocab)) throw std::invalid_argument("Invalid token");
+        llama_batch_ext_clear(batch.get());
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            int idx = llama_batch_ext_add_token(batch.get(), 0, tokens[i]);
+            llama_pos pos = used + i;
+            if (idx < 0 || !llama_batch_ext_set_pos(batch.get(), idx, &pos) ||
+                !llama_batch_ext_set_output_logits(batch.get(), idx, want_logits && i + 1 == tokens.size()))
+                throw std::runtime_error("Failed to assemble decode batch");
+        }
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()))
+            throw std::runtime_error("Packed forward pass failed");
+        llama_synchronize(ctx.get());
+        used += tokens.size();
+        have_logits = want_logits;
+    }
+    llama_token sample() const {
+        if (!have_logits) throw std::runtime_error("Prefill before sampling");
+        return llama_sampler_sample(sampler.get(), ctx.get(), -1);
+    }
+    py::array_t<float> logits() const {
+        if (!have_logits) throw std::runtime_error("Prefill before requesting logits");
+        py::array_t<float> out(llama_vocab_n_tokens(vocab));
+        std::memcpy(out.mutable_data(), llama_get_logits_ith(ctx.get(), -1), out.nbytes());
+        return out;
+    }
+    py::bytes piece(llama_token token) const {
+        char buf[256];
+        int n = llama_token_to_piece(vocab, token, buf, sizeof(buf), 0, true);
+        if (n >= 0) return py::bytes(buf, n);
+        std::string s(-n, '\0');
+        n = llama_token_to_piece(vocab, token, s.data(), s.size(), 0, true);
+        if (n < 0) throw std::runtime_error("Detokenization failed");
+        return py::bytes(s);
+    }
+    bool is_end(llama_token token) const { return llama_vocab_is_eog(vocab, token); }
+    py::dict block_trace() const { return trace.values; }
+
+    // Run one block-0 projection on the captured, still-packed CPU tensor.
+    py::array_t<float> project(bool gate, py::array_t<float, py::array::c_style> x,
+                               py::array_t<int32_t, py::array::c_style> ids) {
+        auto * w = gate ? trace.gate_up : trace.down;
+        if (!w || !ggml_backend_buffer_is_host(w->buffer) || ids.size() != 8 ||
+            x.size() != w->ne[0] * (gate ? 1 : 8)) throw std::invalid_argument("Invalid replay input");
+        for (int i = 0; i < 8; ++i)
+            if (ids.data()[i] < 0 || ids.data()[i] >= w->ne[2]) throw std::invalid_argument("Invalid expert ID");
+        Handle<ggml_context, ggml_free> g(ggml_init({2*1024*1024, nullptr, false}), ggml_free);
+        auto * input = ggml_new_tensor_3d(g.get(), GGML_TYPE_F32, w->ne[0], gate ? 1 : 8, 1);
+        auto * selected = ggml_new_tensor_2d(g.get(), GGML_TYPE_I32, 8, 1);
+        std::memcpy(input->data, x.data(), x.nbytes());
+        std::memcpy(selected->data, ids.data(), ids.nbytes());
+        auto * y = ggml_mul_mat_id(g.get(), w, input, selected);
+        ggml_prec_set_acc(y, GGML_PREC_BF16);
+        auto * graph = ggml_new_graph_custom(g.get(), 16, false);
+        ggml_build_forward_expand(graph, y);
+        if (ggml_graph_compute_with_ctx(g.get(), graph, 8) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("CPU expert projection failed");
+        py::array_t<float> result({py::ssize_t(8), py::ssize_t(w->ne[1])});
+        std::memcpy(result.mutable_data(), y->data, result.nbytes());
+        return result;
+    }
+};
+
+PYBIND11_MODULE(_inkling, m) {
+    py::class_<Forward>(m, "Forward").def(py::init<const std::string &, bool>())
+        .def("tokenize", &Forward::tokenize).def("chat_template", &Forward::chat_template)
+        .def("reset", &Forward::reset).def("decode", &Forward::decode, py::arg("tokens"), py::arg("want_logits") = true)
+        .def("sample", &Forward::sample).def("logits", &Forward::logits)
+        .def("piece", &Forward::piece).def("is_end", &Forward::is_end)
+        .def("block_trace", &Forward::block_trace).def("project", &Forward::project);
+}

@@ -1,0 +1,130 @@
+"""Single-user, text-only Inkling generation on the pinned packed forward graph."""
+
+import codecs
+import ctypes
+from importlib.util import module_from_spec, spec_from_file_location
+from time import perf_counter
+
+from transformers.utils.chat_template_utils import _compile_jinja_template
+
+from .checkpoint import CHECKPOINT, ROOT, verify
+
+
+class Runtime:
+    def __init__(self, *, diagnostic=False):
+        verify()
+        library = ROOT / "build/_inkling.so"
+        if not library.is_file():
+            raise RuntimeError("Build the native backend first (see README)")
+        spec = spec_from_file_location("_inkling", library)
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.forward = module.Forward(str(CHECKPOINT), diagnostic)
+        self.template = _compile_jinja_template(self.forward.chat_template())
+        (self.user_header,) = self.forward.tokenize("<|message_user|>", True)
+        self.counter = getattr(ctypes.CDLL(None), "inkling_cpu_split_ns", None)
+        if self.counter:
+            self.counter.argtypes = [ctypes.c_bool]
+            self.counter.restype = ctypes.c_uint64
+        self.headers = {}
+        for marker, channel in (
+            ("<|content_thinking|>", "reasoning_content"),
+            ("<|content_text|>", "content"),
+            ("<|message_model|>", None),
+            ("<|end_message|>", None),
+        ):
+            (token,) = self.forward.tokenize(marker, True)
+            self.headers[token] = channel
+
+    def prompt_tokens(self, text, effort="medium"):
+        # Render the trusted template with a unique content slot, then tokenize
+        # user text as ordinary bytes, including any literal control-token names.
+        slot = "__INKLING_USER_CONTENT__"
+        rendered = self.template.render(
+            messages=[{"role": "user", "content": slot}],
+            reasoning_effort=effort,
+            add_generation_prompt=True,
+        )
+        prefix, suffix = rendered.split(slot)
+        return (
+            self.forward.tokenize(prefix, True)
+            + self.forward.tokenize(text, False)
+            + self.forward.tokenize(suffix, True)
+        )
+
+    def prefill(self, tokens, *, chat=True):
+        # Match the reference server's prefill shapes. Its recurrent checkpoint
+        # boundaries affect quantized batch kernels even when reuse is disabled.
+        ends = {len(tokens), len(tokens) - 4, len(tokens) - 68}
+        if chat:
+            ends.add(tokens.index(self.user_header))
+        start = 0
+        for end in sorted(pos for pos in ends if pos > 0):
+            while start < end:
+                stop = min(start + 512, end)
+                self.forward.decode(tokens[start:stop], stop == len(tokens))
+                start = stop
+
+    def stream(self, text, max_tokens, effort="medium"):
+        tokens = self.prompt_tokens(text, effort)
+        if not 0 < max_tokens <= 12288 - len(tokens):
+            raise ValueError(
+                "The prompt and generation budget must fit the 12288-token context"
+            )
+        self.forward.reset()
+        initial = self.cpu_times()
+        start = perf_counter()
+        self.prefill(tokens)
+        prefilled = perf_counter()
+        after_prefill = self.cpu_times()
+        channel = None
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        finish = "length"
+        steps = 0
+        decode_s = 0.0
+        for count in range(1, max_tokens + 1):
+            token = self.forward.sample()
+            if self.forward.is_end(token):
+                finish = "stop"
+                break
+            if token in self.headers:
+                tail = decoder.decode(b"", final=True)
+                if tail and channel:
+                    yield {"choices": [{"delta": {channel: tail}}]}
+                decoder.reset()
+                channel = self.headers[token]
+            elif channel:
+                piece = decoder.decode(self.forward.piece(token))
+                if piece:
+                    yield {"choices": [{"delta": {channel: piece}}]}
+            if count < max_tokens:
+                before = perf_counter()
+                self.forward.decode([token])
+                decode_s += perf_counter() - before
+                steps += 1
+        tail = decoder.decode(b"", final=True)
+        if tail and channel:
+            yield {"choices": [{"delta": {channel: tail}}]}
+        after_decode = self.cpu_times()
+        split_ms = {}
+        for name in initial:
+            split_ms[f"{name}_prefill_ms"] = after_prefill[name] - initial[name]
+            split_ms[f"{name}_decode_ms"] = after_decode[name] - after_prefill[name]
+        yield {
+            "choices": [{"delta": {}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": len(tokens), "completion_tokens": count},
+            "timings": {
+                **split_ms,
+                "prompt_ms": (prefilled - start) * 1000,
+                "predicted_ms": decode_s * 1000,
+                "predicted_per_second": steps / decode_s if steps else None,
+            },
+        }
+
+    def cpu_times(self):
+        if self.counter is None:
+            return {}
+        return {
+            "cpu_expert_split": self.counter(True) / 1e6,
+            "cpu_other_split": self.counter(False) / 1e6,
+        }

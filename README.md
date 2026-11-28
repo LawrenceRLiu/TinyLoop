@@ -28,6 +28,31 @@ cmake --build baselines/llama.cpp/build --target llama-server -j 8
 
 The default dataset path is `data/aime2026/data/train-00000-of-00001.parquet`. Use `--dataset PATH` to benchmark another Parquet or JSONL dataset with a `problem` field and an optional unique `id` or `problem_idx`. The AIME problems are distributed by [MathArena](https://huggingface.co/datasets/MathArena/aime_2026).
 
+## Run the in-process libllama reference
+
+Build the upstream libraries above, then build the Python extension and run a short generation on the GPU host.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+uv run --locked inference-engine 'What is 2 + 2?' --max-tokens 128
+uv run --locked python scripts/benchmark_single_turn.py --engine inkling-ggml --limit 1 --reps 1 --max-tokens 64
+```
+
+Python owns prompt formatting, prefill chunking, KV reset, the single-token decode loop, stream parsing, and termination. The C++ binding calls the pinned libllama forward graph and categorical sampler directly. It uses three loop passes and the placement below. Each process verifies the entire GGUF against SHA-256 `78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae` before loading. The external benchmark adapter verifies the local artifact too. The external server operator must launch the recorded file.
+
+Run the following checks sequentially. Collect the trace while the tuned server below is running, then stop that server to release VRAM before running the two local checks.
+
+```sh
+uv run --locked python scripts/check_forward.py /tmp/inkling-trace.json --collect-from http://127.0.0.1:8080
+# After stopping the reference server
+uv run --locked python scripts/check_forward.py /tmp/inkling-trace.json
+uv run --locked python scripts/check_cpu_experts.py
+```
+
+The forward check uses a deterministic token path for numerical validation. Timed runs use fresh, unseeded sampling. The CPU check captures one block-0 decode activation and independently runs the router, packed expert projections, softcapped activation and weighted sum. Its diagnostic callback introduces synchronization and is disabled in benchmarks. The in-process prefill and decode timers cover synchronized forward calls. Client latency excludes model loading and includes formatting, cache reset, sampling and stream handling. The external adapter also includes loopback HTTP.
+
 ## Run the baseline
 
 Start the server in a separate terminal with access to the GPU. Use one inference slot and FP16 KV. The example keeps the looped blocks’ experts and all attention weights on GPU. It moves the experts in non-looped blocks 0–5 and 18–23 to CPU. The 64-token prefill microbatch and `--no-op-offload` kept CUDA scratch space under control on the RTX 3080.
@@ -70,7 +95,7 @@ The default sampling settings are temperature 1.0, top-p 1.0, top-k 0, and min-p
 
 The shipped Inkling 2 Mini checkpoint runs three passes through its looped core. Benchmark that configuration first. For an architectural ablation, start a separate server with `--override-kv inkling2_loop.loop.count=int:2` appended to the same launch command, then pass `--loop-passes 2` and record the override in `--server-config`. The harness records the pass count. The server launch option sets it. Keep the reasoning effort and all other settings fixed. Report AIME accuracy (last boxed integer) and generated length alongside the timing metrics, since loop depth can change both the answer and how many tokens the model generates. Compare engine speedups at the same depth.
 
-llama.cpp rejects fewer than two passes on the fixed-loop model. For a native variable-depth sweep, Thinking Machines publishes a separate [variable-loop research checkpoint](https://huggingface.co/thinkingmachines/TML-d24-varloop-research). Treat results with that checkpoint as a separate experiment series.
+llama.cpp rejects fewer than two passes on the fixed-loop model.
 
 ## CPU placement ablations
 
@@ -88,3 +113,5 @@ Start a fresh server for each profile. Replace the placement argument in the lau
 ```
 
 Keep the checkpoint, loop depth, context, microbatch, and KV dtype fixed when comparing placement. Record the exact flags in `--server-config`. Check the allocation logs when tuning for another machine or a different context budget. The flags override weight buffers. The runtime schedules operations and KV buffers independently. See [the experiment log](experiment_results/log.md) for the measured fits and smoke timings.
+
+For CPU attribution, prefix the in-process benchmark command with `LD_PRELOAD="$PWD/build/libcpu_splits.so"`. The additional timing fields sum elapsed time inside synchronous ggml CPU graph calls during prefill and decode. Expert splits contain at least one routed matrix multiply and can contain neighboring operations. The timed benchmark uses the ordinary kernel scheduler with this optional probe.
