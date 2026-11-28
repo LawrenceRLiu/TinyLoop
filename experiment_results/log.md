@@ -21,7 +21,7 @@ The fixed-loop loader requires at least two passes. Each extra pass adds 12 logi
 | 6 | CUDA out of memory reserving the compute buffer |
 | 7–41 | GGML allocation assertion while reserving the model graph |
 
-For quick development, run AIME 2026 problem 1 once per configuration at the shipped three-pass depth with a 2,048 generated-token cap. Each request can stop naturally.
+For quick development, run the first three AIME 2026 problems once per configuration at the shipped three-pass depth with a 2,048 generated-token cap. Each request can stop naturally.
 
 ## Placement fit and smoke summary
 

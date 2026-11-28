@@ -332,7 +332,10 @@ def parse_args():
     parser.add_argument("--max-tokens", default=8192, type=int)
     parser.add_argument("--reps", default=3, type=int)
     parser.add_argument(
-        "--limit", type=int, help="Use the first N problems for a smoke run"
+        "--limit", type=int, help="Maximum number of problems after skipping the offset"
+    )
+    parser.add_argument(
+        "--offset", type=int, default=0, help="Skip this many dataset rows"
     )
     parser.add_argument("--temperature", default=1.0, type=float)
     parser.add_argument("--top-p", default=1.0, type=float)
@@ -354,6 +357,8 @@ def parse_args():
         parser.error(
             "Reps, max tokens, timeout, loop passes, and any limit must be positive"
         )
+    if args.offset < 0:
+        parser.error("Offset must be nonnegative")
     if args.engine_revision is None:
         if args.engine != "llama.cpp":
             parser.error("--engine-revision is required for other engines")
@@ -370,7 +375,9 @@ def main():
     if dirty and not args.no_commit:
         raise SystemExit("Commit pending work before a recorded run or use --no-commit")
     dataset_path, problems = load_dataset(args.dataset)
-    problems = problems[: args.limit]
+    problems = problems[args.offset :][: args.limit]
+    if not problems:
+        raise SystemExit("Dataset selection contains no problems")
     started = datetime.now(UTC)
     identifier = f"{started:%Y%m%dT%H%M%SZ}-{args.engine}-{uuid4().hex[:8]}"
     path = RESULTS / identifier / "stats.json"
