@@ -54,8 +54,11 @@ def test_default_decode_settings_and_explicit_controls():
     assert (
         resolve_decode_settings(graph_scope="first-loop")["decode_path"] == "native-moe"
     )
-    with pytest.raises(ValueError, match="First-loop graphs require"):
-        resolve_decode_settings(graph_scope="first-loop", short_conv="torch")
+    assert (
+        resolve_decode_settings(graph_scope="all-loops")["decode_path"] == "native-moe"
+    )
+    with pytest.raises(ValueError, match="Loop graphs require"):
+        resolve_decode_settings(graph_scope="all-loops", short_conv="torch")
 
 
 @pytest.fixture(scope="module")
@@ -76,6 +79,7 @@ def traces(pytestconfig, tmp_path_factory):
         "expanded",
         "native_decode",
         "first_loop_graph",
+        "all_loops_graph",
     ):
         path = folder / f"{name}.npz"
         args = [
@@ -96,10 +100,12 @@ def traces(pytestconfig, tmp_path_factory):
             args.extend(["--short-conv", "fused"])
         if name == "expanded":
             args.extend(["--rms-norm", "fused", "--graph-scope", "experts"])
-        if name in ("native_decode", "first_loop_graph"):
+        if name in ("native_decode", "first_loop_graph", "all_loops_graph"):
             args.append("--loop-boundary")
         if name == "first_loop_graph":
             args.extend(["--graph-scope", "first-loop"])
+        if name == "all_loops_graph":
+            args.extend(["--graph-scope", "all-loops"])
         subprocess.run(args, cwd=ROOT, check=True)
         results[name] = np.load(path)
     yield results
@@ -142,8 +148,9 @@ def test_reference_matches_recorded_server(traces):
         )
 
 
-def test_first_loop_graph_preserves_logits_and_cache_across_buckets(traces):
-    native, graph = traces["native_decode"], traces["first_loop_graph"]
+@pytest.mark.parametrize("mode", ["first_loop_graph", "all_loops_graph"])
+def test_loop_graph_preserves_logits_and_cache_across_buckets(traces, mode):
+    native, graph = traces["native_decode"], traces[mode]
     for case in ("arithmetic", "aime", "boundary_logits"):
         np.testing.assert_array_equal(graph[case].view("u4"), native[case].view("u4"))
     np.testing.assert_array_equal(graph["boundary_states"], native["boundary_states"])

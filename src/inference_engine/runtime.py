@@ -14,7 +14,8 @@ ATTENTION_MODES = ("flash", "eager", "eager-fp16-mask")
 EXECUTION_MODES = ("eager", "async", "graphs", "async-graphs")
 SHORT_CONV_MODES = ("torch", "fused")
 RMS_NORM_MODES = ("torch", "fused")
-GRAPH_SCOPES = ("module", "experts", "first-loop")
+LOOP_GRAPH_SCOPES = ("first-loop", "all-loops")
+GRAPH_SCOPES = ("module", "experts", *LOOP_GRAPH_SCOPES)
 DECODE_PATHS = ("torch", "packed", "shared", "attention", "native-moe")
 
 
@@ -72,13 +73,13 @@ def resolve_decode_settings(
         )
     if graph_scope is None and uses_graphs:
         graph_scope = "experts" if optimized else "module"
-    if graph_scope == "first-loop" and (
+    if graph_scope in LOOP_GRAPH_SCOPES and (
         execution != "async-graphs"
         or decode_path != "native-moe"
         or (short_conv or ("fused" if optimized else "torch")) != "fused"
     ):
         raise ValueError(
-            "First-loop graphs require async-graphs, native-moe, and fused short convolution"
+            "Loop graphs require async-graphs, native-moe, and fused short convolution"
         )
     return {
         "execution": execution,
@@ -165,10 +166,14 @@ class Runtime:
                 from .rms_norm import install_rms_norm
 
                 install_rms_norm(self.forward.model, module._rms_norm_2304)
-            if self.decode_settings["graph_scope"] == "first-loop":
-                from .loop_graph import FirstLoopGraph
+            if self.decode_settings["graph_scope"] in LOOP_GRAPH_SCOPES:
+                from .loop_graph import LoopGraph
 
-                FirstLoopGraph(self.forward.model.model, self.forward.store)
+                self.forward.loop_graph = LoopGraph(
+                    self.forward.model.model,
+                    self.forward.store,
+                    all_passes=self.decode_settings["graph_scope"] == "all-loops",
+                )
         elif backend == "ggml":
             self.forward = module.Forward(str(CHECKPOINT), diagnostic)
         else:

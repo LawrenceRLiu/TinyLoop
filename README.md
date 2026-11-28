@@ -48,7 +48,7 @@ Use `--engine inkling-ggml` for the in-process libllama reference. Python owns p
 
 The default preset is `--attention flash --execution async-graphs --short-conv fused --rms-norm fused --graph-scope experts --decode-path native-moe`. The first single-token call captures fixed-shape Torch submodules and the graphs survive request resets. CPU experts execute synchronously.
 
-Use `--graph-scope first-loop` to opt into one replay for layers 6–17 on the first of the three loop passes. It starts after two ordinary decode forwards and uses the 256-key attention bucket. A new request captures its own graph for its KV and convolution buffers. Longer contexts run through the regular native decode path.
+Use `--graph-scope first-loop` for one replay of layers 6–17 on their first visit, or `--graph-scope all-loops` for one replay of all three visits and their message gates. Both start after two ordinary decode forwards and use the 256-key attention bucket. A new request captures for its own KV and convolution buffers. Longer contexts use regular native decode.
 
 With no explicit `--execution`, individual flags override the preset. Use `--decode-path torch|packed|shared|attention|native-moe` to compare the original dispatch, grouped Q8_0 rows, shared Q8_0 buffers, in-place FP16 KV with fused mask preparation, and native GPU experts. An explicit execution mode keeps its original ablation defaults for the remaining flags. Use `--execution eager` for the Torch control with Flash Attention, or append `--short-conv fused --rms-norm fused --graph-scope experts` to `--execution async-graphs` for the pre-native control. The `experts` graph scope adds expert activation and reduction graphs on the Torch MoE path. Native experts use their fused kernels.
 
@@ -57,7 +57,7 @@ uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy --execution async-graphs
 uv run --locked python scripts/profile_decode.py --execution async-graphs
 LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --component-times
-LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --graph-scope first-loop
+LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --graph-scope all-loops
 uv run --locked python scripts/benchmark_single_turn.py --engine inkling --limit 1 --reps 1 --max-tokens 64
 ```
 

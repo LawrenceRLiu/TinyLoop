@@ -19,6 +19,7 @@ from inference_engine.runtime import (
     DECODE_PATHS,
     EXECUTION_MODES,
     GRAPH_SCOPES,
+    LOOP_GRAPH_SCOPES,
     RMS_NORM_MODES,
     SHORT_CONV_MODES,
     Runtime,
@@ -288,6 +289,7 @@ def main():
             if isinstance(m, (PackedLinear, PackedExperts))
         ]
     results = []
+    profiles_loop_graph = args.graph_scope in LOOP_GRAPH_SCOPES
     # Repeat the same prefix and continuation before each timed interval.
     # Native matmul synchronizes before returning. Its wall time includes any
     # outstanding Torch GPU work it waits for, as well as its own GPU work.
@@ -311,15 +313,13 @@ def main():
             cpu_prefill_end = runtime.cpu_times()
             capture_forward_ms = None
             for token in warmup:
-                capture_pending = (
-                    args.graph_scope == "first-loop" and fwd.cache.loop_plan is None
-                )
+                capture_pending = profiles_loop_graph and fwd.cache.loop_plan is None
                 if capture_pending:
                     start_step = perf_counter_ns()
                 fwd.decode([token])
                 if capture_pending and fwd.cache.loop_plan is not None:
                     capture_forward_ms = (perf_counter_ns() - start_step) / 1e6
-            if args.graph_scope == "first-loop":
+            if profiles_loop_graph:
                 warmup_replays = fwd.cache.loop_replays
             if measure_calls:
                 timer.elapsed_ns.clear()
@@ -350,9 +350,9 @@ def main():
                 torch.cuda.cudart().cudaProfilerStop()
             count = len(measured)
             row = {"wall_ms_per_token": elapsed / count / 1e6, "prefill_ms": prefill_ms}
-            if args.graph_scope == "first-loop":
-                row["first_loop_replays"] = fwd.cache.loop_replays - warmup_replays
-                row["first_loop_capture_forward_ms"] = capture_forward_ms
+            if profiles_loop_graph:
+                row["loop_replays"] = fwd.cache.loop_replays - warmup_replays
+                row["loop_capture_forward_ms"] = capture_forward_ms
             if scopes:
                 row["components"] = scopes.report(elapsed, count)
             for key, value in runtime.cpu_times().items():

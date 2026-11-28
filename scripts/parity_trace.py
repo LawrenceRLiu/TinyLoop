@@ -42,7 +42,12 @@ def loop_boundary(runtime, prompt, continuation):
     # Decode positions 251–258, including the transition to the next KV bucket.
     runtime.prefill((prompt * (251 // len(prompt) + 1))[-251:], chat=False)
     config = fwd.model.model.config
-    indices = range(config.loop_layer_index_start, config.loop_layer_index_end)
+    start, stop = config.loop_layer_index_start, config.loop_layer_index_end
+    total = config.num_hidden_layers
+    indices = [
+        *range(start, stop),
+        *range(total, total + (stop - start) * (config.loop_num_passes - 1)),
+    ]
     logits, states, replays = [], [], []
     for token in continuation[:8]:
         fwd.decode([token])

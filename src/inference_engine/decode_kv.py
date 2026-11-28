@@ -46,7 +46,6 @@ class DecodeKV(HalfKV):
         self.write = launch
         self.slots = {}
         self.enabled = False
-        self.allow_loop_capture = False
         self.graph_position = None
         self.loop_plan = None
         self.loop_outputs = None

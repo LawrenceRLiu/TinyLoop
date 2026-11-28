@@ -79,7 +79,7 @@ def install_decode_graphs(model, graph_scope):
         ):
             model.set_submodule(name, DecodeGraph(module, stream, pool))
         if (
-            graph_scope in ("experts", "first-loop")
+            graph_scope != "module"
             and isinstance(module, PackedExperts)
             and module.device == "cuda"
         ):
