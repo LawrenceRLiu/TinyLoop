@@ -64,6 +64,7 @@ def resolve_decode_settings(
         rms_norm not in RMS_NORM_MODES or backend != "transformers" or diagnostic
     ):
         raise ValueError(f"Unsupported RMSNorm {rms_norm} for {backend}")
+    short_conv = short_conv or ("fused" if optimized else "torch")
     uses_graphs = execution in ("graphs", "async-graphs")
     if graph_scope is not None and (
         graph_scope not in GRAPH_SCOPES or backend != "transformers" or not uses_graphs
@@ -72,11 +73,14 @@ def resolve_decode_settings(
             f"Unsupported graph scope {graph_scope} for {backend} {execution}"
         )
     if graph_scope is None and uses_graphs:
-        graph_scope = "experts" if optimized else "module"
+        if optimized and decode_path == "native-moe" and short_conv == "fused":
+            graph_scope = "all-loops-attention"
+        else:
+            graph_scope = "experts" if optimized else "module"
     if graph_scope in LOOP_GRAPH_SCOPES and (
         execution != "async-graphs"
         or decode_path != "native-moe"
-        or (short_conv or ("fused" if optimized else "torch")) != "fused"
+        or short_conv != "fused"
     ):
         raise ValueError(
             "Loop graphs require async-graphs, native-moe, and fused short convolution"
@@ -84,7 +88,7 @@ def resolve_decode_settings(
     return {
         "execution": execution,
         "attention": attention,
-        "short_conv": short_conv or ("fused" if optimized else "torch"),
+        "short_conv": short_conv,
         "rms_norm": rms_norm or ("fused" if optimized else "torch"),
         "graph_scope": graph_scope,
         "decode_path": decode_path,

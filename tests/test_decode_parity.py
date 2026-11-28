@@ -44,10 +44,12 @@ def test_default_decode_settings_and_explicit_controls():
         "attention": "flash",
         "short_conv": "fused",
         "rms_norm": "fused",
-        "graph_scope": "experts",
+        "graph_scope": "all-loops-attention",
         "decode_path": "native-moe",
     }
     assert resolve_decode_settings(decode_path="packed")["execution"] == "async-graphs"
+    assert resolve_decode_settings(decode_path="packed")["graph_scope"] == "experts"
+    assert resolve_decode_settings(short_conv="torch")["graph_scope"] == "experts"
     assert resolve_decode_settings(execution="async-graphs")["decode_path"] == "torch"
     assert resolve_decode_settings(attention="eager")["execution"] == "eager"
     assert resolve_decode_settings(backend="ggml")["graph_scope"] is None
@@ -116,8 +118,8 @@ def traces(pytestconfig, tmp_path_factory):
             args.extend(["--graph-scope", "first-loop"])
         if name == "all_loops_graph":
             args.extend(["--graph-scope", "all-loops"])
-        if name == "outer_attention_graphs":
-            args.extend(["--graph-scope", "all-loops-attention"])
+        if name == "native_decode":
+            args.extend(["--graph-scope", "experts"])
         subprocess.run(args, cwd=ROOT, check=True)
         results[name] = np.load(path)
     yield results

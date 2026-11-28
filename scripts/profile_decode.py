@@ -305,8 +305,9 @@ def main():
             if isinstance(m, (PackedLinear, PackedExperts))
         ]
     results = []
-    profiles_loop_graph = args.graph_scope in LOOP_GRAPH_SCOPES
-    profiles_outer_attention = args.graph_scope == "all-loops-attention"
+    graph_scope = runtime.decode_settings["graph_scope"]
+    profiles_loop_graph = graph_scope in LOOP_GRAPH_SCOPES
+    profiles_outer_attention = graph_scope == "all-loops-attention"
     # Repeat the same prefix and continuation before each timed interval.
     # Native matmul synchronizes before returning. Its wall time includes any
     # outstanding Torch GPU work it waits for, as well as its own GPU work.

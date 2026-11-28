@@ -1,8 +1,34 @@
 import runpy
+import sys
 
 from inference_engine.checkpoint import ROOT
 
 bench = runpy.run_path(str(ROOT / "scripts/benchmark_single_turn.py"))
+
+
+def test_single_turn_benchmark_defaults_to_the_custom_graph_preset(monkeypatch):
+    parse_args = bench["parse_args"]
+    monkeypatch.setitem(parse_args.__globals__, "git", lambda *_: "test-revision")
+    monkeypatch.setattr(sys, "argv", ["benchmark_single_turn.py"])
+    args = parse_args()
+    assert args.engine == "inkling"
+    assert args.graph_scope == "all-loops-attention"
+    assert "graph scope all-loops-attention" in args.server_config
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_single_turn.py",
+            "--engine",
+            "llama.cpp",
+            "--server-config",
+            "tuned test server",
+        ],
+    )
+    args = parse_args()
+    assert args.engine == "llama.cpp"
+    assert args.graph_scope is None
 
 
 def test_steady_window_uses_server_steps_and_subtracts_the_cutoff():

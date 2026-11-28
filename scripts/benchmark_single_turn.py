@@ -367,7 +367,8 @@ def parse_args():
     parser.add_argument(
         "--engine",
         choices=("llama.cpp", "openai-compatible", "inkling-ggml", "inkling"),
-        default="llama.cpp",
+        default="inkling",
+        help="Inference engine (default: %(default)s)",
     )
     parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
     parser.add_argument("--model", help="Model ID as advertised by the server")

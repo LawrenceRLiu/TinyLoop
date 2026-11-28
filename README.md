@@ -37,7 +37,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
 uv run --locked inference-engine 'What is 2 + 2?' --max-tokens 128
-uv run --locked python scripts/benchmark_single_turn.py --engine inkling --limit 1 --reps 1 --max-tokens 64
+uv run --locked python scripts/benchmark_single_turn.py --limit 1 --reps 1 --max-tokens 64
 ```
 
 The CLI and `--engine inkling` use the locked Transformers Inkling2LoopForCausalLM implementation. PyTorch schedules the decoder and owns sampling. The loader binds the packed GGUF matrices on their assigned devices. The optimized decode path shares Torch buffers with Q8_0 matvecs and GPU routed experts and uses FP16 key/value storage and FP32 short-convolution state.
@@ -46,11 +46,11 @@ The custom engine defaults to `--attention flash` for sliding and full token sel
 
 Use `--engine inkling-ggml` for the in-process libllama reference. Python owns prompt formatting, prefill chunking, KV reset, the single-token decode loop, stream parsing, and termination. The C++ binding calls the pinned libllama forward graph and categorical sampler directly. It uses three loop passes and the placement below. Each process verifies the entire GGUF against SHA-256 `78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae` before loading. The external benchmark adapter verifies the local artifact too. The external server operator must launch the recorded file.
 
-The default preset is `--attention flash --execution async-graphs --short-conv fused --rms-norm fused --graph-scope experts --decode-path native-moe`. The first single-token call captures fixed-shape Torch submodules and the graphs survive request resets. CPU experts execute synchronously.
+The single-turn benchmark defaults to `--engine inkling`. The CLI and benchmark both use `--attention flash --execution async-graphs --short-conv fused --rms-norm fused --graph-scope all-loops-attention --decode-path native-moe`. Small stateless graphs survive request resets. CPU experts execute synchronously. Set `--graph-scope experts` for the earlier native decode preset.
 
 Use `--graph-scope first-loop` for one replay of layers 6–17 on their first visit, or `--graph-scope all-loops` for one replay of all three visits and their message gates. Each request warms with two ordinary forwards and captures for its own KV and convolution buffers. The graphs use the same 256-key increments as the ordinary Flash Attention path. The first step that needs a new shape warms that shape, and graph replay resumes on the following step. After the 1,024-token sliding window wraps, the graph gathers the live keys and values in chronological order into fixed-address buffers.
 
-Use `--graph-scope all-loops-attention` to also replay GPU attention in layers 0–5 and 18–23. Each attention gets its own graph between CPU expert calls and recaptures only when its own KV view changes shape or first wraps.
+The default `all-loops-attention` scope also replays GPU attention in layers 0–5 and 18–23. Each attention gets its own graph between CPU expert calls and recaptures when its KV view changes shape or first wraps.
 
 With no explicit `--execution`, individual flags override the preset. Use `--decode-path torch|packed|shared|attention|native-moe` to compare the original dispatch, grouped Q8_0 rows, shared Q8_0 buffers, in-place FP16 KV with fused mask preparation, and native GPU experts. An explicit execution mode keeps its original ablation defaults for the remaining flags. Use `--execution eager` for the Torch control with Flash Attention, or append `--short-conv fused --rms-norm fused --graph-scope experts` to `--execution async-graphs` for the pre-native control. The `experts` graph scope adds expert activation and reduction graphs on the Torch MoE path. Native experts use their fused kernels.
 
@@ -106,6 +106,7 @@ Then run the benchmark from a clean commit. It defaults to three repetitions of 
 
 ```sh
 uv run --locked python scripts/benchmark_single_turn.py \
+  --engine llama.cpp \
   --checkpoint 'unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1' \
   --checkpoint-file baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf \
   --server-config "llama-server -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 8080 --parallel 1 --ctx-size 12288 --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off --no-op-offload --flash-attn on --override-tensor '^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU' --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --threads 8 --threads-batch 8" \
