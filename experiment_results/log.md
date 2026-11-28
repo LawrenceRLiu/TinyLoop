@@ -219,3 +219,28 @@ One unseeded sampled request per question and configuration at three passes, cap
 - [Detailed stats](20261128T012747Z-inkling-160b926e/stats.json)
 - Mean throughput: 4.77 output tok/s
 - pass@1: 0.0% (1 problems)
+
+## Transformers baseline and forward parity
+
+Both engines loaded the same 16.61 GB GGUF with SHA-256 `78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae`. The GGUF stores fused gate/up and down matrices in NVFP4 for physical blocks 0–19. Blocks 20–23 use Q5_K for gate/up and Q8_0 for down. The comparison used no weight conversion to another checkpoint. Unsloth reports 97.9% top-token agreement for M and 98.0% for XL against its UD-Q8_K_XL reference over seven domains. These are token-level measurements. [Unsloth evaluation](https://unsloth.ai/docs/models/inkling-2-mini#quantization-analysis)
+
+One AIME question, 183 prompt tokens, three core passes, unseeded sampling and a 64-token development cap. Both runs used the CPU split profiler. Each reached the cap during reasoning. Model load and warm-up are excluded.
+
+| Runtime | Prefill | TTFT | Decode forward tok/s | E2E | CPU routed splits during decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [In-process libllama](20261128T012330Z-inkling-ggml-d970385a/stats.json) | 1.462 s | 1.558 s | 29.59 | 3.690 s | 0.998 s / 2.129 s |
+| [Transformers eager](20261128T012747Z-inkling-160b926e/stats.json) | 2.097 s | 2.455 s | 5.58 | 13.406 s | 0.997 s / 11.294 s |
+
+The measured CPU routed graphs took about 16 ms per decode step in both runs. They accounted for 8.8% of Transformers forward-decode wall time and 46.9% of libllama's. This timer excludes Torch routing, expert activations and embedding lookup outside ggml, GPU kernels, copies and synchronization. CPU expert matmuls alone cannot explain the 9.16 s difference. The custom eager code synchronizes and allocates temporary buffers per packed projection. Their individual costs have yet to be measured.
+
+On the 23-token arithmetic prompt the in-process libllama wrapper matched the server on 12/12 next tokens with maximum absolute log-probability error 3.55e-6 over 96 scores. Using one prefill chunk initially gave a 0.265 discrepancy on a checked score. Matching the server's prefill boundaries restored numerical agreement. Independently replaying the first offloaded expert block at the next token matched all eight routed IDs and gave maximum absolute output error 4.77e-7.
+
+Transformers matched the same 12 top tokens. Over the 96 upstream top-eight scores it differed by 0.2473 natural-log units on average, maximum 1.5826. Unconstrained greedy continuation of both engines produced the same 53 token IDs, answer 4, and natural stop. At step 11, the second-choice token rose from 23.44% to 27.00%. The single greedy example cannot establish AIME accuracy or sampled trajectory equivalence. [Upstream trace](profiling/arithmetic-forward-reference.json) · [Greedy comparison](profiling/greedy-impact.json)
+
+### Where the probability difference enters
+
+At step 11, block 0's query projection and normalized Q and K matched exactly. With the same captured block input, the PyTorch/ggml CPU expert block matched the reference to 4.77e-7 maximum absolute error. Feeding the same Q, K and V into eager attention exposed a precision difference. Transformers adds its learned relative-position bias and includes the attention sink in FP32. The pinned llama.cpp implementation subtracts the per-head sink from the bias and casts that additive mask to FP16 for Flash Attention. On the same Q/K/V, FP32 mask replay differed from the reference by 7.75e-5 RMS. Rounding that mask to FP16 matched every finite reference mask element and reduced the attention output difference to 1.06e-7 RMS. The actual first attention output differed by 7.87e-5 RMS.
+
+On that decode step, 8 of 48 layer visits disagreed on at least one of eight selected experts. Replaying the step with the reference IDs and order, preserving the Transformers prefix history and local router scores, reduced mean absolute error over the eight reported log probabilities from 0.216 to 0.113 and full-vocabulary RMS logit error from 0.131 to 0.0755. Checking the instrumented reference against the ordinary server gave 2.0e-7 mean absolute log-probability error at this step. [Layer measurements and interventions](profiling/step11-routing-and-attention.json)
+
+Applying the FP16 combined mask only in a diagnostic Transformers run, throughout prefill and all 12 teacher-forced positions, reduced mean absolute log-probability error from 0.2473 to 0.1687 and the largest absolute probability change from 3.56 to 1.50 percentage points. All 12 top tokens still matched. This establishes a material contribution from mask representation and leaves a residual difference. Reproduce with `scripts/diagnose_forward.py mask-ablation experiment_results/profiling/arithmetic-forward-reference.json` at `9dd607e`.

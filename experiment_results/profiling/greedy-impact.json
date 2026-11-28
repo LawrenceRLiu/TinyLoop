@@ -1,0 +1,90 @@
+{
+  "ggml": {
+    "backend": "ggml",
+    "finish": "stop",
+    "answer": "4",
+    "worst_log": {
+      "step": 3,
+      "rank": 6,
+      "token": "2",
+      "id": 17,
+      "ref_logp": -10.14699649810791,
+      "local_logp": -10.147000047963736,
+      "log_delta": -3.5498558261792823e-06,
+      "ref_p": 3.919362319067579e-05,
+      "local_p": 3.9193484059211106e-05,
+      "p_delta": -1.3913146468394e-10
+    },
+    "worst_prob": {
+      "step": 3,
+      "rank": 1,
+      "token": "The",
+      "id": 371,
+      "ref_logp": -0.003756955498829484,
+      "local_logp": -0.0037600729881512524,
+      "log_delta": -3.1174893217683977e-06,
+      "ref_p": 0.9962500930287163,
+      "local_p": 0.9962469872345306,
+      "p_delta": -3.1057941856094118e-06
+    },
+    "matched_reference_steps": 12,
+    "worst_top1": {
+      "step": 3,
+      "rank": 1,
+      "token": "The",
+      "id": 371,
+      "ref_logp": -0.003756955498829484,
+      "local_logp": -0.0037600729881512524,
+      "log_delta": -3.1174893217683977e-06,
+      "ref_p": 0.9962500930287163,
+      "local_p": 0.9962469872345306,
+      "p_delta": -3.1057941856094118e-06
+    },
+    "generated_tokens": 53,
+    "token_sha256": "6381e93f44ab9fbe732cec050aac95bfcd4e2a9841b28730edf64ff3b022d855"
+  },
+  "transformers": {
+    "backend": "transformers",
+    "finish": "stop",
+    "answer": "4",
+    "worst_log": {
+      "step": 4,
+      "rank": 7,
+      "token": " simple",
+      "id": 150744,
+      "ref_logp": -18.456039428710938,
+      "local_logp": -16.8734200287657,
+      "log_delta": 1.5826193999452371,
+      "ref_p": 9.65259130419399e-09,
+      "local_p": 4.698581784426971e-08,
+      "p_delta": 3.7333226540075725e-08
+    },
+    "worst_prob": {
+      "step": 11,
+      "rank": 2,
+      "token": " What",
+      "id": 150721,
+      "ref_logp": -1.4508247375488281,
+      "local_logp": -1.309364992587669,
+      "log_delta": 0.1414597449611592,
+      "ref_p": 0.23437690892385982,
+      "local_p": 0.26999144853236956,
+      "p_delta": 0.03561453960850974
+    },
+    "matched_reference_steps": 12,
+    "worst_top1": {
+      "step": 11,
+      "rank": 1,
+      "token": " ",
+      "id": 220,
+      "ref_logp": -0.48995205760002136,
+      "local_logp": -0.5247714104343486,
+      "log_delta": -0.034819352834327244,
+      "ref_p": 0.6126557656681076,
+      "local_p": 0.5916906032071194,
+      "p_delta": -0.02096516246098823
+    },
+    "generated_tokens": 53,
+    "token_sha256": "6381e93f44ab9fbe732cec050aac95bfcd4e2a9841b28730edf64ff3b022d855"
+  }
+}
