@@ -41,30 +41,24 @@ def loop_boundary(runtime, prompt, continuation):
     fwd.reset()
     # Decode positions 251–258, including the transition to the next KV bucket.
     runtime.prefill((prompt * (251 // len(prompt) + 1))[-251:], chat=False)
-    config = fwd.model.model.config
-    start, stop = config.loop_layer_index_start, config.loop_layer_index_end
-    total = config.num_hidden_layers
-    indices = [
-        *range(start, stop),
-        *range(total, total + (stop - start) * (config.loop_num_passes - 1)),
-    ]
-    logits, states, replays = [], [], []
+    logits, states, replays, attention_replays = [], [], [], []
     for token in continuation[:8]:
         fwd.decode([token])
         logits.append(fwd.logits().copy())
         digest = hashlib.sha256()
-        for i in indices:
-            layer = fwd.cache.layers[i]
+        for layer in fwd.cache.layers:
             digest.update(layer.get_seq_length().to_bytes(4, "little"))
             histories = [layer.conv_states[key] for key in sorted(layer.conv_states)]
             for tensor in (layer.keys, layer.values, *histories):
                 digest.update(tensor.cpu().contiguous().numpy().tobytes())
         states.append(digest.hexdigest())
         replays.append(fwd.cache.loop_replays)
+        attention_replays.append(fwd.cache.attention_replays)
     return {
         "boundary_logits": logits,
         "boundary_states": states,
         "boundary_replays": replays,
+        "boundary_attention_replays": attention_replays,
     }
 
 

@@ -51,6 +51,8 @@ class DecodeKV(HalfKV):
         self.loop_outputs = None
         self.loop_warmup = 0
         self.loop_replays = 0
+        self.attention_plans = {}
+        self.attention_replays = 0
 
     def write_slot(self, key, value, slot, index, window):
         _, heads, pitch, width = slot.keys.shape
@@ -102,8 +104,9 @@ class DecodeKV(HalfKV):
             or getattr(layer, "record_past", False)
         ):
             self.slots.pop(layer_idx, None)
-            if self.loop_plan is not None:
+            if self.loop_plan is not None or self.attention_plans:
                 self.loop_plan = None
+                self.attention_plans.clear()
                 self.loop_warmup = 0
             return super().update(key_states, value_states, layer_idx, **kwargs)
 

@@ -1,5 +1,6 @@
-"""Capture the GPU-resident Inkling loop for single-token, unpadded decode."""
+"""Capture the GPU-resident parts of single-token, unpadded decode."""
 
+from contextlib import contextmanager
 from functools import partial
 
 import torch
@@ -9,7 +10,7 @@ from .decode_kv import DecodeKV, padded_keys
 
 
 class LoopGraph:
-    def __init__(self, model, store, *, all_passes):
+    def __init__(self, model, store, *, all_passes, outer_attention=False):
         config = model.config
         self.indices = range(config.loop_layer_index_start, config.loop_layer_index_end)
         self.layers = tuple(model.layers[i] for i in self.indices)
@@ -38,6 +39,15 @@ class LoopGraph:
             layer.forward = partial(self.forward, offset)
         if all_passes:
             model.message_input.forward = self.message
+        if outer_attention:
+            for i, layer in enumerate(model.layers):
+                if i not in self.indices:
+                    attn = layer.self_attn
+                    attn.forward = partial(self.attention, i, attn.forward)
+
+    def begin(self, cache):
+        self.active_cache = cache
+        self.attention_ready = cache.loop_warmup >= 2
 
     def message(self, *args, **kwargs):
         if self.active_cache is not None and self.active_cache.loop_outputs is not None:
@@ -45,19 +55,27 @@ class LoopGraph:
             return None
         return self.message_forward(*args, **kwargs)
 
+    @contextmanager
+    def capture_kv(self, cache, position):
+        graph = torch.cuda.CUDAGraph()
+        self.stream.wait_stream(torch.cuda.current_stream())
+        self.store.record_loop(True)
+        cache.graph_position = position
+        try:
+            with torch.cuda.graph(graph, stream=self.stream):
+                yield graph
+        finally:
+            cache.graph_position = None
+            self.store.record_loop(False)
+
     def capture(self, cache, hidden, blocks, position):
         static = tuple(tensor.clone() for tensor in (hidden, blocks, position))
         initial_hidden, initial_blocks, position = static
-        graph = torch.cuda.CUDAGraph()
-        caller = torch.cuda.current_stream()
-        self.stream.wait_stream(caller)
         outputs = []
-        self.store.record_loop(True)
-        cache.graph_position = position
         for module in self.inner_graphs:
             module.inside_loop_capture = True
         try:
-            with torch.cuda.graph(graph, stream=self.stream):
+            with self.capture_kv(cache, position) as graph:
                 previous_blocks = previous_hidden = None
                 for cache_offset in self.offsets:
                     hidden, blocks = initial_hidden, initial_blocks
@@ -90,11 +108,55 @@ class LoopGraph:
                     previous_hidden = hidden
                     outputs.append(tuple(pass_outputs))
         finally:
-            cache.graph_position = None
-            self.store.record_loop(False)
             for module in self.inner_graphs:
                 module.inside_loop_capture = False
         return graph, static, outputs
+
+    def attention(self, index, ordinary, hidden_states, *args, **kwargs):
+        cache = kwargs.get("cache")
+        if (
+            args
+            or cache is None
+            or cache is not self.active_cache
+            or not self.attention_ready
+            or hidden_states.shape[:2] != (1, 1)
+            or hidden_states.dtype != torch.float32
+            or not hidden_states.is_contiguous()
+            or kwargs.get("conv_mask") is not None
+        ):
+            return ordinary(hidden_states, *args, **kwargs)
+
+        slot = cache.slots.get(index)
+        if slot is None or not 0 < slot.visible < padded_keys(1):
+            return ordinary(hidden_states, **kwargs)
+
+        keys = kwargs.get("key_hidden_states")
+        values = kwargs.get("value_hidden_states")
+        position = kwargs["position_ids"]
+        inputs = (hidden_states, keys, values, position)
+        if index not in cache.attention_plans:
+            copies = {id(t): t.clone() for t in inputs if t is not None}
+            static = tuple(copies.get(id(t)) for t in inputs)
+            query, static_keys, static_values, static_position = static
+            with self.capture_kv(cache, static_position) as graph:
+                outputs = ordinary(
+                    query,
+                    cache=cache,
+                    attention_mask=None,
+                    relative_distance=None,
+                    key_hidden_states=static_keys,
+                    value_hidden_states=static_values,
+                    position_ids=static_position,
+                )
+            cache.attention_plans[index] = graph, static, outputs
+        graph, static, outputs = cache.attention_plans[index]
+        for dst, src in zip(static, inputs, strict=True):
+            if dst is not None:
+                dst.copy_(src)
+        graph.replay()
+        cache.advance_slot(index, slot.visible)
+        cache.attention_replays += 1
+        return outputs
 
     def forward(self, offset, hidden, blocks, *args, **kwargs):
         ordinary = self.forwards[offset]

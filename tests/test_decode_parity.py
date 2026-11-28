@@ -57,6 +57,10 @@ def test_default_decode_settings_and_explicit_controls():
     assert (
         resolve_decode_settings(graph_scope="all-loops")["decode_path"] == "native-moe"
     )
+    assert (
+        resolve_decode_settings(graph_scope="all-loops-attention")["decode_path"]
+        == "native-moe"
+    )
     with pytest.raises(ValueError, match="Loop graphs require"):
         resolve_decode_settings(graph_scope="all-loops", short_conv="torch")
 
@@ -80,6 +84,7 @@ def traces(pytestconfig, tmp_path_factory):
         "native_decode",
         "first_loop_graph",
         "all_loops_graph",
+        "outer_attention_graphs",
     ):
         path = folder / f"{name}.npz"
         args = [
@@ -100,12 +105,19 @@ def traces(pytestconfig, tmp_path_factory):
             args.extend(["--short-conv", "fused"])
         if name == "expanded":
             args.extend(["--rms-norm", "fused", "--graph-scope", "experts"])
-        if name in ("native_decode", "first_loop_graph", "all_loops_graph"):
+        if name in (
+            "native_decode",
+            "first_loop_graph",
+            "all_loops_graph",
+            "outer_attention_graphs",
+        ):
             args.append("--loop-boundary")
         if name == "first_loop_graph":
             args.extend(["--graph-scope", "first-loop"])
         if name == "all_loops_graph":
             args.extend(["--graph-scope", "all-loops"])
+        if name == "outer_attention_graphs":
+            args.extend(["--graph-scope", "all-loops-attention"])
         subprocess.run(args, cwd=ROOT, check=True)
         results[name] = np.load(path)
     yield results
@@ -148,13 +160,21 @@ def test_reference_matches_recorded_server(traces):
         )
 
 
-@pytest.mark.parametrize("mode", ["first_loop_graph", "all_loops_graph"])
+@pytest.mark.parametrize(
+    "mode", ["first_loop_graph", "all_loops_graph", "outer_attention_graphs"]
+)
 def test_loop_graph_preserves_logits_and_cache_across_buckets(traces, mode):
     native, graph = traces["native_decode"], traces[mode]
     for case in ("arithmetic", "aime", "boundary_logits"):
         np.testing.assert_array_equal(graph[case].view("u4"), native[case].view("u4"))
     np.testing.assert_array_equal(graph["boundary_states"], native["boundary_states"])
     np.testing.assert_array_equal(graph["boundary_replays"], [0, 0, 1, 2, 3, 3, 3, 3])
+    expected_attention = (
+        [0, 0, 12, 24, 36, 36, 36, 36] if mode == "outer_attention_graphs" else [0] * 8
+    )
+    np.testing.assert_array_equal(
+        graph["boundary_attention_replays"], expected_attention
+    )
 
 
 @pytest.mark.parametrize("case", ["arithmetic", "aime"])

@@ -268,7 +268,7 @@ class TransformersForward:
     def decode(self, tokens, want_logits=True):
         ids = torch.tensor([tokens], device="cuda")
         if self.loop_graph is not None and self.cache.enabled and len(tokens) == 1:
-            self.loop_graph.active_cache = self.cache
+            self.loop_graph.begin(self.cache)
         try:
             if want_logits:
                 self.last = self.model(

@@ -290,6 +290,7 @@ def main():
         ]
     results = []
     profiles_loop_graph = args.graph_scope in LOOP_GRAPH_SCOPES
+    profiles_outer_attention = args.graph_scope == "all-loops-attention"
     # Repeat the same prefix and continuation before each timed interval.
     # Native matmul synchronizes before returning. Its wall time includes any
     # outstanding Torch GPU work it waits for, as well as its own GPU work.
@@ -321,6 +322,8 @@ def main():
                     capture_forward_ms = (perf_counter_ns() - start_step) / 1e6
             if profiles_loop_graph:
                 warmup_replays = fwd.cache.loop_replays
+            if profiles_outer_attention:
+                warmup_attention_replays = fwd.cache.attention_replays
             if measure_calls:
                 timer.elapsed_ns.clear()
                 timer.calls.clear()
@@ -353,6 +356,10 @@ def main():
             if profiles_loop_graph:
                 row["loop_replays"] = fwd.cache.loop_replays - warmup_replays
                 row["loop_capture_forward_ms"] = capture_forward_ms
+            if profiles_outer_attention:
+                row["outer_attention_replays"] = (
+                    fwd.cache.attention_replays - warmup_attention_replays
+                )
             if scopes:
                 row["components"] = scopes.report(elapsed, count)
             for key, value in runtime.cpu_times().items():

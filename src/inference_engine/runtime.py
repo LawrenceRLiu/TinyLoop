@@ -14,7 +14,7 @@ ATTENTION_MODES = ("flash", "eager", "eager-fp16-mask")
 EXECUTION_MODES = ("eager", "async", "graphs", "async-graphs")
 SHORT_CONV_MODES = ("torch", "fused")
 RMS_NORM_MODES = ("torch", "fused")
-LOOP_GRAPH_SCOPES = ("first-loop", "all-loops")
+LOOP_GRAPH_SCOPES = ("first-loop", "all-loops", "all-loops-attention")
 GRAPH_SCOPES = ("module", "experts", *LOOP_GRAPH_SCOPES)
 DECODE_PATHS = ("torch", "packed", "shared", "attention", "native-moe")
 
@@ -172,7 +172,9 @@ class Runtime:
                 self.forward.loop_graph = LoopGraph(
                     self.forward.model.model,
                     self.forward.store,
-                    all_passes=self.decode_settings["graph_scope"] == "all-loops",
+                    all_passes=self.decode_settings["graph_scope"] != "first-loop",
+                    outer_attention=self.decode_settings["graph_scope"]
+                    == "all-loops-attention",
                 )
         elif backend == "ggml":
             self.forward = module.Forward(str(CHECKPOINT), diagnostic)
