@@ -281,3 +281,17 @@ The async path queues GPU packed projections with event dependencies between PyT
 On the first AIME question, the combined path increased forward decode from 5.58 to 7.98 tok/s. E2E fell from 13.41 s to 10.12 s and TTFT was 2.46 s eager versus 2.47 s combined. Both used unseeded sampling and reached the 64-token cap during reasoning. The CPU expert split timer recorded 0.992 s across 63 optimized decode steps, about 15.7 ms per step. [AIME stats](20261128T015534Z-inkling-8b755e72/stats.json) · [Fixed-token timings, parity and CUDA trace](profiling/async-decode-graphs.json)
 
 Nsight counted 5,450 ordinary kernel launches and 689 CUDA graph launches per combined decode step. Of the ordinary kernels, 4,167 were elementwise. Device-wide synchronizations fell from 1,276 to one per token. The union of GPU kernels, complete graph replays and transfers occupied 26.4 ms of a 175.4 ms/token traced span. This leaves host dispatch of small operations as the main optimization target. The trace adds overhead, so use the uninstrumented table for throughput.
+
+## 20261128T021847Z-inkling-fa186b9b
+
+- Status: completed
+- Source commit: `58f5c73368a660f02af638d35a840e1b22d08824`
+- Engine: inkling · 58f5c73368a660f02af638d35a840e1b22d08824 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 1 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 64 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash
+- Experiment notes: Sink-aware ggml CUDA Flash Attention on the Transformers forward. Same first AIME question, async graph mode, cap and CPU split profiler as the earlier eager-attention run.
+- [Detailed stats](20261128T021847Z-inkling-fa186b9b/stats.json)
+- Mean throughput: 5.89 output tok/s
+- pass@1: 0.0% (1 problems)
