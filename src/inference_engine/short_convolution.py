@@ -21,7 +21,7 @@ def short_conv4(launch, x, state, weight):
     return output
 
 
-def forward(module, launch, fallback, hidden_states, *args, **kwargs):
+def forward(module, launch, fallback, hidden_states, dynamic_input=None, *args, **kwargs):
     cache = kwargs.get("cache")
     if (
         not args
@@ -45,7 +45,7 @@ def forward(module, launch, fallback, hidden_states, *args, **kwargs):
             and state.is_contiguous()
         ):
             return short_conv4(launch, hidden_states, state, module.conv1d.weight)
-    return fallback(hidden_states, *args, **kwargs)
+    return fallback(hidden_states, dynamic_input, *args, **kwargs)
 
 
 def install_short_convolution(model, launch):
