@@ -1,0 +1,1063 @@
+{
+  "source_commit": "a5ff30798e62ed372ea4c9fff6f624f6f714f97b",
+  "reference_experiment_commit": "5346fcb",
+  "llama_cpp_source_commit": "f5e6915c28f10330885fcb9243a93ae98d3115ab",
+  "checkpoint_sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
+  "protocol": "RTX 3080, batch size 1, one token per forward, three loop passes, 183-token AIME 2026 question 1, 16 discarded forced decode tokens and eight timed forced decode tokens. Three fresh-request windows for first-loop and all-loops. Nsight traces one separate eight-token window for all-loops, with whole-graph CUDA activity and NVTX CPU graph ranges. The other Nsight captures and the default and llama.cpp wall timings come from the earlier matched experiment.",
+  "core_window_definition": "Longest interval between successive routed CPU expert graph NVTX ranges within a forward, including the work immediately around the 36 GPU-resident layer visits. GPU activity is the union of kernels, graph spans, and device-copy intervals. Whole-graph spans may include gaps.",
+  "summary": {
+    "Default custom": {
+      "forward_ms_per_token": 77.4644465,
+      "forwards_per_second": 12.909147940532952,
+      "cpu_expert_graph_ms_per_token": 15.678603125000004
+    },
+    "First-loop graph": {
+      "forward_ms_per_token": 65.45440450000001,
+      "forwards_per_second": 15.277810678118687,
+      "cpu_expert_graph_ms_per_token": 15.489125583333381,
+      "capture_forward_ms_per_rep": [
+        89.960022,
+        87.387982,
+        85.151036
+      ]
+    },
+    "All-loop graph": {
+      "forward_ms_per_token": 46.475242375,
+      "forwards_per_second": 21.51683237994087,
+      "cpu_expert_graph_ms_per_token": 15.44876962500003,
+      "capture_forward_ms_per_rep": [
+        148.691741,
+        125.01051,
+        129.923393
+      ]
+    },
+    "Tuned llama.cpp": {
+      "forward_ms_per_token": 33.444218291666665,
+      "forwards_per_second": 29.90053441461872,
+      "cpu_expert_graph_ms_per_token": 15.48068116666668
+    }
+  },
+  "steady_forward": {
+    "Default custom": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "experts",
+      "decode_path": "native-moe",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 76.70193,
+              "prefill_ms": 2616.849183,
+              "cpu_expert_split_ms_per_token": 15.554293999999999,
+              "cpu_expert_split_prefill_ms": 1063.095413,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 77.3352465,
+              "prefill_ms": 2332.164881,
+              "cpu_expert_split_ms_per_token": 15.677254750000031,
+              "cpu_expert_split_prefill_ms": 1047.031382,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 78.356163,
+              "prefill_ms": 2327.706882,
+              "cpu_expert_split_ms_per_token": 15.804260624999984,
+              "cpu_expert_split_prefill_ms": 1048.6438129999997,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 77.4644465
+        }
+      ]
+    },
+    "First-loop graph": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "first-loop",
+      "decode_path": "native-moe",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 65.932292375,
+              "prefill_ms": 2632.903465,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 89.960022,
+              "cpu_expert_split_ms_per_token": 15.584013000000027,
+              "cpu_expert_split_prefill_ms": 1060.325553,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 65.434176625,
+              "prefill_ms": 2359.229643,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 87.387982,
+              "cpu_expert_split_ms_per_token": 15.43454300000002,
+              "cpu_expert_split_prefill_ms": 1056.517227,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 64.9967445,
+              "prefill_ms": 2328.542494,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 85.151036,
+              "cpu_expert_split_ms_per_token": 15.448820750000095,
+              "cpu_expert_split_prefill_ms": 1042.9998369999998,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 65.45440450000001
+        }
+      ]
+    },
+    "All-loop graph": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "all-loops",
+      "decode_path": "native-moe",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 47.8983555,
+              "prefill_ms": 2652.287842,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 148.691741,
+              "cpu_expert_split_ms_per_token": 15.507739625,
+              "cpu_expert_split_prefill_ms": 1073.671214,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 45.3410205,
+              "prefill_ms": 2345.6002,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 125.01051,
+              "cpu_expert_split_ms_per_token": 15.355451000000016,
+              "cpu_expert_split_prefill_ms": 1064.5365230000002,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 46.186351125,
+              "prefill_ms": 2337.881132,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 129.923393,
+              "cpu_expert_split_ms_per_token": 15.483118250000075,
+              "cpu_expert_split_prefill_ms": 1057.3086709999998,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 46.475242375
+        }
+      ]
+    },
+    "Tuned llama.cpp": {
+      "backend": "ggml",
+      "execution": "eager",
+      "decode_path": "torch",
+      "attention": "flash",
+      "short_conv": null,
+      "rms_norm": null,
+      "graph_scope": null,
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 512,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 33.37983,
+              "prefill_ms": 1670.851439,
+              "cpu_expert_split_ms_per_token": 15.519991625000017,
+              "cpu_expert_split_prefill_ms": 1087.666271,
+              "cpu_other_split_ms_per_token": 0.0020949999999999996,
+              "cpu_other_split_prefill_ms": 0.138092
+            },
+            {
+              "wall_ms_per_token": 33.737586625,
+              "prefill_ms": 1457.673717,
+              "cpu_expert_split_ms_per_token": 15.491319499999975,
+              "cpu_expert_split_prefill_ms": 1083.535623,
+              "cpu_other_split_ms_per_token": 0.0019750000000000045,
+              "cpu_other_split_prefill_ms": 0.12816399999999997
+            },
+            {
+              "wall_ms_per_token": 33.21523825,
+              "prefill_ms": 1458.246469,
+              "cpu_expert_split_ms_per_token": 15.430732375000048,
+              "cpu_expert_split_prefill_ms": 1079.112665,
+              "cpu_other_split_ms_per_token": 0.0019901250000000092,
+              "cpu_other_split_prefill_ms": 0.12062799999999996
+            }
+          ],
+          "mean_ms_per_token": 33.444218291666665
+        }
+      ]
+    }
+  },
+  "gpu_core_trace": {
+    "Default custom": {
+      "mean": {
+        "forward_wall_ms": 110.21289675,
+        "before_interval_ms": 19.45915325,
+        "interval_ms": 70.35949375,
+        "after_interval_ms": 20.39424975,
+        "gpu_activity_union_ms": 15.9934265,
+        "direct_kernel_submissions": 2246,
+        "graph_submissions": 280,
+        "async_copy_submissions": 844,
+        "longest_device_graph_ms": 0.0378085
+      },
+      "forwards": [
+        {
+          "forward_wall_ms": 112.706709,
+          "before_interval_ms": 21.166734,
+          "interval_ms": 71.418713,
+          "after_interval_ms": 20.121262,
+          "gpu_activity_union_ms": 15.995323,
+          "direct_kernel_submissions": 2246,
+          "graph_submissions": 280,
+          "async_copy_submissions": 844,
+          "longest_device_graph_ms": 0.037217
+        },
+        {
+          "forward_wall_ms": 108.654949,
+          "before_interval_ms": 19.135884,
+          "interval_ms": 69.518301,
+          "after_interval_ms": 20.000764,
+          "gpu_activity_union_ms": 16.019627,
+          "direct_kernel_submissions": 2246,
+          "graph_submissions": 280,
+          "async_copy_submissions": 844,
+          "longest_device_graph_ms": 0.043392
+        },
+        {
+          "forward_wall_ms": 108.995734,
+          "before_interval_ms": 19.079067,
+          "interval_ms": 69.272434,
+          "after_interval_ms": 20.644233,
+          "gpu_activity_union_ms": 16.006718,
+          "direct_kernel_submissions": 2246,
+          "graph_submissions": 280,
+          "async_copy_submissions": 844,
+          "longest_device_graph_ms": 0.038272
+        },
+        {
+          "forward_wall_ms": 109.30458,
+          "before_interval_ms": 19.145142,
+          "interval_ms": 69.920683,
+          "after_interval_ms": 20.238755,
+          "gpu_activity_union_ms": 16.02399,
+          "direct_kernel_submissions": 2246,
+          "graph_submissions": 280,
+          "async_copy_submissions": 844,
+          "longest_device_graph_ms": 0.036641
+        },
+        {
+          "forward_wall_ms": 110.432327,
+          "before_interval_ms": 19.048849,
+          "interval_ms": 71.483586,
+          "after_interval_ms": 19.899892,
+          "gpu_activity_union_ms": 15.976803,
+          "direct_kernel_submissions": 2246,
+          "graph_submissions": 280,
+          "async_copy_submissions": 844,
+          "longest_device_graph_ms": 0.036705
+        },
+        {
+          "forward_wall_ms": 108.933406,
+          "before_interval_ms": 19.927905,
+          "interval_ms": 69.171583,
+          "after_interval_ms": 19.833918,
+          "gpu_activity_union_ms": 15.981429,
+          "direct_kernel_submissions": 2246,
+          "graph_submissions": 280,
+          "async_copy_submissions": 844,
+          "longest_device_graph_ms": 0.036704
+        },
+        {
+          "forward_wall_ms": 112.424705,
+          "before_interval_ms": 19.099906,
+          "interval_ms": 72.175287,
+          "after_interval_ms": 21.149512,
+          "gpu_activity_union_ms": 15.976444,
+          "direct_kernel_submissions": 2246,
+          "graph_submissions": 280,
+          "async_copy_submissions": 844,
+          "longest_device_graph_ms": 0.036769
+        },
+        {
+          "forward_wall_ms": 110.250764,
+          "before_interval_ms": 19.069739,
+          "interval_ms": 69.915363,
+          "after_interval_ms": 21.265662,
+          "gpu_activity_union_ms": 15.967078,
+          "direct_kernel_submissions": 2246,
+          "graph_submissions": 280,
+          "async_copy_submissions": 844,
+          "longest_device_graph_ms": 0.036768
+        }
+      ]
+    },
+    "First-loop graph": {
+      "mean": {
+        "forward_wall_ms": 91.061289,
+        "before_interval_ms": 19.535454125,
+        "interval_ms": 51.2957595,
+        "after_interval_ms": 20.230075375,
+        "gpu_activity_union_ms": 15.52128675,
+        "direct_kernel_submissions": 1554,
+        "graph_submissions": 229,
+        "async_copy_submissions": 691,
+        "longest_device_graph_ms": 3.1366122499999998
+      },
+      "forwards": [
+        {
+          "forward_wall_ms": 91.372374,
+          "before_interval_ms": 20.553589,
+          "interval_ms": 50.729466,
+          "after_interval_ms": 20.089319,
+          "gpu_activity_union_ms": 15.507642,
+          "direct_kernel_submissions": 1554,
+          "graph_submissions": 229,
+          "async_copy_submissions": 691,
+          "longest_device_graph_ms": 3.138908
+        },
+        {
+          "forward_wall_ms": 91.98259,
+          "before_interval_ms": 19.72036,
+          "interval_ms": 51.385569,
+          "after_interval_ms": 20.876661,
+          "gpu_activity_union_ms": 15.531539,
+          "direct_kernel_submissions": 1554,
+          "graph_submissions": 229,
+          "async_copy_submissions": 691,
+          "longest_device_graph_ms": 3.135229
+        },
+        {
+          "forward_wall_ms": 91.521145,
+          "before_interval_ms": 19.696103,
+          "interval_ms": 51.069581,
+          "after_interval_ms": 20.755461,
+          "gpu_activity_union_ms": 15.520666,
+          "direct_kernel_submissions": 1554,
+          "graph_submissions": 229,
+          "async_copy_submissions": 691,
+          "longest_device_graph_ms": 3.141564
+        },
+        {
+          "forward_wall_ms": 90.218607,
+          "before_interval_ms": 18.927857,
+          "interval_ms": 51.421929,
+          "after_interval_ms": 19.868821,
+          "gpu_activity_union_ms": 15.519016,
+          "direct_kernel_submissions": 1554,
+          "graph_submissions": 229,
+          "async_copy_submissions": 691,
+          "longest_device_graph_ms": 3.134012
+        },
+        {
+          "forward_wall_ms": 91.375209,
+          "before_interval_ms": 19.772228,
+          "interval_ms": 51.673606,
+          "after_interval_ms": 19.929375,
+          "gpu_activity_union_ms": 15.542172,
+          "direct_kernel_submissions": 1554,
+          "graph_submissions": 229,
+          "async_copy_submissions": 691,
+          "longest_device_graph_ms": 3.14006
+        },
+        {
+          "forward_wall_ms": 91.468095,
+          "before_interval_ms": 19.38308,
+          "interval_ms": 51.643229,
+          "after_interval_ms": 20.441786,
+          "gpu_activity_union_ms": 15.501446,
+          "direct_kernel_submissions": 1554,
+          "graph_submissions": 229,
+          "async_copy_submissions": 691,
+          "longest_device_graph_ms": 3.134172
+        },
+        {
+          "forward_wall_ms": 90.118898,
+          "before_interval_ms": 18.953817,
+          "interval_ms": 51.153389,
+          "after_interval_ms": 20.011692,
+          "gpu_activity_union_ms": 15.530991,
+          "direct_kernel_submissions": 1554,
+          "graph_submissions": 229,
+          "async_copy_submissions": 691,
+          "longest_device_graph_ms": 3.133212
+        },
+        {
+          "forward_wall_ms": 90.433394,
+          "before_interval_ms": 19.276599,
+          "interval_ms": 51.289307,
+          "after_interval_ms": 19.867488,
+          "gpu_activity_union_ms": 15.516822,
+          "direct_kernel_submissions": 1554,
+          "graph_submissions": 229,
+          "async_copy_submissions": 691,
+          "longest_device_graph_ms": 3.135741
+        }
+      ]
+    },
+    "All-loop graph": {
+      "mean": {
+        "forward_wall_ms": 57.12375575,
+        "before_interval_ms": 20.02514325,
+        "interval_ms": 16.441935875,
+        "after_interval_ms": 20.656676625,
+        "gpu_activity_union_ms": 14.74960225,
+        "direct_kernel_submissions": 50,
+        "graph_submissions": 5,
+        "async_copy_submissions": 19,
+        "longest_device_graph_ms": 14.52033275
+      },
+      "forwards": [
+        {
+          "forward_wall_ms": 56.224083,
+          "before_interval_ms": 20.55394,
+          "interval_ms": 15.601903,
+          "after_interval_ms": 20.06824,
+          "gpu_activity_union_ms": 13.959524,
+          "direct_kernel_submissions": 50,
+          "graph_submissions": 5,
+          "async_copy_submissions": 19,
+          "longest_device_graph_ms": 13.730883
+        },
+        {
+          "forward_wall_ms": 56.71421,
+          "before_interval_ms": 19.793539,
+          "interval_ms": 16.052095,
+          "after_interval_ms": 20.868576,
+          "gpu_activity_union_ms": 14.374376,
+          "direct_kernel_submissions": 50,
+          "graph_submissions": 5,
+          "async_copy_submissions": 19,
+          "longest_device_graph_ms": 14.144518
+        },
+        {
+          "forward_wall_ms": 55.752168,
+          "before_interval_ms": 19.478633,
+          "interval_ms": 15.612633,
+          "after_interval_ms": 20.660902,
+          "gpu_activity_union_ms": 13.961987,
+          "direct_kernel_submissions": 50,
+          "graph_submissions": 5,
+          "async_copy_submissions": 19,
+          "longest_device_graph_ms": 13.732771
+        },
+        {
+          "forward_wall_ms": 59.754457,
+          "before_interval_ms": 21.452742,
+          "interval_ms": 17.693503,
+          "after_interval_ms": 20.608212,
+          "gpu_activity_union_ms": 16.016564,
+          "direct_kernel_submissions": 50,
+          "graph_submissions": 5,
+          "async_copy_submissions": 19,
+          "longest_device_graph_ms": 15.787154
+        },
+        {
+          "forward_wall_ms": 55.724596,
+          "before_interval_ms": 19.465057,
+          "interval_ms": 16.016278,
+          "after_interval_ms": 20.243261,
+          "gpu_activity_union_ms": 14.357544,
+          "direct_kernel_submissions": 50,
+          "graph_submissions": 5,
+          "async_copy_submissions": 19,
+          "longest_device_graph_ms": 14.127718
+        },
+        {
+          "forward_wall_ms": 55.788197,
+          "before_interval_ms": 20.084461,
+          "interval_ms": 15.670082,
+          "after_interval_ms": 20.033654,
+          "gpu_activity_union_ms": 13.986342,
+          "direct_kernel_submissions": 50,
+          "graph_submissions": 5,
+          "async_copy_submissions": 19,
+          "longest_device_graph_ms": 13.757956
+        },
+        {
+          "forward_wall_ms": 56.846521,
+          "before_interval_ms": 19.214814,
+          "interval_ms": 17.299878,
+          "after_interval_ms": 20.331829,
+          "gpu_activity_union_ms": 15.613552,
+          "direct_kernel_submissions": 50,
+          "graph_submissions": 5,
+          "async_copy_submissions": 19,
+          "longest_device_graph_ms": 15.383791
+        },
+        {
+          "forward_wall_ms": 60.185814,
+          "before_interval_ms": 20.15796,
+          "interval_ms": 17.589115,
+          "after_interval_ms": 22.438739,
+          "gpu_activity_union_ms": 15.726929,
+          "direct_kernel_submissions": 50,
+          "graph_submissions": 5,
+          "async_copy_submissions": 19,
+          "longest_device_graph_ms": 15.497871
+        }
+      ]
+    },
+    "Tuned llama.cpp": {
+      "mean": {
+        "forward_wall_ms": 34.61406375,
+        "before_interval_ms": 8.65449975,
+        "interval_ms": 14.607551125,
+        "after_interval_ms": 11.352012875,
+        "gpu_activity_union_ms": 14.337727625,
+        "direct_kernel_submissions": 0,
+        "graph_submissions": 20,
+        "async_copy_submissions": 4,
+        "longest_device_graph_ms": 1.064509375
+      },
+      "forwards": [
+        {
+          "forward_wall_ms": 35.675373,
+          "before_interval_ms": 9.315067,
+          "interval_ms": 14.238359,
+          "after_interval_ms": 12.121947,
+          "gpu_activity_union_ms": 13.958044,
+          "direct_kernel_submissions": 0,
+          "graph_submissions": 20,
+          "async_copy_submissions": 4,
+          "longest_device_graph_ms": 1.058505
+        },
+        {
+          "forward_wall_ms": 34.364748,
+          "before_interval_ms": 8.5363,
+          "interval_ms": 14.587761,
+          "after_interval_ms": 11.240687,
+          "gpu_activity_union_ms": 14.313726,
+          "direct_kernel_submissions": 0,
+          "graph_submissions": 20,
+          "async_copy_submissions": 4,
+          "longest_device_graph_ms": 1.024105
+        },
+        {
+          "forward_wall_ms": 34.149962,
+          "before_interval_ms": 8.447503,
+          "interval_ms": 14.521425,
+          "after_interval_ms": 11.181034,
+          "gpu_activity_union_ms": 14.2488,
+          "direct_kernel_submissions": 0,
+          "graph_submissions": 20,
+          "async_copy_submissions": 4,
+          "longest_device_graph_ms": 1.019497
+        },
+        {
+          "forward_wall_ms": 34.612439,
+          "before_interval_ms": 8.382129,
+          "interval_ms": 14.833487,
+          "after_interval_ms": 11.396823,
+          "gpu_activity_union_ms": 14.573249,
+          "direct_kernel_submissions": 0,
+          "graph_submissions": 20,
+          "async_copy_submissions": 4,
+          "longest_device_graph_ms": 1.27374
+        },
+        {
+          "forward_wall_ms": 33.931537,
+          "before_interval_ms": 8.483901,
+          "interval_ms": 14.464267,
+          "after_interval_ms": 10.983369,
+          "gpu_activity_union_ms": 14.207358,
+          "direct_kernel_submissions": 0,
+          "graph_submissions": 20,
+          "async_copy_submissions": 4,
+          "longest_device_graph_ms": 0.980329
+        },
+        {
+          "forward_wall_ms": 34.56105,
+          "before_interval_ms": 8.993397,
+          "interval_ms": 14.520463,
+          "after_interval_ms": 11.04719,
+          "gpu_activity_union_ms": 14.224575,
+          "direct_kernel_submissions": 0,
+          "graph_submissions": 20,
+          "async_copy_submissions": 4,
+          "longest_device_graph_ms": 0.981928
+        },
+        {
+          "forward_wall_ms": 35.252752,
+          "before_interval_ms": 8.55173,
+          "interval_ms": 14.981227,
+          "after_interval_ms": 11.719795,
+          "gpu_activity_union_ms": 14.722756,
+          "direct_kernel_submissions": 0,
+          "graph_submissions": 20,
+          "async_copy_submissions": 4,
+          "longest_device_graph_ms": 1.110794
+        },
+        {
+          "forward_wall_ms": 34.364649,
+          "before_interval_ms": 8.525971,
+          "interval_ms": 14.71342,
+          "after_interval_ms": 11.125258,
+          "gpu_activity_union_ms": 14.453313,
+          "direct_kernel_submissions": 0,
+          "graph_submissions": 20,
+          "async_copy_submissions": 4,
+          "longest_device_graph_ms": 1.067177
+        }
+      ]
+    }
+  },
+  "traced_windows": {
+    "Default custom": [
+      {
+        "forward_ms": 112.706709,
+        "Host model regions": 112.261986,
+        "CPU expert graphs": 16.361786,
+        "Host CUDA API": 25.985237,
+        "Host CUDA synchronization": 0.771935,
+        "GPU kernels and graphs": 17.993158,
+        "Any GPU activity": 19.311985,
+        "GPU copies and memset": 1.318827
+      },
+      {
+        "forward_ms": 108.654949,
+        "Host model regions": 108.431495,
+        "CPU expert graphs": 15.715729,
+        "Host CUDA API": 25.084577,
+        "Host CUDA synchronization": 0.681462,
+        "GPU kernels and graphs": 17.999189,
+        "Any GPU activity": 19.319876,
+        "GPU copies and memset": 1.320687
+      },
+      {
+        "forward_ms": 108.995734,
+        "Host model regions": 108.758917,
+        "CPU expert graphs": 16.203424,
+        "Host CUDA API": 25.009712,
+        "Host CUDA synchronization": 0.677343,
+        "GPU kernels and graphs": 17.992049,
+        "Any GPU activity": 19.312477,
+        "GPU copies and memset": 1.320428
+      },
+      {
+        "forward_ms": 109.30458,
+        "Host model regions": 109.075475,
+        "CPU expert graphs": 15.800513,
+        "Host CUDA API": 25.311246,
+        "Host CUDA synchronization": 0.681947,
+        "GPU kernels and graphs": 18.005064,
+        "Any GPU activity": 19.325201,
+        "GPU copies and memset": 1.320137
+      },
+      {
+        "forward_ms": 110.432327,
+        "Host model regions": 110.19598,
+        "CPU expert graphs": 15.647888,
+        "Host CUDA API": 25.70671,
+        "Host CUDA synchronization": 0.669404,
+        "GPU kernels and graphs": 17.961623,
+        "Any GPU activity": 19.277886,
+        "GPU copies and memset": 1.316263
+      },
+      {
+        "forward_ms": 108.933406,
+        "Host model regions": 108.701467,
+        "CPU expert graphs": 15.807314,
+        "Host CUDA API": 25.097484,
+        "Host CUDA synchronization": 0.756072,
+        "GPU kernels and graphs": 17.975811,
+        "Any GPU activity": 19.296435,
+        "GPU copies and memset": 1.320624
+      },
+      {
+        "forward_ms": 112.424705,
+        "Host model regions": 112.196462,
+        "CPU expert graphs": 16.61678,
+        "Host CUDA API": 26.210338,
+        "Host CUDA synchronization": 0.685282,
+        "GPU kernels and graphs": 17.960461,
+        "Any GPU activity": 19.278616,
+        "GPU copies and memset": 1.318155
+      },
+      {
+        "forward_ms": 110.250764,
+        "Host model regions": 110.022741,
+        "CPU expert graphs": 16.66482,
+        "Host CUDA API": 25.38478,
+        "Host CUDA synchronization": 0.679877,
+        "GPU kernels and graphs": 17.94789,
+        "Any GPU activity": 19.266014,
+        "GPU copies and memset": 1.318124
+      }
+    ],
+    "First-loop graph": [
+      {
+        "forward_ms": 91.372374,
+        "Host model regions": 90.964009,
+        "CPU expert graphs": 16.222378,
+        "Host CUDA API": 20.41117,
+        "Host CUDA synchronization": 0.737664,
+        "GPU kernels and graphs": 17.686857,
+        "Any GPU activity": 18.810322,
+        "GPU copies and memset": 1.123465
+      },
+      {
+        "forward_ms": 91.98259,
+        "Host model regions": 91.756121,
+        "CPU expert graphs": 16.205678,
+        "Host CUDA API": 20.72072,
+        "Host CUDA synchronization": 0.875476,
+        "GPU kernels and graphs": 17.735058,
+        "Any GPU activity": 18.86783,
+        "GPU copies and memset": 1.132772
+      },
+      {
+        "forward_ms": 91.521145,
+        "Host model regions": 91.291181,
+        "CPU expert graphs": 16.259439,
+        "Host CUDA API": 20.841836,
+        "Host CUDA synchronization": 0.842521,
+        "GPU kernels and graphs": 17.71205,
+        "Any GPU activity": 18.845501,
+        "GPU copies and memset": 1.133451
+      },
+      {
+        "forward_ms": 90.218607,
+        "Host model regions": 89.988691,
+        "CPU expert graphs": 15.626009,
+        "Host CUDA API": 20.368459,
+        "Host CUDA synchronization": 0.682909,
+        "GPU kernels and graphs": 17.693727,
+        "Any GPU activity": 18.819847,
+        "GPU copies and memset": 1.12612
+      },
+      {
+        "forward_ms": 91.375209,
+        "Host model regions": 91.125665,
+        "CPU expert graphs": 15.946384,
+        "Host CUDA API": 20.678098,
+        "Host CUDA synchronization": 0.88638,
+        "GPU kernels and graphs": 17.72677,
+        "Any GPU activity": 18.856862,
+        "GPU copies and memset": 1.130092
+      },
+      {
+        "forward_ms": 91.468095,
+        "Host model regions": 91.24403,
+        "CPU expert graphs": 16.049963,
+        "Host CUDA API": 20.930558,
+        "Host CUDA synchronization": 0.842477,
+        "GPU kernels and graphs": 17.717362,
+        "Any GPU activity": 18.847678,
+        "GPU copies and memset": 1.130316
+      },
+      {
+        "forward_ms": 90.118898,
+        "Host model regions": 89.883881,
+        "CPU expert graphs": 15.84668,
+        "Host CUDA API": 20.346285,
+        "Host CUDA synchronization": 0.665144,
+        "GPU kernels and graphs": 17.702468,
+        "Any GPU activity": 18.832432,
+        "GPU copies and memset": 1.129964
+      },
+      {
+        "forward_ms": 90.433394,
+        "Host model regions": 90.182879,
+        "CPU expert graphs": 15.758207,
+        "Host CUDA API": 20.348101,
+        "Host CUDA synchronization": 0.740676,
+        "GPU kernels and graphs": 17.70298,
+        "Any GPU activity": 18.83054,
+        "GPU copies and memset": 1.12756
+      }
+    ],
+    "All-loop graph": [
+      {
+        "forward_ms": 56.224083,
+        "Host model regions": 55.751528,
+        "CPU expert graphs": 16.125702,
+        "Host CUDA API": 19.076309,
+        "Host CUDA synchronization": 0.757134,
+        "GPU kernels and graphs": 16.998911,
+        "Any GPU activity": 17.256897,
+        "GPU copies and memset": 0.257986
+      },
+      {
+        "forward_ms": 56.71421,
+        "Host model regions": 56.485577,
+        "CPU expert graphs": 15.704518,
+        "Host CUDA API": 19.897433,
+        "Host CUDA synchronization": 0.869644,
+        "GPU kernels and graphs": 17.437059,
+        "Any GPU activity": 17.707013,
+        "GPU copies and memset": 0.269954
+      },
+      {
+        "forward_ms": 55.752168,
+        "Host model regions": 55.478501,
+        "CPU expert graphs": 15.712515,
+        "Host CUDA API": 19.172857,
+        "Host CUDA synchronization": 0.713683,
+        "GPU kernels and graphs": 17.018233,
+        "Any GPU activity": 17.277723,
+        "GPU copies and memset": 0.25949
+      },
+      {
+        "forward_ms": 59.754457,
+        "Host model regions": 59.503432,
+        "CPU expert graphs": 15.815779,
+        "Host CUDA API": 21.649904,
+        "Host CUDA synchronization": 0.687497,
+        "GPU kernels and graphs": 19.06187,
+        "Any GPU activity": 19.320784,
+        "GPU copies and memset": 0.258914
+      },
+      {
+        "forward_ms": 55.724596,
+        "Host model regions": 55.488921,
+        "CPU expert graphs": 15.506238,
+        "Host CUDA API": 19.464872,
+        "Host CUDA synchronization": 0.754046,
+        "GPU kernels and graphs": 17.399841,
+        "Any GPU activity": 17.659074,
+        "GPU copies and memset": 0.259233
+      },
+      {
+        "forward_ms": 55.788197,
+        "Host model regions": 55.549004,
+        "CPU expert graphs": 15.924916,
+        "Host CUDA API": 19.203567,
+        "Host CUDA synchronization": 0.759376,
+        "GPU kernels and graphs": 17.066877,
+        "Any GPU activity": 17.326717,
+        "GPU copies and memset": 0.25984
+      },
+      {
+        "forward_ms": 56.846521,
+        "Host model regions": 56.613971,
+        "CPU expert graphs": 15.607222,
+        "Host CUDA API": 20.623143,
+        "Host CUDA synchronization": 0.763099,
+        "GPU kernels and graphs": 18.658342,
+        "Any GPU activity": 18.917096,
+        "GPU copies and memset": 0.258754
+      },
+      {
+        "forward_ms": 60.185814,
+        "Host model regions": 59.937613,
+        "CPU expert graphs": 16.963853,
+        "Host CUDA API": 21.157294,
+        "Host CUDA synchronization": 0.748798,
+        "GPU kernels and graphs": 18.769572,
+        "Any GPU activity": 19.028358,
+        "GPU copies and memset": 0.258786
+      }
+    ],
+    "Tuned llama.cpp": [
+      {
+        "forward_ms": 35.675373,
+        "Other ggml CPU graphs": 0.007654,
+        "CPU expert graphs": 16.493922,
+        "Host CUDA synchronization": 16.433033,
+        "Host CUDA API": 2.278071,
+        "GPU kernels and graphs": 17.007768,
+        "Any GPU activity": 17.146937,
+        "GPU copies and memset": 0.139169
+      },
+      {
+        "forward_ms": 34.364748,
+        "Other ggml CPU graphs": 0.003146,
+        "CPU expert graphs": 15.602665,
+        "Host CUDA synchronization": 16.136608,
+        "Host CUDA API": 2.221803,
+        "GPU kernels and graphs": 17.343738,
+        "Any GPU activity": 17.472507,
+        "GPU copies and memset": 0.128769
+      },
+      {
+        "forward_ms": 34.149962,
+        "Other ggml CPU graphs": 0.002565,
+        "CPU expert graphs": 15.512396,
+        "Host CUDA synchronization": 16.135492,
+        "Host CUDA API": 2.120273,
+        "GPU kernels and graphs": 17.275802,
+        "Any GPU activity": 17.404636,
+        "GPU copies and memset": 0.128834
+      },
+      {
+        "forward_ms": 34.612439,
+        "Other ggml CPU graphs": 0.003016,
+        "CPU expert graphs": 15.481654,
+        "Host CUDA synchronization": 16.668038,
+        "Host CUDA API": 2.091533,
+        "GPU kernels and graphs": 17.605629,
+        "Any GPU activity": 17.735933,
+        "GPU copies and memset": 0.130304
+      },
+      {
+        "forward_ms": 33.931537,
+        "Other ggml CPU graphs": 0.003085,
+        "CPU expert graphs": 15.371376,
+        "Host CUDA synchronization": 16.079931,
+        "Host CUDA API": 2.087539,
+        "GPU kernels and graphs": 17.235352,
+        "Any GPU activity": 17.364601,
+        "GPU copies and memset": 0.129249
+      },
+      {
+        "forward_ms": 34.56105,
+        "Other ggml CPU graphs": 0.002594,
+        "CPU expert graphs": 15.826842,
+        "Host CUDA synchronization": 16.136765,
+        "Host CUDA API": 2.166984,
+        "GPU kernels and graphs": 17.254648,
+        "Any GPU activity": 17.383544,
+        "GPU copies and memset": 0.128896
+      },
+      {
+        "forward_ms": 35.252752,
+        "Other ggml CPU graphs": 0.002785,
+        "CPU expert graphs": 15.684028,
+        "Host CUDA synchronization": 17.112758,
+        "Host CUDA API": 2.087507,
+        "GPU kernels and graphs": 17.760798,
+        "Any GPU activity": 17.891582,
+        "GPU copies and memset": 0.130784
+      },
+      {
+        "forward_ms": 34.364649,
+        "Other ggml CPU graphs": 0.002675,
+        "CPU expert graphs": 15.536492,
+        "Host CUDA synchronization": 16.335312,
+        "Host CUDA API": 2.091194,
+        "GPU kernels and graphs": 17.482845,
+        "Any GPU activity": 17.612351,
+        "GPU copies and memset": 0.129506
+      }
+    ]
+  },
+  "all_loop_launches_by_scope": {
+    "outside_scopes": {
+      "cudaMemcpyAsync_v3020": 1.0,
+      "cudaLaunchKernel_v7000": 3.0
+    },
+    "embed_tokens": {
+      "cudaMemcpyAsync_v3020": 2.0
+    },
+    "rms_norm": {
+      "cudaLaunchKernel_v7000": 30.0
+    },
+    "model_setup_and_loop_bookkeeping": {
+      "cudaLaunchKernel_v7000": 43.0
+    },
+    "attention_other": {
+      "cudaLaunchKernel_v7000": 460.0,
+      "cudaMemcpyAsync_v3020": 24.0,
+      "cudaGraphLaunch_v10000": 12.0
+    },
+    "static_short_convolution": {
+      "cudaLaunchKernel_v7000": 44.0
+    },
+    "kv_update": {
+      "cudaLaunchKernel_v7000": 12.0
+    },
+    "decoder_layer_other": {
+      "cudaLaunchKernel_v7000": 24.0,
+      "cudaMemcpyAsync_v3020": 3.0,
+      "cudaGraphLaunch_v10000": 1.0
+    },
+    "residual_and_message_mixing": {
+      "cudaMemcpyAsync_v3020": 76.0,
+      "cudaGraphLaunch_v10000": 24.0
+    },
+    "router": {
+      "cudaMemcpyAsync_v3020": 48.0,
+      "cudaGraphLaunch_v10000": 12.0
+    },
+    "cpu_experts": {
+      "cudaMemcpyAsync_v3020": 48.0
+    },
+    "dynamic_short_convolution": {
+      "cudaMemcpyAsync_v3020": 8.0,
+      "cudaGraphLaunch_v10000": 4.0,
+      "cudaLaunchKernel_v7000": 40.0
+    },
+    "lm_head": {
+      "cudaMemcpyAsync_v3020": 2.0,
+      "cudaGraphLaunch_v10000": 1.0
+    }
+  },
+  "first_cpu_expert_after_gpu_loop_copy": {
+    "bytes": 64,
+    "direction": "device to pageable host",
+    "host_api_ms_per_forward": [
+      11.632948,
+      12.098539,
+      11.673464,
+      13.719749,
+      12.088149,
+      11.682011,
+      13.341121,
+      13.309452
+    ],
+    "device_copy_ms_per_forward": [
+      0.00096,
+      0.00128,
+      0.00096,
+      0.001536,
+      0.00128,
+      0.001024,
+      0.001408,
+      0.00144
+    ],
+    "host_api_mean_ms": 12.443179125,
+    "device_copy_mean_ms": 0.0012360000000000001
+  }
+}

@@ -562,3 +562,33 @@ The Nsight captures use the same eight measured tokens. The table describes the 
 The first custom pass now has a single 3.14 ms device graph span. Nsight records 692 fewer direct kernel submissions per token in the loop interval. The device activity union changed by 0.47 ms while the traced interval shrank by 19.06 ms. The timeline shows separated GPU submissions throughout the two later passes. llama.cpp submits its 20 graphs in succession and keeps the GPU active for almost the entire interval. [Timeline PNG](profiling/first-loop-graph/decode-timeline.png) · [Perfetto trace](profiling/first-loop-graph/decode-perfetto.json.gz) · [Per-repetition timings and trace statistics](profiling/first-loop-graph/stats.json)
 
 The first-loop graph preserved all full-vocabulary logits at 12 arithmetic positions, 37 AIME problem 5 positions, and eight forced positions around the 256-key transition. The test also matched bitwise hashes of each captured layer's FP16 keys/values, FP32 convolution history and KV length at all eight boundary positions. It verifies graph use at positions 253–255 and fallback at positions 256–258. The native CUDA smoke test passed.
+
+## One CUDA graph for all three GPU loop passes
+
+Source `a5ff307`. `--graph-scope all-loops` records all 36 visits to GPU layers 6–17 in one graph, including the previous-pass message reads and message gates. The graph writes each pass's own FP16 KV and FP32 convolution state. The Transformers scheduler consumes the recorded layer outputs and runs the surrounding layers. Checkpoint, cache precision, expert placement, and loop depth match the first-pass experiment.
+
+The first-pass and all-pass runs each repeated the same 183-token AIME problem 1 prompt three times. Each repetition discarded 16 forced continuation steps and timed eight more one-token forwards. The default and tuned llama.cpp references are from the previous matched experiment at `5346fcb`.
+
+| Mode | Forward ms/token | Forwards/s | Routed CPU compute ms/token |
+| --- | ---: | ---: | ---: |
+| Default custom | 77.46 | 12.91 | 15.68 |
+| First-loop graph, repeated | 65.45 | 15.28 | 15.49 |
+| All-loop graph | 46.48 | 21.52 | 15.45 |
+| Tuned llama.cpp | 33.44 | 29.90 | 15.48 |
+
+One replay of all three passes cut latency 29.0% versus the first-pass graph and 40.0% versus the default. The graph covered all 24 measured forwards. It captures per request after two ordinary decode steps and uses the 256-key attention bucket. The forward containing capture took 125.01–148.69 ms during the discarded warm-up.
+
+| Traced CUDA activity per forward | First-loop graph | All-loop graph | Tuned llama.cpp |
+| --- | ---: | ---: | ---: |
+| Interval between CPU expert sections | 51.30 ms | 16.44 ms | 14.61 ms |
+| GPU activity union in that interval | 15.52 ms | 14.75 ms | 14.34 ms |
+| Longest graph span in the interval | 3.14 ms | 14.52 ms | 1.06 ms |
+| Direct kernel submissions in the interval | 1,554 | 50 | 0 |
+| CUDA graph submissions in the interval | 229 | 5 | 20 |
+| Wall time before and after that interval | 39.77 ms | 40.68 ms | 20.01 ms |
+
+The GPU loop is within 1.83 ms of llama.cpp under Nsight. The surrounding layers account for 20.68 ms of the 22.51 ms traced wall-time gap. In the separate untraced runs, routed CPU graph compute stays near 15.5 ms, and the overall gap is 13.03 ms. The new trace attributes 460 of 656 direct launches in the full forward to the attention bodies outside the replay. Capturing the GPU attention and routing leading up to each CPU expert call is the next target supported by this profile. [Timeline PNG](profiling/all-loops-graph/decode-timeline.png) · [Perfetto trace](profiling/all-loops-graph/decode-perfetto.json.gz) · [Timings and trace statistics](profiling/all-loops-graph/stats.json)
+
+The long CUDA API span overlapping the all-pass replay belongs to a 64-byte device-to-host copy in the first following CPU expert call. CUPTI correlates an average 12.44 ms host call with 1.24 µs of device copy activity. The CPU call is waiting for the queued GPU work.
+
+Both graph scopes matched the default bit for bit on 57 full-vocabulary logit rows. They also matched FP16 KV, FP32 convolution history, and cache lengths for all 36 loop visits at eight positions around the 256-token boundary.
