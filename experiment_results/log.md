@@ -618,3 +618,20 @@ Outer attention capture cut warmed latency by 18.8%. All 12 attention graphs rep
 The attention call now stages its inputs and submits the replay. The graph contains the previous dynamic convolution and KV-update launches as well. The remaining 124 direct kernel submissions are outside these attention blocks, including model setup, RMSNorm and the convolutions after attention and MoE. The separate untraced comparison is 4.66 ms per forward behind tuned llama.cpp. [Timeline PNG](profiling/outer-attention-graphs/decode-timeline.png) · [Perfetto trace](profiling/outer-attention-graphs/decode-perfetto.json.gz) · [Timings and launch counts](profiling/outer-attention-graphs/stats.json)
 
 Parity matched all 57 full-vocabulary logit rows bit for bit. FP16 KV, FP32 convolution history and cache lengths matched for all 48 cache entries at eight positions around the cutoff. The outer graphs replayed at positions 253–255 and regular attention handled positions 256–258.
+
+## CUDA graph replay across context lengths
+
+Sources `d1e383f` and `1be1c98`. The first prototype recorded a single 256-key Flash Attention shape and stopped replaying when the KV view outgrew it. The new path captures each ordinary 256-key Flash Attention bucket as needed. The first forward at a new shape uses regular execution to grow KV storage and initialize ggml scratch. The next forward captures the new graph. The outer attention graphs track their shape independently, so a full-attention bucket change after the sliding window is saturated only recaptures the affected outer graphs. vLLM's Flash Attention backend passes used sequence lengths and page tables as inputs to its kernel. This experiment keeps the existing ggml kernels and their padded shapes. [vLLM Flash Attention backend](https://docs.vllm.ai/en/stable/api/vllm/v1/attention/backends/flash_attn/)
+
+After the 1,024-token sliding window wraps, the native write uses the position modulo the window. A graph kernel copies the live KV into fixed-address buffers in chronological order. This preserves the key order and FP16 values used by ordinary attention. Bitwise parity covered 65 full-model logit positions. It also covered all 48 cache entries at eight positions around each of the transitions at 256 and 1,024. The graphs resumed at positions 257 and 1,025. A separate synthetic CUDA graph test compared full and sliding KV through position 12,287.
+
+The first short rerun ran out of VRAM during an outer attention capture. PyTorch had allocated 286 MiB in graph-private pools at the point of failure. The outer attention captures now share one scratch pool and copy each result inside its graph into a separate persistent output buffer. These graphs replay serially. The short rerun completed at 38.35 ms per forward, compared with 38.11 ms in the prior short-context experiment. [PyTorch graph memory management](https://docs.pytorch.org/docs/main/notes/cuda.html#sharing-memory-across-captures)
+
+The long-context microbenchmark pads AIME 2026 problem 1 to 1,273 prompt tokens with repeated ordinary text tokens. Both paths consume the same forced continuation, cross position 1,280 during 16 discarded decode steps, and time positions 1,289–1,296. Each mode repeats this window three times.
+
+| 1,273-token prompt | Forward ms/token | Forwards/s | Routed CPU compute ms/token |
+| --- | ---: | ---: | ---: |
+| Default native path | 80.17 | 12.47 | 15.68 |
+| All-loop and outer attention graphs | 38.83 | 25.75 | 15.57 |
+
+The extended graph reduced warmed latency by 51.6%. Each timed token used one loop replay and all 12 surrounding attention replays. The most recent capture step in each discarded warm-up took 119.68–123.26 ms, including the rest of that forward. [Per-repetition timings and parity counts](profiling/decode-context-buckets/stats.json)

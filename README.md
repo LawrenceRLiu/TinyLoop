@@ -61,7 +61,7 @@ uv run --locked python scripts/profile_decode.py --execution async-graphs
 LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --component-times
 LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --graph-scope all-loops
 LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --graph-scope all-loops-attention
-LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --prefill-tokens 1030 --graph-scope all-loops-attention
+LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --prefill-tokens 1273 --graph-scope all-loops-attention
 uv run --locked python scripts/benchmark_single_turn.py --engine inkling --limit 1 --reps 1 --max-tokens 64
 ```
 

@@ -1,0 +1,299 @@
+{
+  "source_commit": "1be1c989adbbec627fcc46a3a55697d8a2e939fd",
+  "prior_experiment_commit": "f9bd1fa",
+  "checkpoint_sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
+  "protocol": "RTX 3080, batch size 1, one token per forward, three loop passes. Recorded AIME 2026 problem 1 trace, 16 discarded forced decode steps then eight measured steps in each of three requests. The long groups add repeated ordinary text tokens within the recorded prompt to reach 1273 prefill tokens. They cross position 1280 during warm-up and time query positions 1289\u20131296. The short run uses the native 183-token prompt. The prior short graph data is reused from the matched experiment at f9bd1fa.",
+  "summary": {
+    "short_graph": {
+      "prefill_tokens": 183,
+      "forward_ms_per_token": 38.34551966666667,
+      "forwards_per_second": 26.078666000432086,
+      "cpu_expert_graph_ms_per_token": 15.873482791666683,
+      "last_capture_forward_ms_per_rep": [
+        162.87112,
+        137.542851,
+        134.006047
+      ]
+    },
+    "long_control": {
+      "prefill_tokens": 1273,
+      "forward_ms_per_token": 80.167755375,
+      "forwards_per_second": 12.473843072221603,
+      "cpu_expert_graph_ms_per_token": 15.676140583333185
+    },
+    "long_graph": {
+      "prefill_tokens": 1273,
+      "forward_ms_per_token": 38.83296225,
+      "forwards_per_second": 25.751319035673102,
+      "cpu_expert_graph_ms_per_token": 15.566151958333421,
+      "last_capture_forward_ms_per_rep": [
+        123.26054,
+        122.014652,
+        119.676055
+      ]
+    },
+    "short_prior_graph": {
+      "prefill_tokens": 183,
+      "forward_ms_per_token": 38.10574891666667,
+      "forwards_per_second": 26.242759384860708,
+      "cpu_expert_graph_ms_per_token": 15.554106499999989
+    }
+  },
+  "forward": {
+    "short_graph": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "all-loops-attention",
+      "decode_path": "native-moe",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 38.98637425,
+              "prefill_ms": 2683.513251,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 162.87112,
+              "outer_attention_replays": 96,
+              "cpu_expert_split_ms_per_token": 16.566373249999998,
+              "cpu_expert_split_prefill_ms": 1067.474618,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 38.03334425,
+              "prefill_ms": 2438.335109,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 137.542851,
+              "outer_attention_replays": 96,
+              "cpu_expert_split_ms_per_token": 15.579838375000008,
+              "cpu_expert_split_prefill_ms": 1103.408078,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 38.0168405,
+              "prefill_ms": 2430.513707,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 134.006047,
+              "outer_attention_replays": 96,
+              "cpu_expert_split_ms_per_token": 15.474236750000046,
+              "cpu_expert_split_prefill_ms": 1092.897629,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 38.34551966666667
+        }
+      ]
+    },
+    "long_control": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "experts",
+      "decode_path": "native-moe",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 1273,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 80.243944125,
+              "prefill_ms": 12351.295648,
+              "cpu_expert_split_ms_per_token": 15.574544999999944,
+              "cpu_expert_split_prefill_ms": 6254.794922,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 79.436501375,
+              "prefill_ms": 12554.502604,
+              "cpu_expert_split_ms_per_token": 15.73544862499989,
+              "cpu_expert_split_prefill_ms": 6144.838966,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 80.822820625,
+              "prefill_ms": 12450.766947,
+              "cpu_expert_split_ms_per_token": 15.718428124999718,
+              "cpu_expert_split_prefill_ms": 6129.550389000002,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 80.167755375
+        }
+      ]
+    },
+    "long_graph": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "all-loops-attention",
+      "decode_path": "native-moe",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 1273,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 38.6978535,
+              "prefill_ms": 12210.25093,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 123.26054,
+              "outer_attention_replays": 96,
+              "cpu_expert_split_ms_per_token": 15.68262075000007,
+              "cpu_expert_split_prefill_ms": 6118.495448,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 39.296194875,
+              "prefill_ms": 12474.724381,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 122.014652,
+              "outer_attention_replays": 96,
+              "cpu_expert_split_ms_per_token": 15.66066812500003,
+              "cpu_expert_split_prefill_ms": 6117.635750999999,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 38.504838375,
+              "prefill_ms": 12426.446036,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 119.676055,
+              "outer_attention_replays": 96,
+              "cpu_expert_split_ms_per_token": 15.355167000000165,
+              "cpu_expert_split_prefill_ms": 6087.462136,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 38.83296225
+        }
+      ]
+    },
+    "short_prior_graph": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "all-loops-attention",
+      "decode_path": "native-moe",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 38.540257375,
+              "prefill_ms": 2661.503883,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 161.965018,
+              "outer_attention_replays": 96,
+              "cpu_expert_split_ms_per_token": 15.558378500000003,
+              "cpu_expert_split_prefill_ms": 1058.050221,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 38.159439625,
+              "prefill_ms": 2346.751708,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 139.611139,
+              "outer_attention_replays": 96,
+              "cpu_expert_split_ms_per_token": 15.637706624999964,
+              "cpu_expert_split_prefill_ms": 1042.4797540000002,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 37.61754975,
+              "prefill_ms": 2380.659902,
+              "loop_replays": 8,
+              "loop_capture_forward_ms": 144.322032,
+              "outer_attention_replays": 96,
+              "cpu_expert_split_ms_per_token": 15.466234374999999,
+              "cpu_expert_split_prefill_ms": 1063.813775,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 38.10574891666667
+        }
+      ]
+    }
+  },
+  "parity": {
+    "logit_positions": {
+      "arithmetic": 12,
+      "aime_problem_5": 37,
+      "boundary_256": 8,
+      "boundary_1024": 8
+    },
+    "cache_entries_per_position": 48,
+    "loop_replays_at_each_boundary": [
+      0,
+      0,
+      1,
+      2,
+      3,
+      3,
+      4,
+      5
+    ],
+    "outer_attention_replays_at_each_boundary": [
+      0,
+      0,
+      12,
+      24,
+      36,
+      36,
+      48,
+      60
+    ],
+    "synthetic_kv_only_near_limit": {
+      "positions": [
+        12284,
+        12287
+      ],
+      "layer_types": [
+        "sliding",
+        "full"
+      ]
+    }
+  },
+  "native_control_source_commit": "d1e383f5403fed5beea426843879d2d8f3a154f9"
+}
