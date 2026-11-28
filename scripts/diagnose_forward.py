@@ -25,6 +25,7 @@ def capture(trace, path):
     token = prefix(runtime, trace)
     names = [
         "q_linear",
+        "flash",
         "embd",
         "Qcur-0",
         "Kcur-0",
@@ -72,6 +73,11 @@ def compare(trace, path):
         activations["q_input"] = inputs[0].detach().flatten().cpu().numpy()
 
     handles.append(q.linear.register_forward_pre_hook(save_q_input))
+
+    def save_attention(module, inputs):
+        activations["flash"] = inputs[0].detach().flatten().cpu().numpy()
+
+    handles.append(layer0.self_attn.o_proj.register_forward_pre_hook(save_attention))
 
     def route(module, inputs, output):
         slot = SLOTS[call]
@@ -142,6 +148,19 @@ def compare(trace, path):
     with torch.inference_mode():
         x = torch.tensor(reference["q_input"].reshape(1, 1, -1), device="cuda")
         replay = q.linear(x).flatten().cpu().numpy()
+        block_input = torch.tensor(reference["input"].reshape(1, 1, -1), device="cuda")
+        shared_moe = layer0.mlp(block_input).flatten().cpu().numpy()
+        # Use the fused kernel's actual Q, FP16 KV, and FP16 mask. Inkling
+        # subtracts its sink from the mask so the extra sink logit is zero.
+        query, key, value, mask = [
+            torch.tensor(reference[f"flash_input_{i}"].copy(), device="cuda").float()
+            for i in range(4)
+        ]
+        key = key.repeat_interleave(query.shape[1] // key.shape[1], dim=1)
+        value = value.repeat_interleave(query.shape[1] // value.shape[1], dim=1)
+        scores = (query @ key.transpose(-2, -1)) * query.shape[-1] ** -0.5 + mask
+        probs = torch.nn.functional.pad(scores, (0, 1)).softmax(dim=-1)[..., :-1]
+        shared_attention = (probs @ value).transpose(1, 2).flatten().cpu().numpy()
     print(
         json.dumps(
             {
@@ -149,6 +168,10 @@ def compare(trace, path):
                 "layer_slots": SLOTS,
                 "errors": diffs,
                 "missing_reference_experts_by_slot": missed,
+                "shared_input_attention_eager_vs_flash": errors(
+                    shared_attention, reference["flash"]
+                ),
+                "shared_input_cpu_moe": errors(shared_moe, reference["output"]),
                 "shared_input_q_projection": errors(replay, reference["q_linear"]),
                 "forced_routing_logits": errors(fwd.logits(), reference["logits"]),
                 "traced_reference_top8_logp_error_vs_server": trace_error(

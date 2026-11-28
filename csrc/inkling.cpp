@@ -27,12 +27,19 @@ struct BlockTrace {
     ggml_tensor * down = nullptr;
 
     static py::array read(ggml_tensor * t) {
-        if (!ggml_is_contiguous(t) || (t->type != GGML_TYPE_I32 && t->type != GGML_TYPE_F32))
-            throw std::runtime_error("Unexpected block trace tensor layout");
-        std::vector<py::ssize_t> shape = {t->ne[2], t->ne[1], t->ne[0]};
-        py::array a(t->type == GGML_TYPE_I32 ? py::dtype::of<int>() : py::dtype::of<float>(), shape);
-        ggml_backend_tensor_get(t, a.mutable_data(), 0, a.nbytes());
-        return a;
+        auto dtype = t->type == GGML_TYPE_I32 ? py::dtype::of<int>() :
+                     t->type == GGML_TYPE_F16 ? py::dtype("float16") : py::dtype::of<float>();
+        if (t->type != GGML_TYPE_I32 && t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16)
+            throw std::runtime_error("Unexpected trace dtype");
+        std::vector<py::ssize_t> shape, strides;
+        for (int d = 3; d >= 0; --d) {
+            shape.push_back(t->ne[d]);
+            strides.push_back(t->nb[d]);
+        }
+        std::vector<uint8_t> storage(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, storage.data(), 0, storage.size());
+        // With no base object pybind11 copies the strided view into owned memory.
+        return py::array(dtype, shape, strides, storage.data());
     }
 
     static bool observe(ggml_tensor * t, bool ask, void * user) {
@@ -47,7 +54,14 @@ struct BlockTrace {
                            (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_I32);
         const bool q = trace.requested.count("q_linear") && t->op == GGML_OP_MUL_MAT &&
                        std::string(t->src[0]->name) == "blk.0.attn_q.weight";
-        if (ask) return gate || down || result || named || q;
+        const bool flash = trace.requested.count("flash") && t->op == GGML_OP_FLASH_ATTN_EXT &&
+                           !trace.values.contains("flash");
+        if (ask) return gate || down || result || named || q || flash;
+        if (flash) {
+            for (int i = 0; i < 4; ++i)
+                trace.values[py::str("flash_input_" + std::to_string(i))] = read(t->src[i]);
+            trace.values["flash"] = read(t);
+        }
         if (named) trace.values[py::str(name)] = read(t);
         if (q) {
             trace.values["q_input"] = read(t->src[1]);
