@@ -392,3 +392,45 @@ AIME question 1 used the same 183-token prompt and continuation, async projectio
 The corrected path reduced forward latency by 13.01 ms/token. The independently instrumented convolution scope fell by 12.27 ms/token. The new kernel took 0.31 ms/token across its 176 device launches. Graph launch and async copy counts stayed at 689 and 1,877 per token. The remaining ordinary launches include 3,735 calls to the two main generic elementwise kernels and 362 generic reductions. The data supports testing RMSNorm fusion and fusing the relative-bias/mask preparation separately from removing copies at the packed projection boundary or covering larger GPU regions with graphs.
 
 Full GPU pytest reported 12 passes and the documented expected llama.cpp near-tie at AIME token 37. Fused decode matched the optimized PyTorch control bit for bit on logits and greedy IDs at 12 arithmetic and 37 AIME positions. This ablation measured a short fixed-token forward interval. [Raw timing windows, component timings and CUDA summaries](profiling/short-convolution-ablation.json)
+
+## Attribute ordinary CUDA launches during fused decode
+
+At `9082fee`, wrapped the custom forward's named components with NVTX and assigned host CUDA calls to the innermost active range on the issuing thread. The Nsight capture used whole-graph tracing during eight warmed decode steps on the fixed AIME question 1 continuation. Separate wall timing used two processes per mode and three windows per process, in the order async, async-graphs, async-graphs, async. Both modes use Flash Attention, fused static short convolution and the same 183-token prompt, three loop passes and 16 discarded decode steps before each measured window.
+
+```sh
+nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none --cuda-graph-trace=graph \
+  --capture-range=cudaProfilerApi --capture-range-end=stop -o /tmp/inkling-launch-scopes \
+  uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json \
+  --warmup-steps 16 --execution async-graphs --attention flash --short-conv fused --nsys --launch-scopes
+nsys export --type sqlite --output /tmp/inkling-launch-scopes.sqlite /tmp/inkling-launch-scopes.nsys-rep
+uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json \
+  --warmup-steps 16 --summarize-nsys /tmp/inkling-launch-scopes.sqlite
+```
+
+The annotated capture reconciled exactly with the unannotated fused-convolution trace. Counts are per token. Nsight reports a graph replay as one submission and hides its internal kernels.
+
+| Exclusive component | Direct kernel launches | Graph launches | Async copies |
+| --- | ---: | ---: | ---: |
+| RMSNorm | 924 | 0 | 0 |
+| GPU experts | 864 | 72 | 216 |
+| Relative-position bias | 736 | 48 | 144 |
+| Attention body including sinks, mask and Flash Attention | 528 | 48 | 96 |
+| Q projection and associated ops | 400 | 48 | 96 |
+| K projection and associated ops | 288 | 48 | 96 |
+| V projection and associated ops | 240 | 48 | 96 |
+| KV cache update | 192 | 0 | 0 |
+| Fused static short convolution | 176 | 0 | 0 |
+| Dynamic short convolution | 160 | 16 | 32 |
+| Output attention projection and gating | 96 | 96 | 192 |
+| Remaining decoder-layer work | 96 | 0 | 0 |
+| Model setup and loop bookkeeping | 43 | 0 | 0 |
+| Outside named scopes | 3 | 0 | 1 |
+| Block residual and loop message mixing | 0 | 216 | 664 |
+| Router | 0 | 48 | 192 |
+| CPU experts | 0 | 0 | 48 |
+| Embedding and output head | 0 | 1 | 4 |
+| **Total** | **4,746** | **689** | **1,877** |
+
+The current Torch graph wrapper selects stateless, fixed-shape residual mixing, message mixing and routing modules. It excludes subtrees with packed projections. The packed engine uses its own graph replays for individual projections. Python dispatch, workspace copies and CUDA event handoffs remain between the two runtimes. Attention bias, masks and KV storage also depend on current context length. Growing KV storage must move to fixed-address buffers, with fixed shapes for each context bucket, to capture those regions together. Synchronous CPU expert work separates GPU graph segments. RMSNorm is a fixed-shape example outside the current allowlist. It issues six kernels on each of 154 calls.
+
+With async projections enabled in both modes, enabling the existing Torch graphs reduced untraced wall time from 156.64 to 110.79 ms/token, or 29.3%, and raised forward throughput from 6.38 to 9.03 tok/s. The six-window ranges were 149.75–181.26 and 107.73–113.84 ms/token. Graph replay amortizes host submission. The next experiment would need to measure the savings from larger captures and the cost of staging inputs and outputs. Moving work into a graph preserves its GPU computation and copy dependencies. [Raw launch breakdown and timing windows](profiling/decode-launch-attribution.json)
