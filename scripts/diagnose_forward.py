@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -206,6 +207,47 @@ def compare(trace, path):
     )
 
 
+def mask_ablation(trace):
+    from transformers.models.inkling2_loop import modeling_inkling2_loop as inkling
+
+    eager = inkling.eager_attention_forward
+
+    def rounded_mask(*args, position_bias=None, sinks=None, **kwargs):
+        if sinks is not None:
+            # Subtracting the sink logit from all scores preserves softmax in
+            # real arithmetic. llama.cpp then stores the combined mask as FP16.
+            position_bias = (position_bias - sinks).half().float()
+            sinks = torch.zeros_like(sinks)
+        return eager(*args, position_bias=position_bias, sinks=sinks, **kwargs)
+
+    runtime = Runtime()
+    results = {}
+    for label, attention in (("standard", eager), ("rounded_mask", rounded_mask)):
+        fwd = runtime.forward
+        fwd.reset()
+        with patch.object(inkling, "eager_attention_forward", attention):
+            runtime.prefill(trace["input_ids"], chat=False)
+            changes, prob_changes, top1 = [], [], 0
+            for token, step in zip(trace["output_ids"], trace["steps"], strict=True):
+                logits = fwd.logits().astype(np.float64)
+                shifted = logits - logits.max()
+                logp = shifted - np.log(np.exp(shifted).sum())
+                top1 += int(logits.argmax() == token)
+                for c in step["top_logprobs"]:
+                    changes.append(abs(logp[c["id"]] - c["logprob"]))
+                    prob_changes.append(
+                        abs(np.exp(logp[c["id"]]) - np.exp(c["logprob"]))
+                    )
+                fwd.decode([token])
+            results[label] = {
+                "matching_top1": top1,
+                "mean_abs_logp": float(np.mean(changes)),
+                "max_abs_logp": float(max(changes)),
+                "max_abs_probability": float(max(prob_changes)),
+            }
+    print(json.dumps(results, indent=2))
+
+
 def errors(x, ref):
     ref = ref.ravel().astype(np.float64)
     delta = x.ravel().astype(np.float64) - ref
@@ -225,10 +267,14 @@ def trace_error(logits, trace):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("capture", "compare"))
+    parser.add_argument("mode", choices=("capture", "compare", "mask-ablation"))
     parser.add_argument("trace", type=Path)
-    parser.add_argument("activations", type=Path)
+    parser.add_argument("activations", type=Path, nargs="?")
     args = parser.parse_args()
-    (capture if args.mode == "capture" else compare)(
-        json.loads(args.trace.read_text()), args.activations
-    )
+    trace = json.loads(args.trace.read_text())
+    if args.mode == "mask-ablation":
+        mask_ablation(trace)
+    elif args.activations is None:
+        parser.error("capture and compare require an activation file")
+    else:
+        (capture if args.mode == "capture" else compare)(trace, args.activations)
