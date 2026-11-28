@@ -12,6 +12,7 @@ from .decode_kv import DecodeKV, padded_keys
 class LoopGraph:
     def __init__(self, model, store, *, all_passes, outer_attention=False):
         config = model.config
+        self.sliding_window = config.sliding_window_size
         self.indices = range(config.loop_layer_index_start, config.loop_layer_index_end)
         self.layers = tuple(model.layers[i] for i in self.indices)
         self.forwards = tuple(layer.forward for layer in self.layers)
@@ -127,7 +128,11 @@ class LoopGraph:
             return ordinary(hidden_states, *args, **kwargs)
 
         slot = cache.slots.get(index)
-        if slot is None or not 0 < slot.visible < padded_keys(1):
+        if slot is None:
+            return ordinary(hidden_states, **kwargs)
+        seen = cache.layers[index].get_seq_length()
+        if cache.graph_shape(index, seen) != cache.graph_shape(index, seen - 1):
+            cache.attention_plans.pop(index, None)
             return ordinary(hidden_states, **kwargs)
 
         keys = kwargs.get("key_hidden_states")
@@ -154,7 +159,7 @@ class LoopGraph:
             if dst is not None:
                 dst.copy_(src)
         graph.replay()
-        cache.advance_slot(index, slot.visible)
+        cache.advance_slot(index, seen)
         cache.attention_replays += 1
         return outputs
 
@@ -182,30 +187,32 @@ class LoopGraph:
                 return output
             return ordinary(hidden, blocks, *args, **kwargs)
 
-        slot = cache.slots.get(self.indices.start)
-        # Use one padded Flash Attention shape, before any sliding ring wraps.
+        seen = cache.layers[self.indices.start].get_seq_length()
         # Two ordinary forwards initialize KV slots, convolution histories and
         # ggml scratch allocations before recording.
-        if (
-            cache.loop_warmup < 2
-            or slot is None
-            or not 0 < slot.visible < padded_keys(1)
-            or any(
-                i not in cache.slots or cache.slots[i].visible != slot.visible
-                for i in self.cache_indices
-            )
+        if cache.loop_warmup < 2 or any(
+            i not in cache.slots for i in self.cache_indices
         ):
             cache.loop_warmup += 1
             return ordinary(hidden, blocks, **kwargs)
 
+        # Let the ordinary path grow the KV buffers and warm ggml scratch on
+        # the first forward that uses a new attention shape.
+        if padded_keys(seen + 1) != padded_keys(seen) or seen == self.sliding_window:
+            cache.loop_plan = None
+            return ordinary(hidden, blocks, **kwargs)
+
         position = kwargs["position_ids"]
         if cache.loop_plan is None:
+            if any(
+                cache.layers[i].get_seq_length() != seen for i in self.cache_indices
+            ):
+                return ordinary(hidden, blocks, **kwargs)
             cache.loop_plan = self.capture(cache, hidden, blocks, position)
         graph, static, outputs = cache.loop_plan
         for dst, src in zip(static, (hidden, blocks, position), strict=True):
             dst.copy_(src)
         graph.replay()
-        seen = slot.visible
         for i in self.cache_indices:
             cache.advance_slot(i, seen)
         cache.loop_replays += 1

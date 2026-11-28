@@ -48,6 +48,37 @@ def check_kv_slots():
                     assert torch.count_nonzero(padded[..., logical.shape[-2] :, :]) == 0
             static.enabled = True
 
+        # Exercise device positions near the serving context limit without a
+        # full-checkpoint prefill. The sliding ring has wrapped several times.
+        original = HalfKV(config, fp16_output=True)
+        static = DecodeKV(config, module._write_kv, gather=module._gather_kv)
+        prefix = torch.randn((1, 2, 12283, 128), device="cuda", generator=generator)
+        original.update(prefix, prefix, layer)
+        static.update(prefix, prefix, layer)
+        static.enabled = True
+        key = torch.empty_like(prefix[..., :1, :])
+        value = torch.empty_like(key)
+        key.zero_()
+        value.zero_()
+        original.update(key, value, layer)
+        static.update(key, value, layer)
+
+        position = torch.zeros(1, dtype=torch.int64, device="cuda")
+        graph = torch.cuda.CUDAGraph()
+        static.graph_position = position
+        with torch.cuda.graph(graph):
+            padded = static.update(key, value, layer)
+        static.graph_position = None
+        for seen in range(12284, 12288):
+            key.normal_(generator=generator)
+            value.normal_(generator=generator)
+            position.fill_(seen)
+            graph.replay()
+            static.advance_slot(layer, seen)
+            logical = original.update(key, value, layer)
+            for a, b in zip(padded, logical, strict=True):
+                assert torch.equal(a[..., : b.shape[-2], :], b)
+
 
 if __name__ == "__main__":
     check_kv_slots()

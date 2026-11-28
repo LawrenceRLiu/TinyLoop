@@ -25,9 +25,7 @@ def relative_logits(bias, values, position_ids):
     return (bias.norm(states, position_ids) @ bias.proj).transpose(1, 2)
 
 
-def prepared_attention(attn, q, slot, logits, sinks, distance, causal, position):
-    from .decode_kv import padded_keys
-
+def prepared_attention(attn, q, k, v, slot, logits, sinks, distance, causal, position):
     if position is None and (
         distance.numel() != slot.visible
         or distance.dtype != torch.int64
@@ -37,8 +35,9 @@ def prepared_attention(attn, q, slot, logits, sinks, distance, causal, position)
         )
     ):
         return None
-    k, v = slot.padded()
-    shape = (1, attn.num_heads, 1, padded_keys(slot.visible))
+    if position is None:
+        k, v = slot.padded()
+    shape = (1, attn.num_heads, 1, k.shape[-2])
     mask = q.new_empty(shape, dtype=torch.float16)
     distance = distance.contiguous() if distance is not None else None
     causal = causal.contiguous() if causal is not None else None
@@ -56,6 +55,7 @@ def prepared_attention(attn, q, slot, logits, sinks, distance, causal, position)
         attn.num_heads,
         torch.cuda.current_stream(q.device).cuda_stream,
         position.data_ptr() if position is not None else 0,
+        attn.sliding_window or 0,
     )
     return attn.packed_store.attention(
         q.contiguous(), k, v, mask, attn.zero_sinks, attn.scaling
@@ -107,6 +107,8 @@ def decode_attention(
         output = prepared_attention(
             attn,
             q,
+            k,
+            v,
             slot,
             logits,
             sinks,

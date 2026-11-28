@@ -19,7 +19,8 @@ void short_conv4(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t o
                  int channels, uintptr_t stream);
 void rms_norm_2304(uintptr_t input, uintptr_t weight, uintptr_t output, float eps, uintptr_t stream);
 cudaError_t inkling_write_kv(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, uintptr_t, uintptr_t);
-cudaError_t inkling_prepare_mask(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, uintptr_t, uintptr_t);
+cudaError_t inkling_prepare_mask(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, uintptr_t, uintptr_t, int);
+cudaError_t inkling_gather_kv(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, uintptr_t, uintptr_t);
 template <typename T, void (*Free)(T *)>
 using Handle = std::unique_ptr<T, decltype(Free)>;
 
@@ -259,11 +260,16 @@ PYBIND11_MODULE(_inkling, m) {
         auto status = inkling_write_kv(k, v, keys, values, width, heads, pitch, index, mirror, stream, position);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
+    m.def("_gather_kv", [](uintptr_t keys, uintptr_t values, uintptr_t dst_keys, uintptr_t dst_values,
+                          int width, int heads, int window, uintptr_t stream, uintptr_t position) {
+        auto status = inkling_gather_kv(keys, values, dst_keys, dst_values, width, heads, window, stream, position);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
     m.def("_prepare_attention_mask", [](uintptr_t logits, uintptr_t sinks, uintptr_t distance,
                            uintptr_t causal, uintptr_t output, int extent, int visible, int padded,
-                           int heads, uintptr_t stream, uintptr_t position) {
+                           int heads, uintptr_t stream, uintptr_t position, int window) {
         auto status = inkling_prepare_mask(logits, sinks, distance, causal, output,
-                                            extent, visible, padded, heads, stream, position);
+                                            extent, visible, padded, heads, stream, position, window);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
     py::class_<Forward>(m, "Forward").def(py::init<const std::string &, bool, bool, bool, bool>(), py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false, py::arg("pack_attention") = false, py::arg("shared_q8") = false)

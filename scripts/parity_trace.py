@@ -36,11 +36,11 @@ def collect(runtime, prompt, count, *, chat, continuation=None):
     return np.stack(outputs)
 
 
-def loop_boundary(runtime, prompt, continuation):
+def loop_boundary(runtime, prompt, continuation, boundary):
     fwd = runtime.forward
     fwd.reset()
-    # Decode positions 251–258, including the transition to the next KV bucket.
-    runtime.prefill((prompt * (251 // len(prompt) + 1))[-251:], chat=False)
+    prefix = boundary - 5
+    runtime.prefill((prompt * (prefix // len(prompt) + 1))[-prefix:], chat=False)
     logits, states, replays, attention_replays = [], [], [], []
     for token in continuation[:8]:
         fwd.decode([token])
@@ -115,7 +115,11 @@ def main():
     if reference is not None:
         reference.close()
     if args.loop_boundary:
-        saved.update(loop_boundary(runtime, golden["input_ids"], golden["output_ids"]))
+        for boundary in (256, 1024):
+            rows = loop_boundary(
+                runtime, golden["input_ids"], golden["output_ids"], boundary
+            )
+            saved.update({f"{key}_{boundary}": value for key, value in rows.items()})
     np.savez(args.out, **saved)
 
 

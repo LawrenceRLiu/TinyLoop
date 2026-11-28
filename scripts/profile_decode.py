@@ -234,6 +234,11 @@ def main():
         metavar="1..512",
         help="Override the custom prefill chunk for a controlled ablation",
     )
+    parser.add_argument(
+        "--prefill-tokens",
+        type=int,
+        help="Pad the recorded prompt to this token length for a long-context microbenchmark",
+    )
     args = parser.parse_args()
     if args.forward_ranges and not args.nsys:
         parser.error("--forward-ranges requires --nsys")
@@ -279,6 +284,17 @@ def main():
     else:
         prompt_ids = trace["input_ids"]
     fwd = runtime.forward
+    if args.prefill_tokens is not None:
+        if (
+            not len(prompt_ids)
+            <= args.prefill_tokens
+            <= 12288 - len(trace["output_ids"])
+        ):
+            parser.error("Padded prompt and recorded continuation must fit the context")
+        insert = prompt_ids.index(runtime.user_header) + 1 if chat else 1
+        pad_token = fwd.tokenize(" a", False)[0]
+        padding = [pad_token] * (args.prefill_tokens - len(prompt_ids))
+        prompt_ids[insert:insert] = padding
     timer = None
     wrapped = []
     if args.backend == "transformers":

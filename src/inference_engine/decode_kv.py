@@ -41,9 +41,10 @@ def seed_ring(target, history, seen, window):
 
 
 class DecodeKV(HalfKV):
-    def __init__(self, config, launch, fp16_output=True):
+    def __init__(self, config, launch, fp16_output=True, *, gather=None):
         super().__init__(config, fp16_output=fp16_output)
         self.write = launch
+        self.gather = gather
         self.slots = {}
         self.enabled = False
         self.graph_position = None
@@ -84,13 +85,42 @@ class DecodeKV(HalfKV):
         layer.values = slot.values[..., end - keep : end, :]
         return slot.keys[..., start:end, :], slot.values[..., start:end, :]
 
+    def graph_shape(self, layer_idx, seen):
+        layer = self.layers[layer_idx]
+        window = layer.sliding_window if layer.is_sliding else 0
+        count = min(seen + 1, window) if window else seen + 1
+        return padded_keys(count), bool(window and seen >= window)
+
+    def graph_view(self, layer_idx, slot, window):
+        width, wrapped = self.graph_shape(
+            layer_idx, self.layers[layer_idx].get_seq_length()
+        )
+        if not wrapped:
+            return slot.keys[..., :width, :], slot.values[..., :width, :]
+
+        _, heads, _, head_width = slot.keys.shape
+        keys = slot.keys.new_empty((1, heads, window, head_width))
+        values = torch.empty_like(keys)
+        self.gather(
+            slot.keys.data_ptr(),
+            slot.values.data_ptr(),
+            keys.data_ptr(),
+            values.data_ptr(),
+            head_width,
+            heads,
+            window,
+            torch.cuda.current_stream(keys.device).cuda_stream,
+            self.graph_position.data_ptr(),
+        )
+        return keys, values
+
     def update(self, key_states, value_states, layer_idx, **kwargs):
         layer = self.layers[layer_idx]
         if self.graph_position is not None:
             slot = self.slots[layer_idx]
             window = layer.sliding_window if layer.is_sliding else 0
             self.write_slot(key_states, value_states, slot, 0, window)
-            return slot.padded()
+            return self.graph_view(layer_idx, slot, window)
         if (
             not self.enabled
             or key_states.shape[0] != 1

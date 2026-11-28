@@ -165,16 +165,22 @@ def test_reference_matches_recorded_server(traces):
 )
 def test_loop_graph_preserves_logits_and_cache_across_buckets(traces, mode):
     native, graph = traces["native_decode"], traces[mode]
-    for case in ("arithmetic", "aime", "boundary_logits"):
+    for case in ("arithmetic", "aime"):
         np.testing.assert_array_equal(graph[case].view("u4"), native[case].view("u4"))
-    np.testing.assert_array_equal(graph["boundary_states"], native["boundary_states"])
-    np.testing.assert_array_equal(graph["boundary_replays"], [0, 0, 1, 2, 3, 3, 3, 3])
     expected_attention = (
-        [0, 0, 12, 24, 36, 36, 36, 36] if mode == "outer_attention_graphs" else [0] * 8
+        [0, 0, 12, 24, 36, 36, 48, 60] if mode == "outer_attention_graphs" else [0] * 8
     )
-    np.testing.assert_array_equal(
-        graph["boundary_attention_replays"], expected_attention
-    )
+    for boundary in (256, 1024):
+        name = f"boundary_logits_{boundary}"
+        np.testing.assert_array_equal(graph[name].view("u4"), native[name].view("u4"))
+        name = f"boundary_states_{boundary}"
+        np.testing.assert_array_equal(graph[name], native[name])
+        np.testing.assert_array_equal(
+            graph[f"boundary_replays_{boundary}"], [0, 0, 1, 2, 3, 3, 4, 5]
+        )
+        np.testing.assert_array_equal(
+            graph[f"boundary_attention_replays_{boundary}"], expected_attention
+        )
 
 
 @pytest.mark.parametrize("case", ["arithmetic", "aime"])

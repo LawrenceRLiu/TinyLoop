@@ -152,7 +152,7 @@ class Runtime:
                 )
                 if static_kv:
                     self.forward.cache_factory = partial(
-                        DecodeKV, launch=module._write_kv
+                        DecodeKV, launch=module._write_kv, gather=module._gather_kv
                     )
                     self.forward.reset()
                 if decode_path == "native-moe":
