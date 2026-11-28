@@ -46,9 +46,50 @@ class DecodeKV(HalfKV):
         self.write = launch
         self.slots = {}
         self.enabled = False
+        self.allow_loop_capture = False
+        self.graph_position = None
+        self.loop_plan = None
+        self.loop_outputs = None
+        self.loop_warmup = 0
+        self.loop_replays = 0
+
+    def write_slot(self, key, value, slot, index, window):
+        _, heads, pitch, width = slot.keys.shape
+        self.write(
+            key.data_ptr(),
+            value.data_ptr(),
+            slot.keys.data_ptr(),
+            slot.values.data_ptr(),
+            width,
+            heads,
+            pitch,
+            index,
+            window,
+            torch.cuda.current_stream(key.device).cuda_stream,
+            self.graph_position.data_ptr() if self.graph_position is not None else 0,
+        )
+
+    def advance_slot(self, layer_idx, seen):
+        layer, slot = self.layers[layer_idx], self.slots[layer_idx]
+        window = layer.sliding_window if layer.is_sliding else 0
+        slot.visible = visible = min(seen + 1, window) if window else seen + 1
+        slot.start = start = (seen + 1 - visible) % window if window else 0
+        end = start + visible
+        keep = min(visible, window - 1) if window else visible
+        if window:
+            layer.cumulative_length = seen + 1
+        layer.is_initialized = True
+        layer.keys = slot.keys[..., end - keep : end, :]
+        layer.values = slot.values[..., end - keep : end, :]
+        return slot.keys[..., start:end, :], slot.values[..., start:end, :]
 
     def update(self, key_states, value_states, layer_idx, **kwargs):
         layer = self.layers[layer_idx]
+        if self.graph_position is not None:
+            slot = self.slots[layer_idx]
+            window = layer.sliding_window if layer.is_sliding else 0
+            self.write_slot(key_states, value_states, slot, 0, window)
+            return slot.padded()
         if (
             not self.enabled
             or key_states.shape[0] != 1
@@ -62,6 +103,9 @@ class DecodeKV(HalfKV):
             or getattr(layer, "record_past", False)
         ):
             self.slots.pop(layer_idx, None)
+            if self.loop_plan is not None:
+                self.loop_plan = None
+                self.loop_warmup = 0
             return super().update(key_states, value_states, layer_idx, **kwargs)
 
         seen = layer.get_seq_length()
@@ -87,26 +131,7 @@ class DecodeKV(HalfKV):
                 seed_ring(values, layer.values, seen, window)
             slot = self.slots[layer_idx] = CacheSlot(keys, values)
 
-        _, heads, pitch, width = slot.keys.shape
-        self.write(
-            key_states.data_ptr(),
-            value_states.data_ptr(),
-            slot.keys.data_ptr(),
-            slot.values.data_ptr(),
-            width,
-            heads,
-            pitch,
-            seen % window if window else seen,
-            window,
-            torch.cuda.current_stream(key_states.device).cuda_stream,
+        self.write_slot(
+            key_states, value_states, slot, seen % window if window else seen, window
         )
-        slot.visible = visible = min(seen + 1, window) if window else seen + 1
-        slot.start = start = (seen + 1 - visible) % window if window else 0
-        end = start + visible
-        keep = min(visible, window - 1) if window else visible
-        if window:
-            layer.cumulative_length = seen + 1
-        layer.is_initialized = True
-        layer.keys = slot.keys[..., end - keep : end, :]
-        layer.values = slot.values[..., end - keep : end, :]
-        return slot.keys[..., start:end, :], slot.values[..., start:end, :]
+        return self.advance_slot(layer_idx, seen)

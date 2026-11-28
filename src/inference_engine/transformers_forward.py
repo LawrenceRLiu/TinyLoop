@@ -241,6 +241,7 @@ class TransformersForward:
 
         self.attention = attention
         self.store = store
+        self.first_loop_graph = graph_scope == "first-loop"
         self.cache_factory = HalfKV
         torch.set_num_threads(8)
         self.model = load_model(store)
@@ -266,13 +267,19 @@ class TransformersForward:
     @torch.inference_mode()
     def decode(self, tokens, want_logits=True):
         ids = torch.tensor([tokens], device="cuda")
-        if want_logits:
-            self.last = self.model(
-                input_ids=ids, cache=self.cache, use_cache=True, logits_to_keep=1
-            ).logits[0, -1]
-        else:
-            self.model.model(input_ids=ids, cache=self.cache, use_cache=True)
-            self.last = None
+        if self.first_loop_graph:
+            self.cache.allow_loop_capture = self.cache.enabled and len(tokens) == 1
+        try:
+            if want_logits:
+                self.last = self.model(
+                    input_ids=ids, cache=self.cache, use_cache=True, logits_to_keep=1
+                ).logits[0, -1]
+            else:
+                self.model.model(input_ids=ids, cache=self.cache, use_cache=True)
+                self.last = None
+        finally:
+            if self.first_loop_graph:
+                self.cache.allow_loop_capture = False
         torch.cuda.synchronize()
 
     def logits(self):

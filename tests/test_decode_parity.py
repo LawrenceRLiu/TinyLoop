@@ -51,6 +51,11 @@ def test_default_decode_settings_and_explicit_controls():
     assert resolve_decode_settings(execution="async-graphs")["decode_path"] == "torch"
     assert resolve_decode_settings(attention="eager")["execution"] == "eager"
     assert resolve_decode_settings(backend="ggml")["graph_scope"] is None
+    assert (
+        resolve_decode_settings(graph_scope="first-loop")["decode_path"] == "native-moe"
+    )
+    with pytest.raises(ValueError, match="First-loop graphs require"):
+        resolve_decode_settings(graph_scope="first-loop", short_conv="torch")
 
 
 @pytest.fixture(scope="module")
@@ -70,6 +75,7 @@ def traces(pytestconfig, tmp_path_factory):
         "fused_short_conv",
         "expanded",
         "native_decode",
+        "first_loop_graph",
     ):
         path = folder / f"{name}.npz"
         args = [
@@ -90,6 +96,10 @@ def traces(pytestconfig, tmp_path_factory):
             args.extend(["--short-conv", "fused"])
         if name == "expanded":
             args.extend(["--rms-norm", "fused", "--graph-scope", "experts"])
+        if name in ("native_decode", "first_loop_graph"):
+            args.append("--loop-boundary")
+        if name == "first_loop_graph":
+            args.extend(["--graph-scope", "first-loop"])
         subprocess.run(args, cwd=ROOT, check=True)
         results[name] = np.load(path)
     yield results
@@ -130,6 +140,14 @@ def test_reference_matches_recorded_server(traces):
         np.testing.assert_allclose(
             row[[c["id"] for c in top]], [c["logprob"] for c in top], atol=2e-4, rtol=0
         )
+
+
+def test_first_loop_graph_preserves_logits_and_cache_across_buckets(traces):
+    native, graph = traces["native_decode"], traces["first_loop_graph"]
+    for case in ("arithmetic", "aime", "boundary_logits"):
+        np.testing.assert_array_equal(graph[case].view("u4"), native[case].view("u4"))
+    np.testing.assert_array_equal(graph["boundary_states"], native["boundary_states"])
+    np.testing.assert_array_equal(graph["boundary_replays"], [0, 0, 1, 2, 3, 3, 3, 3])
 
 
 @pytest.mark.parametrize("case", ["arithmetic", "aime"])

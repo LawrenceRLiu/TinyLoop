@@ -1,6 +1,7 @@
 """Save short BS=1 traces in isolated processes for the parity regression tests."""
 
 import argparse
+import hashlib
 import json
 
 import numpy as np
@@ -35,6 +36,32 @@ def collect(runtime, prompt, count, *, chat, continuation=None):
     return np.stack(outputs)
 
 
+def loop_boundary(runtime, prompt, continuation):
+    fwd = runtime.forward
+    fwd.reset()
+    # Decode positions 251–258, including the transition to the next KV bucket.
+    runtime.prefill((prompt * (251 // len(prompt) + 1))[-251:], chat=False)
+    config = fwd.model.model.config
+    indices = range(config.loop_layer_index_start, config.loop_layer_index_end)
+    logits, states, replays = [], [], []
+    for token in continuation[:8]:
+        fwd.decode([token])
+        logits.append(fwd.logits().copy())
+        digest = hashlib.sha256()
+        for i in indices:
+            layer = fwd.cache.layers[i]
+            digest.update(layer.get_seq_length().to_bytes(4, "little"))
+            for tensor in (layer.keys, layer.values, *layer.conv_states):
+                digest.update(tensor.cpu().contiguous().numpy().tobytes())
+        states.append(digest.hexdigest())
+        replays.append(fwd.cache.loop_replays)
+    return {
+        "boundary_logits": logits,
+        "boundary_states": states,
+        "boundary_replays": replays,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=("ggml", "transformers"))
@@ -46,6 +73,7 @@ def main():
     parser.add_argument("--decode-path", choices=DECODE_PATHS)
     parser.add_argument("--reference", help="NPZ produced by the ggml run")
     parser.add_argument("--aime-steps", type=int, default=32)
+    parser.add_argument("--loop-boundary", action="store_true")
     args = parser.parse_args()
     runtime = Runtime(
         backend=args.backend,
@@ -86,6 +114,8 @@ def main():
         saved[name] = greedy
     if reference is not None:
         reference.close()
+    if args.loop_boundary:
+        saved.update(loop_boundary(runtime, golden["input_ids"], golden["output_ids"]))
     np.savez(args.out, **saved)
 
 

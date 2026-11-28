@@ -309,8 +309,18 @@ def main():
             runtime.prefill(prompt_ids, chat=chat)
             prefill_ms = (perf_counter_ns() - start_prefill) / 1e6
             cpu_prefill_end = runtime.cpu_times()
+            capture_forward_ms = None
             for token in warmup:
+                capture_pending = (
+                    args.graph_scope == "first-loop" and fwd.cache.loop_plan is None
+                )
+                if capture_pending:
+                    start_step = perf_counter_ns()
                 fwd.decode([token])
+                if capture_pending and fwd.cache.loop_plan is not None:
+                    capture_forward_ms = (perf_counter_ns() - start_step) / 1e6
+            if args.graph_scope == "first-loop":
+                warmup_replays = fwd.cache.loop_replays
             if measure_calls:
                 timer.elapsed_ns.clear()
                 timer.calls.clear()
@@ -340,6 +350,9 @@ def main():
                 torch.cuda.cudart().cudaProfilerStop()
             count = len(measured)
             row = {"wall_ms_per_token": elapsed / count / 1e6, "prefill_ms": prefill_ms}
+            if args.graph_scope == "first-loop":
+                row["first_loop_replays"] = fwd.cache.loop_replays - warmup_replays
+                row["first_loop_capture_forward_ms"] = capture_forward_ms
             if scopes:
                 row["components"] = scopes.report(elapsed, count)
             for key, value in runtime.cpu_times().items():

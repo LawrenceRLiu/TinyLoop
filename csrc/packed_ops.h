@@ -23,6 +23,10 @@ struct ggml_cuda_mm_fusion_args_host;
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context &, const ggml_tensor *,
                             const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
                             const ggml_cuda_mm_fusion_args_host *);
+void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context &, const ggml_tensor *,
+                            const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
+                            const ggml_cuda_mm_fusion_args_host *);
+bool ggml_cuda_should_use_mmvf(const ggml_tensor *, int, int, int64_t);
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context &, ggml_tensor *);
 bool ggml_cuda_flash_attn_ext_supported(int, const ggml_tensor *);
 cudaError_t inkling_activate_experts(const float *, const int *, const float *, float *, int, float, float, cudaStream_t);
@@ -69,6 +73,8 @@ class PackedOps {
     cudaEvent_t copied = nullptr;
     pybind11::object current_stream;
     bool async_decode = false;
+    bool recording_loop = false;
+    int compute_capability = 0, warp_size = 0;
 
     static void check(cudaError_t status) {
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -285,6 +291,18 @@ public:
         async_decode = true;
     }
 
+    void record_loop(bool active) {
+        if (active && !compute_capability) {
+            int device, major, minor;
+            check(cudaGetDevice(&device));
+            check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+            check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+            check(cudaDeviceGetAttribute(&warp_size, cudaDevAttrWarpSize, device));
+            compute_capability = 100 * major + 10 * minor;
+        }
+        recording_loop = active;
+    }
+
     // x is [tokens, slots, width]. Dense layers have one slot. Routed layers
     // broadcast one input per token or consume one input per selected expert.
     pybind11::object matmul(const std::string & name, pybind11::object x, pybind11::object ids) {
@@ -305,9 +323,15 @@ public:
             id_data = data(ids, device, "torch.int32");
         }
 
-        if (shared_q8 && device && !routed && shape[0] == 1 && w->type == GGML_TYPE_Q8_0 &&
-            name != "output.weight") {
-            // Native MMVQ reads and writes the Torch allocations directly. The
+        const bool direct_q8 = shared_q8 && device && !routed && shape[0] == 1 &&
+                               w->type == GGML_TYPE_Q8_0 && name != "output.weight";
+        if (direct_q8 || recording_loop) {
+            // The small BF16 sink projection uses the same MMVF kernel as ggml's
+            // normal path. Call it directly to avoid a nested graph launch.
+            if (!direct_q8 && (!device || routed || shape[0] != 1 ||
+                !ggml_cuda_should_use_mmvf(w, compute_capability, warp_size, 1)))
+                throw std::runtime_error("No capture-safe projection for " + name);
+            // The native kernels read and write the Torch allocations directly. The
             // completion wait on the caller stream protects allocator lifetime.
             auto output = x.attr("new_empty")(py::make_tuple(1, 1, w->ne[1]));
             std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{
@@ -317,7 +341,15 @@ public:
             auto * result = ggml_mul_mat(ctx.get(), w, input);
             input->data = input_data;
             result->data = data(output, true, "torch.float32");
-            matvec(w, input, nullptr, result, torch_stream());
+            auto stream = torch_stream();
+            if (direct_q8) {
+                matvec(w, input, nullptr, result, stream);
+            } else {
+                begin_native(stream);
+                ggml_cuda_mul_mat_vec_f(*static_cast<ggml_backend_cuda_context *>(gpu->context),
+                                       w, input, nullptr, result, nullptr);
+                end_native(stream);
+            }
             return output;
         }
 

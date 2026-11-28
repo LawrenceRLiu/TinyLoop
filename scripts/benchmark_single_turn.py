@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from inference_engine.checkpoint import CHECKPOINT, IDENTITY, SHA256, verify
+from inference_engine.runtime import GRAPH_SCOPES, resolve_decode_settings
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "experiment_results"
@@ -449,7 +450,7 @@ def parse_args():
     )
     parser.add_argument("--short-conv", choices=("torch", "fused"))
     parser.add_argument("--rms-norm", choices=("torch", "fused"))
-    parser.add_argument("--graph-scope", choices=("module", "experts"))
+    parser.add_argument("--graph-scope", choices=GRAPH_SCOPES)
     parser.add_argument(
         "--decode-path",
         choices=("torch", "packed", "shared", "attention", "native-moe"),
@@ -467,8 +468,6 @@ def parse_args():
         "decode_path",
     )
     if args.engine == "inkling":
-        from inference_engine.runtime import resolve_decode_settings
-
         try:
             settings = resolve_decode_settings(
                 execution=args.execution,

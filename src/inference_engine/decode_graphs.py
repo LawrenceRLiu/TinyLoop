@@ -18,11 +18,15 @@ class DecodeGraph(nn.Module):
         self.pool = pool
         self.tokens_first = tokens_first
         self.plans = {}
+        self.inside_loop_capture = False
 
     def forward(self, *args):
         # A router sees [tokens, width]; the other modules start with [1, seq, ...].
         x = args[0]
-        if x.shape[0 if self.tokens_first or x.ndim == 2 else 1] != 1:
+        if (
+            self.inside_loop_capture
+            or x.shape[0 if self.tokens_first or x.ndim == 2 else 1] != 1
+        ):
             return self.inner(*args)
         key = tuple(
             (v.shape, v.stride(), v.dtype) if isinstance(v, torch.Tensor) else v
@@ -75,7 +79,7 @@ def install_decode_graphs(model, graph_scope):
         ):
             model.set_submodule(name, DecodeGraph(module, stream, pool))
         if (
-            graph_scope == "experts"
+            graph_scope in ("experts", "first-loop")
             and isinstance(module, PackedExperts)
             and module.device == "cuda"
         ):
