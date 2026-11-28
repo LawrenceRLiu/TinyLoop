@@ -456,3 +456,22 @@ The pinned llama.cpp build uses CUDA graphs. Its ggml scheduler forms backend sp
 A matching llama.cpp Nsight run used `--cuda-graph-trace=node` and `--backend ggml`. Grouping kernel activities by the CUDA correlation ID of each `cudaGraphLaunch` accounted for all 56,528 CUDA kernels in the eight captured steps. There were 32 graph replays per token. Each replay recorded 15–338 kernel activities, with a median of 287 and a mean of 220.81. We can follow the same approach by capturing contiguous GPU regions between backend boundaries. Widening the packed projection and Torch stages requires stable device buffers and fewer handoffs. [Raw timing windows, CUDA traces and graph-size histogram](profiling/rms-norm-expert-cuda-graphs.json)
 
 The CUDA smoke test passed. The full GPU pytest run reported 12 passes and the existing expected llama.cpp near-tie failure at AIME token 37. The combined ablation matched the control bit for bit across full-vocabulary logits and greedy token IDs at 12 arithmetic and 37 AIME positions, including repeated requests after cache reset.
+
+## Remaining decode gap after RMSNorm fusion and expert graphs
+
+Source `f46687d`. Each untraced value is the mean of three windows of eight forward steps on the same AIME question 1 continuation after 16 discarded steps. The 183-token prompt, pinned Q4 checkpoint, three loop passes, FP16 KV and expert placement were held fixed. The custom engine enabled all the current decode optimizations. The separate CPU graph probe measures synchronous ggml graph calls containing routed expert matmuls. Host module timers and Nsight captures ran separately.
+
+| Engine or graph setting | Forward ms/token | Routed CPU graph ms/token | CUDA graph replays/token |
+| --- | ---: | ---: | ---: |
+| Custom, all decode optimizations | 100.62 | 16.15 | 761 |
+| Tuned llama.cpp, default 512 ggml nodes per chunk | 33.25 | 15.59 | 32 |
+| Tuned llama.cpp, target 32 ggml nodes per chunk | 33.83 | 15.46 | 374 |
+| Tuned llama.cpp, CUDA graphs disabled | 39.76 | 15.78 | 0 |
+
+The matched wall gap was 67.37 ms/token. The measured CPU expert difference accounted for 0.56 ms/token. Splitting llama.cpp into much smaller graphs added 0.57 ms/token in this run. Disabling CUDA graphs added 6.51 ms/token and left a 60.86 ms/token cross-engine gap. The ablation uses the pinned native backend's `GGML_CUDA_GRAPH_CHUNK_SIZE=32` and `GGML_CUDA_DISABLE_GRAPHS=1` controls.
+
+The custom component timing pass averaged 103.75 ms/token. Attention projections took 24.93 ms, learned relative-position bias 11.63, remaining attention work 11.37 and KV updates 2.23, totaling 50.16 ms/token across those four scopes. CPU expert calls including transfers and combining took 19.14 ms, short convolutions 7.68, residual and message mixing 7.25, and GPU experts 6.61. The Flash Attention kernels and their combine kernels accumulated 0.41 ms/token in the separate CUDA trace. Named host scopes charge submission and waits to the issuing component and exclude separately timed children.
+
+The four attention scopes generated 2,480 of the 3,148 direct launches. The 761 graph launches consist of 425 packed projections and 336 Torch graph replays. The packed projection bridge uses 922 device-to-device copies per token for inputs, optional expert IDs and outputs. Torch graph staging accounts for another 1,108. In total the scoped trace recorded 2,129 async copy calls versus 57 for tuned llama.cpp. The data movement itself occupies only a few milliseconds in the custom trace. The work is interleaved with Python/ATen dispatch, stream events and graph submission. The native scheduler retains buffers across adjacent ops and submits them from one backend path. The graph-chunk experiment isolates some of the submission cost inside llama.cpp. The full difference also covers the two engines' native kernel paths, fusions and buffer management. [Raw timing windows and CUDA counters](profiling/remaining-decode-gap.json)
+
+The graph-disabled llama.cpp trace verified zero graph replays and 7,066 direct kernel launches per token. It showed 200 GPU-to-GPU copies that the whole-graph trace hides inside the baseline's replays. This contrasts with 2,078 GPU-to-GPU copies visible outside graphs in the custom trace. The native engine still processed tokens in 39.76 ms without replay, despite issuing more individual launches than the custom engine's 3,148 direct calls. This points to how the engines prepare and submit GPU work as a larger difference than graph launch counts alone.
