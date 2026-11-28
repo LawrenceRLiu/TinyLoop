@@ -11,7 +11,7 @@ from .checkpoint import CHECKPOINT, ROOT, verify
 
 
 class Runtime:
-    def __init__(self, *, diagnostic=False):
+    def __init__(self, *, backend="transformers", diagnostic=False):
         verify()
         library = ROOT / "build/_inkling.so"
         if not library.is_file():
@@ -19,7 +19,16 @@ class Runtime:
         spec = spec_from_file_location("_inkling", library)
         module = module_from_spec(spec)
         spec.loader.exec_module(module)
-        self.forward = module.Forward(str(CHECKPOINT), diagnostic)
+        if backend == "transformers" and not diagnostic:
+            from .transformers_forward import TransformersForward
+
+            self.forward = TransformersForward(
+                module.Forward(str(CHECKPOINT), False, True)
+            )
+        elif backend == "ggml":
+            self.forward = module.Forward(str(CHECKPOINT), diagnostic)
+        else:
+            raise ValueError(f"Unsupported backend or diagnostic mode: {backend}")
         self.template = _compile_jinja_template(self.forward.chat_template())
         (self.user_header,) = self.forward.tokenize("<|message_user|>", True)
         self.counter = getattr(ctypes.CDLL(None), "inkling_cpu_split_ns", None)

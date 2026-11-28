@@ -28,7 +28,7 @@ cmake --build baselines/llama.cpp/build --target llama-server -j 8
 
 The default dataset path is `data/aime2026/data/train-00000-of-00001.parquet`. Use `--dataset PATH` to benchmark another Parquet or JSONL dataset with a `problem` field and an optional unique `id` or `problem_idx`. The AIME problems are distributed by [MathArena](https://huggingface.co/datasets/MathArena/aime_2026).
 
-## Run the in-process libllama reference
+## Run the local engines
 
 Build the upstream libraries above, then build the Python extension and run a short generation on the GPU host.
 
@@ -37,10 +37,12 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
 uv run --locked inference-engine 'What is 2 + 2?' --max-tokens 128
-uv run --locked python scripts/benchmark_single_turn.py --engine inkling-ggml --limit 1 --reps 1 --max-tokens 64
+uv run --locked python scripts/benchmark_single_turn.py --engine inkling --limit 1 --reps 1 --max-tokens 64
 ```
 
-Python owns prompt formatting, prefill chunking, KV reset, the single-token decode loop, stream parsing, and termination. The C++ binding calls the pinned libllama forward graph and categorical sampler directly. It uses three loop passes and the placement below. Each process verifies the entire GGUF against SHA-256 `78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae` before loading. The external benchmark adapter verifies the local artifact too. The external server operator must launch the recorded file.
+The CLI and `--engine inkling` use the locked Transformers Inkling2LoopForCausalLM implementation. PyTorch runs the decoder, routing, nonlinearities, loop controllers, attention, cache and sampling. The loader binds its projections to the packed GGUF matrices on their assigned devices. CUDA projections use explicit copies between Torch and ggml device buffers and synchronization. The eager baseline allocates scratch per projection. FP16 key/value tensors persist between decode steps. Short-convolution states use FP32. The customizations live in this repo and import the installed Transformers model.
+
+Use `--engine inkling-ggml` for the in-process libllama reference. Python owns prompt formatting, prefill chunking, KV reset, the single-token decode loop, stream parsing, and termination. The C++ binding calls the pinned libllama forward graph and categorical sampler directly. It uses three loop passes and the placement below. Each process verifies the entire GGUF against SHA-256 `78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae` before loading. The external benchmark adapter verifies the local artifact too. The external server operator must launch the recorded file.
 
 Run the following checks sequentially. Collect the trace while the tuned server below is running, then stop that server to release VRAM before running the two local checks.
 
@@ -48,10 +50,11 @@ Run the following checks sequentially. Collect the trace while the tuned server 
 uv run --locked python scripts/check_forward.py /tmp/inkling-trace.json --collect-from http://127.0.0.1:8080
 # After stopping the reference server
 uv run --locked python scripts/check_forward.py /tmp/inkling-trace.json
+uv run --locked python scripts/check_forward.py /tmp/inkling-trace.json --backend transformers
 uv run --locked python scripts/check_cpu_experts.py
 ```
 
-The forward check uses a deterministic token path for numerical validation. Timed runs use fresh, unseeded sampling. The CPU check captures one block-0 decode activation and independently runs the router, packed expert projections, softcapped activation and weighted sum. Its diagnostic callback introduces synchronization and is disabled in benchmarks. The in-process prefill and decode timers cover synchronized forward calls. Client latency excludes model loading and includes formatting, cache reset, sampling and stream handling. The external adapter also includes loopback HTTP.
+The Transformers check matched 12/12 top tokens on this trace and failed the strict reference log-probability tolerance. A lossless speedup needs a same-backend numerical comparison on shared token paths. The forward check uses a deterministic token path for numerical validation. Timed runs use fresh, unseeded sampling. The CPU check captures one block-0 decode activation and independently runs the router, packed expert projections, softcapped activation and weighted sum. Its diagnostic callback introduces synchronization and is disabled in benchmarks. The in-process prefill and decode timers cover synchronized forward calls. Client latency excludes model loading and includes formatting, cache reset, sampling and stream handling. The external adapter also includes loopback HTTP.
 
 ## Run the baseline
 

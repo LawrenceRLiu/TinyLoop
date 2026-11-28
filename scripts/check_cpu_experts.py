@@ -14,7 +14,7 @@ def main():
     sys.path.insert(0, str(ROOT / "baselines/llama.cpp/gguf-py"))
     from gguf import GGUFReader
 
-    model = Runtime(diagnostic=True)
+    model = Runtime(backend="ggml", diagnostic=True)
     fwd = model.forward
     fwd.decode(model.prompt_tokens("What is 2 + 2?"))
     token = int(np.argmax(fwd.logits()))

@@ -1,7 +1,7 @@
 # Inference Engine
 
 - Build a custom local inference engine for `thinkingmachines/Inkling-2-Mini`. Focus on inference runtime optimizations at batch size 1. Defer higher batch sizes.
-- Custom engine development is authorized. Validate runtime changes against the pinned llama.cpp forward pass.
+- The custom baseline uses the locked Transformers Inkling forward with packed GGUF projections. Keep the libllama forward as a separate numerical reference. Validate optimizations on identical token paths.
 - Use `uv` and the existing lockfile for Python development. The native scaffold uses C++17, CUDA, CMake, and Ninja. Run the existing CUDA smoke test with `ctest --test-dir build --output-on-failure` after configuring and building.
 - Local target is an RTX 3080 with 10 GiB VRAM (SM 8.6), a Ryzen 7 5800X, and 30 GiB of reported system RAM. Host CUDA toolkit is 13.1. PyTorch 2.15.0+cu132 uses CUDA 13.2. GPU device files may be hidden in the sandbox.
 - Use only the Unsloth Inkling-2-Mini-UD-Q4_K_M.gguf pinned in src/inference_engine/checkpoint.py. Verify SHA-256 before loading. Preserve weight values, activation and KV precision, and generation semantics. Requantization is out of scope.

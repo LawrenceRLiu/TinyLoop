@@ -168,7 +168,9 @@ class LocalEngine(ChatEngine):
         from inference_engine.runtime import Runtime
 
         super().__init__(args)
-        self.runtime = Runtime()
+        self.runtime = Runtime(
+            backend="transformers" if args.engine == "inkling" else "ggml"
+        )
 
     def events(self, payload):
         return self.runtime.stream(
@@ -324,7 +326,7 @@ def parse_args():
     )
     parser.add_argument(
         "--engine",
-        choices=("llama.cpp", "openai-compatible", "inkling-ggml"),
+        choices=("llama.cpp", "openai-compatible", "inkling-ggml", "inkling"),
         default="llama.cpp",
     )
     parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
@@ -388,7 +390,7 @@ def parse_args():
         )
     if args.offset < 0:
         parser.error("Offset must be nonnegative")
-    if args.engine == "inkling-ggml":
+    if args.engine in ("inkling", "inkling-ggml"):
         if (
             args.loop_passes,
             args.temperature,
@@ -415,6 +417,11 @@ def parse_args():
             + git("-C", str(ROOT / "baselines/llama.cpp"), "rev-parse", "HEAD")
         )
         args.server_config = "in-process packed forward, loop experts + attention on GPU, ctx 12288, batch 512, ubatch 64, threads 8, FP16 KV"
+        if args.engine == "inkling":
+            from transformers import __version__
+
+            args.engine_revision += " / transformers " + __version__
+            args.server_config = "Transformers eager Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8"
     elif not args.server_config:
         parser.error("--server-config is required for external engines")
     if args.engine_revision is None:
@@ -436,8 +443,16 @@ def main():
     problems = problems[args.offset :][: args.limit]
     if not problems:
         raise SystemExit("Dataset selection contains no problems")
-    engine = LocalEngine(args) if args.engine == "inkling-ggml" else ChatEngine(args)
-    digest = SHA256 if args.engine == "inkling-ggml" else verify(args.checkpoint_file)
+    engine = (
+        LocalEngine(args)
+        if args.engine in ("inkling", "inkling-ggml")
+        else ChatEngine(args)
+    )
+    digest = (
+        SHA256
+        if args.engine in ("inkling", "inkling-ggml")
+        else verify(args.checkpoint_file)
+    )
     started = datetime.now(UTC)
     identifier = f"{started:%Y%m%dT%H%M%SZ}-{args.engine}-{uuid4().hex[:8]}"
     path = RESULTS / identifier / "stats.json"

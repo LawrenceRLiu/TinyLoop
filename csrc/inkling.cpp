@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "packed_ops.h"
 
 namespace py = pybind11;
 using Tokens = std::vector<llama_token>;
@@ -55,6 +56,7 @@ struct BlockTrace {
 class Forward {
     Handle<llama_model, llama_model_free> model{nullptr, llama_model_free};
     BlockTrace trace;
+    std::unique_ptr<PackedOps> ops;
     Handle<llama_context, llama_free> ctx{nullptr, llama_free};
     Handle<llama_sampler, llama_sampler_free> sampler{nullptr, llama_sampler_free};
     Handle<llama_batch_ext, llama_batch_ext_free> batch{nullptr, llama_batch_ext_free};
@@ -63,7 +65,7 @@ class Forward {
     bool have_logits = false;
 
 public:
-    Forward(const std::string & path, bool diagnostic) {
+    Forward(const std::string & path, bool diagnostic, bool weights_only) {
         llama_log_set([](ggml_log_level level, const char * msg, void *) {
             if (level != GGML_LOG_LEVEL_DEBUG) std::fputs(msg, stderr);
         }, nullptr);
@@ -81,6 +83,10 @@ public:
         model.reset(llama_model_load_from_file(path.c_str(), mp));
         if (!model) throw std::runtime_error("Failed to load the pinned GGUF");
         vocab = llama_model_get_vocab(model.get());
+        if (weights_only) {
+            ops = std::make_unique<PackedOps>(model.get());
+            return;
+        }
         auto cp = llama_context_default_params();
         cp.n_ctx = 12288;
         cp.n_batch = 512;
@@ -101,7 +107,12 @@ public:
         reset();
     }
 
+    py::object matmul(const std::string & name, py::object x, py::object ids) {
+        if (!ops) throw std::runtime_error("Packed operation requires a weights-only model");
+        return ops->matmul(name, x, ids);
+    }
     void reset() {
+        if (!ctx) throw std::runtime_error("No libllama context in weights-only mode");
         llama_memory_clear(llama_get_memory(ctx.get()), true);
         sampler.reset(llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
         used = 0;
@@ -117,7 +128,7 @@ public:
         return out;
     }
     void decode(const Tokens & tokens, bool want_logits) {
-        if (tokens.empty() || tokens.size() > 512 || used + tokens.size() > llama_n_ctx(ctx.get()))
+        if (!ctx || tokens.empty() || tokens.size() > 512 || used + tokens.size() > llama_n_ctx(ctx.get()))
             throw std::invalid_argument("Invalid decode batch or context overflow");
         for (auto token : tokens)
             if (token < 0 || token >= llama_vocab_n_tokens(vocab)) throw std::invalid_argument("Invalid token");
@@ -183,8 +194,8 @@ public:
 };
 
 PYBIND11_MODULE(_inkling, m) {
-    py::class_<Forward>(m, "Forward").def(py::init<const std::string &, bool>())
-        .def("tokenize", &Forward::tokenize).def("chat_template", &Forward::chat_template)
+    py::class_<Forward>(m, "Forward").def(py::init<const std::string &, bool, bool>(), py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false)
+        .def("matmul", &Forward::matmul).def("tokenize", &Forward::tokenize).def("chat_template", &Forward::chat_template)
         .def("reset", &Forward::reset).def("decode", &Forward::decode, py::arg("tokens"), py::arg("want_logits") = true)
         .def("sample", &Forward::sample).def("logits", &Forward::logits)
         .def("piece", &Forward::piece).def("is_end", &Forward::is_end)

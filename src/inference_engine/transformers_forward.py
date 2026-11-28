@@ -1,0 +1,226 @@
+"""Hugging Face Inkling forward with packed GGUF projections and explicit expert placement."""
+
+import re
+import sys
+
+import torch
+from torch import nn
+from transformers import DynamicCache, Inkling2LoopForCausalLM, Inkling2LoopTextConfig
+
+from .checkpoint import CHECKPOINT, ROOT
+
+
+class HalfKV(DynamicCache):
+    def update(self, key_states, value_states, layer_idx, **kwargs):
+        key, value = super().update(
+            key_states.half(), value_states.half(), layer_idx, **kwargs
+        )
+        return key.to(key_states.dtype), value.to(value_states.dtype)
+
+
+class PackedLinear(nn.Module):
+    def __init__(self, store, name, width):
+        super().__init__()
+        self.store, self.name, self.width = store, name, width
+
+    def forward(self, x):
+        y = self.store.matmul(
+            self.name, x.reshape(-1, 1, x.shape[-1]).contiguous(), None
+        )
+        return y[..., : self.width].reshape(*x.shape[:-1], self.width)
+
+
+class PackedExperts(nn.Module):
+    def __init__(self, store, layer, tensors, activation):
+        super().__init__()
+        self.store = store
+        self.device = "cuda" if 6 <= layer < 18 else "cpu"
+        self.prefix = f"blk.{layer}.ffn_"
+        self.activation = activation
+        for projection in ("gate_up", "down"):
+            scale = tensors.get(self.prefix + projection + "_exps.scale")
+            self.register_buffer(
+                projection + "_scale",
+                None
+                if scale is None
+                else torch.from_numpy(scale.data.copy()).reshape(-1).to(self.device),
+            )
+
+    def project(self, projection, x, ids):
+        y = self.store.matmul(
+            self.prefix + projection + "_exps.weight", x.contiguous(), ids
+        )
+        scale = getattr(self, projection + "_scale")
+        if scale is not None:
+            y = y * scale[ids.long()].unsqueeze(-1)
+        return y
+
+    def forward(self, x, selected, weights):
+        ids = selected.to(device=self.device, dtype=torch.int32).contiguous()
+        gate, up = self.project("gate_up", x.to(self.device).unsqueeze(1), ids).chunk(
+            2, dim=-1
+        )
+        y = self.project("down", self.activation(gate, up), ids)
+        y = y * weights.to(self.device).unsqueeze(-1)
+        result = y[:, 0]
+        for expert in range(1, y.shape[1]):
+            result = result + y[:, expert]
+        return result.to(x.device)
+
+
+class RowEmbedding(nn.Module):
+    def __init__(self, tensor, norm, dequantize):
+        super().__init__()
+        self.tensor, self.norm, self.dequantize = tensor, norm, dequantize
+
+    def forward(self, ids):
+        rows = self.tensor.data[ids.cpu().numpy()]
+        return self.norm(
+            torch.from_numpy(self.dequantize(rows, self.tensor.tensor_type)).to(
+                ids.device
+            )
+        )
+
+
+def gguf_name(name, mapping):
+    mapped = mapping.get_name(name, try_suffixes=(".weight", ".bias"))
+    if mapped:
+        if mapped.endswith((".weight", ".bias")):
+            return mapped
+        return mapped + (".bias" if name.endswith("correction_bias") else ".weight")
+    _, _, layer, local = name.split(".", 3)
+    prefix = f"blk.{layer}."
+    gate = re.fullmatch(
+        r"(q|k|v|mlp)_message_gate\.(down_proj|forget_gate_proj|message_gate_proj)\.weight",
+        local,
+    )
+    if gate:
+        kind = "ffn" if gate[1] == "mlp" else gate[1]
+        op = {
+            "down_proj": "down",
+            "forget_gate_proj": "forget",
+            "message_gate_proj": "gain",
+        }[gate[2]]
+        return f"{prefix}loop_{kind}_ctrl_{op}.weight"
+    path = local.removeprefix("self_attn.")
+    attn = {
+        "o_proj.gate_proj.weight": "gate",
+        "o_proj.linear.weight": "output",
+        "q_proj.norm.scale": "q_clip",
+        "relative_position_bias.proj": "rel_bias",
+        "relative_position_bias.linear.weight": "rel",
+        "relative_position_bias.norm.scale": "rel_clip",
+    }
+    for channel in ("q", "k", "v"):
+        attn[f"{channel}_proj.linear.weight"] = channel
+        for conv in ("conv1d.weight", "static_weight"):
+            attn[f"{channel}_proj.sconv.{conv}"] = channel + "_conv"
+        attn[f"{channel}_proj.sconv.weight_proj.weight"] = channel + "_conv_proj"
+    return prefix + "attn_" + attn[path] + ".weight"
+
+
+def load_model(store):
+    sys.path.insert(0, str(ROOT / "baselines/llama.cpp/gguf-py"))
+    from gguf import MODEL_ARCH, GGUFReader, TensorNameMap, dequantize
+
+    reader = GGUFReader(str(CHECKPOINT))
+    tensors = {t.name: t for t in reader.tensors}
+    # The locked Transformers class defaults describe this exact Mini checkpoint.
+    config = Inkling2LoopTextConfig(attn_implementation="eager")
+    mapping = TensorNameMap(MODEL_ARCH.INKLING2_LOOP, config.num_hidden_layers)
+    with torch.device("meta"):
+        model = Inkling2LoopForCausalLM(config)
+    for i, layer in enumerate(model.model.layers):
+        layer.mlp.experts = PackedExperts(store, i, tensors, layer.mlp.experts.act_fn)
+    norm = model.model.embed_tokens.embed_norm
+    embed = RowEmbedding(tensors["token_embd.weight"], norm, dequantize)
+    # Load the embedding norm before replacing the embedding module.
+    norm.weight = nn.Parameter(
+        torch.from_numpy(tensors["token_embd_norm.weight"].data.copy()).cuda(),
+        requires_grad=False,
+    )
+    model.model.embed_tokens = embed
+    for name, target in list(model.named_parameters()) + list(model.named_buffers()):
+        if not target.is_meta:
+            continue
+        parent, attr = name.rsplit(".", 1)
+        module = model.get_submodule(parent)
+        if name == "model.message_input.query":
+            value = torch.stack(
+                [
+                    torch.from_numpy(
+                        tensors[f"blk.{i}.loop_msg_query.weight"].data.copy()
+                    )
+                    for i in range(6, 18)
+                ]
+            )
+        else:
+            key = gguf_name(name, mapping)
+            t = tensors[key]
+            if isinstance(module, nn.Linear) and t.tensor_type.name != "F32":
+                model.set_submodule(parent, PackedLinear(store, key, target.shape[0]))
+                continue
+            value = torch.from_numpy(dequantize(t.data, t.tensor_type).copy())
+            if name.endswith("relative_position_bias.proj"):
+                value = value.T
+            elif name.endswith("static_weight"):
+                value = value.T.flip(0)
+            elif name.endswith("conv1d.weight"):
+                value = value.unsqueeze(1)
+            elif name.endswith(".query") and target.ndim == 1:
+                value = value.squeeze(0)
+        if value.shape != target.shape:
+            raise ValueError(
+                f"Shape mismatch for {name}: {value.shape} vs {target.shape}"
+            )
+        value = value.contiguous().cuda()
+        setattr(
+            module,
+            attr,
+            nn.Parameter(value, requires_grad=False)
+            if isinstance(target, nn.Parameter)
+            else value,
+        )
+    return model.eval()
+
+
+class TransformersForward:
+    def __init__(self, store):
+        self.store = store
+        torch.set_num_threads(8)
+        self.model = load_model(store)
+        self.reset()
+
+    def reset(self):
+        self.cache = HalfKV(config=self.model.config)
+        self.last = None
+
+    @torch.inference_mode()
+    def decode(self, tokens, want_logits=True):
+        ids = torch.tensor([tokens], device="cuda")
+        if want_logits:
+            self.last = self.model(
+                input_ids=ids, cache=self.cache, use_cache=True, logits_to_keep=1
+            ).logits[0, -1]
+        else:
+            self.model.model(input_ids=ids, cache=self.cache, use_cache=True)
+            self.last = None
+        torch.cuda.synchronize()
+
+    def logits(self):
+        return self.last.cpu().numpy()
+
+    def sample(self):
+        return torch.multinomial(self.last.softmax(-1), 1).item()
+
+    def tokenize(self, text, special):
+        return self.store.tokenize(text, special)
+
+    def chat_template(self):
+        return self.store.chat_template()
+
+    def is_end(self, token):
+        return self.store.is_end(token)
+
+    def piece(self, token):
+        return self.store.piece(token)
