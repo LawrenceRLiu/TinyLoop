@@ -638,6 +638,27 @@ The long-context microbenchmark pads AIME 2026 problem 1 to 1,273 prompt tokens 
 
 The extended graph reduced warmed latency by 52.2%. Each timed token used one loop replay and all 12 surrounding attention replays. The most recent capture step in each discarded warm-up took 125.73–126.28 ms, including the rest of that forward. [Per-repetition timings and parity counts](profiling/decode-context-buckets/stats.json)
 
+## Default growing-context graphs and remaining decode gap
+
+Source `dd1e3b7`. The single-turn benchmark now selects `inkling` by default. The custom CLI and benchmark resolve to `all-loops-attention`, and `--graph-scope experts` selects the earlier native preset. The capped smoke run used the implicit defaults and recorded 25.94 steady decode tokens/s. [Smoke result](20261128T082308Z-inkling-1352ccde/stats.json)
+
+The fresh default timing uses the 183-token AIME 2026 problem 1 prompt and the matched forced continuation. It discards 16 decode steps and measures the next eight in each of three windows. The tuned llama.cpp run and trace are reused on the same tokens and placement. The GPU-loop interval is the longest gap between consecutive CPU expert NVTX ranges. The before and after intervals include CPU expert compute and the GPU and host work around it.
+
+| Measurement per forward | Custom default | Tuned llama.cpp |
+| --- | ---: | ---: |
+| Warmed wall time without Nsight | 38.09 ms | 33.44 ms |
+| Routed CPU graph compute without Nsight | 15.52 ms | 15.48 ms |
+| Nsight interval before the GPU loop | 14.08 ms | 8.65 ms |
+| Nsight GPU-loop interval | 14.68 ms | 14.61 ms |
+| Nsight interval after the GPU loop | 15.50 ms | 11.35 ms |
+| Direct CUDA kernel submissions | 124 | 0 |
+| CUDA graph submissions | 50 | 32 |
+| Async copy calls | 208 | 57 |
+
+The warmed wall gap is 4.65 ms. The traced GPU loop differs by 0.07 ms, and 9.57 ms of the traced gap falls in the surrounding layers. Nsight adds host overhead, so its phase differences localize the gap on this trace. The custom path spends 36 graph submissions and 124 copy calls on the separate residual and router scopes. The CPU expert adapters issue 48 additional copy calls. The device copy durations sum to 0.23 ms for custom and 0.13 ms for llama.cpp. The next decode experiment is one GPU segment between each pair of CPU expert calls, combining the previous post-expert convolution and residual work with the next attention, normalization and router. The CPU expert kernels and ordered accumulation remain the parity control. [Per-window timings and submission counts](profiling/default-decode-gap/stats.json)
+
+Prefill on the same prompt averaged 2.47 s for custom and 1.53 s for tuned llama.cpp. Routed CPU compute during prefill averaged 1.06 s and 1.08 s respectively. The decode graph measurements exclude prefill.
+
 ## 20261128T082308Z-inkling-1352ccde
 
 - Status: completed
