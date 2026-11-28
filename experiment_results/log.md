@@ -191,3 +191,17 @@ One unseeded sampled request per question and configuration at three passes, cap
 | 1 | 1,073 | 28.08 | 39.69 s | 1,106 | 6.34 | 176.87 s |
 | 2 | 2,048 | 27.71 | 74.79 s | 2,048 | 6.32 | 326.27 s |
 | 3 | 878 | 27.90 | 32.75 s | 1,774 | 6.23 | 286.79 s |
+
+## 20261128T012330Z-inkling-ggml-d970385a
+
+- Status: completed
+- Source commit: `34a3508a110233843e551f4ce94836268cf3c00f`
+- Engine: inkling-ggml · 34a3508a110233843e551f4ce94836268cf3c00f / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 1 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 64 tokens
+- Configuration: in-process packed forward, loop experts + attention on GPU, ctx 12288, batch 512, ubatch 64, threads 8, FP16 KV
+- Experiment notes: Instrumented packed libllama reference, short development run on AIME question 1.
+- [Detailed stats](20261128T012330Z-inkling-ggml-d970385a/stats.json)
+- Mean throughput: 17.34 output tok/s
+- pass@1: 0.0% (1 problems)
