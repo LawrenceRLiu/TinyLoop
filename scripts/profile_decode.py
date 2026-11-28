@@ -89,7 +89,7 @@ def python_times(profile, steps):
         name = (
             code
             if isinstance(code, str)
-            else f"{Path(code.co_filename).name}:{code.co_firstlineno} {code.co_name}"
+            else f"{Path(code.co_filename).name}:{code.co_firstlineno} {code.co_qualname}"
         )
         rows.append(
             {
@@ -99,7 +99,18 @@ def python_times(profile, steps):
                 "inclusive_ms_per_token": entry.totaltime * 1000 / steps,
             }
         )
-    return sorted(rows, key=lambda row: row["self_ms_per_token"], reverse=True)[:35]
+    by_self = sorted(rows, key=lambda row: row["self_ms_per_token"], reverse=True)[:35]
+    forward_files = (
+        "modeling_inkling2_loop.py:",
+        "transformers_forward.py:",
+        "attention.py:",
+        "decode_graphs.py:",
+    )
+    model_calls = [row for row in rows if row["name"].startswith(forward_files)]
+    by_inclusive = sorted(
+        model_calls, key=lambda row: row["inclusive_ms_per_token"], reverse=True
+    )
+    return by_self, by_inclusive
 
 
 def main():
@@ -223,7 +234,9 @@ def main():
                 row[key + "_ms_per_token"] = (value - cpu_start[key]) / count
                 row[key + "_prefill_ms"] = cpu_prefill_end[key] - cpu_prefill_start[key]
             if profiler:
-                row["python_calls"] = python_times(profiler, count)
+                row["python_calls"], row["model_calls_by_inclusive_time"] = (
+                    python_times(profiler, count)
+                )
             if measure_calls:
                 row["projection_ms_per_token"] = {
                     k: t / count / 1e6 for k, t in timer.elapsed_ns.items()
