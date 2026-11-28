@@ -35,6 +35,9 @@ class LoopGraph:
         )
         self.store = store
         self.stream = torch.cuda.Stream()
+        self.attention_pool = (
+            torch.cuda.graph_pool_handle() if outer_attention else None
+        )
         self.active_cache = None
         for offset, layer in enumerate(self.layers):
             layer.forward = partial(self.forward, offset)
@@ -57,13 +60,13 @@ class LoopGraph:
         return self.message_forward(*args, **kwargs)
 
     @contextmanager
-    def capture_kv(self, cache, position):
+    def capture_kv(self, cache, position, *, pool=None):
         graph = torch.cuda.CUDAGraph()
         self.stream.wait_stream(torch.cuda.current_stream())
         self.store.record_loop(True)
         cache.graph_position = position
         try:
-            with torch.cuda.graph(graph, stream=self.stream):
+            with torch.cuda.graph(graph, stream=self.stream, pool=pool):
                 yield graph
         finally:
             cache.graph_position = None
@@ -143,8 +146,13 @@ class LoopGraph:
             copies = {id(t): t.clone() for t in inputs if t is not None}
             static = tuple(copies.get(id(t)) for t in inputs)
             query, static_keys, static_values, static_position = static
-            with self.capture_kv(cache, static_position) as graph:
-                outputs = ordinary(
+            output = torch.empty_like(hidden_states)
+            # Only intermediates use the shared pool. A shape change may
+            # recapture these graphs in a different order from their replays.
+            with self.capture_kv(
+                cache, static_position, pool=self.attention_pool
+            ) as graph:
+                result, _ = ordinary(
                     query,
                     cache=cache,
                     attention_mask=None,
@@ -153,15 +161,16 @@ class LoopGraph:
                     value_hidden_states=static_values,
                     position_ids=static_position,
                 )
-            cache.attention_plans[index] = graph, static, outputs
-        graph, static, outputs = cache.attention_plans[index]
+                output.copy_(result)
+            cache.attention_plans[index] = graph, static, output
+        graph, static, output = cache.attention_plans[index]
         for dst, src in zip(static, inputs, strict=True):
             if dst is not None:
                 dst.copy_(src)
         graph.replay()
         cache.advance_slot(index, seen)
         cache.attention_replays += 1
-        return outputs
+        return output, None
 
     def forward(self, offset, hidden, blocks, *args, **kwargs):
         ordinary = self.forwards[offset]
