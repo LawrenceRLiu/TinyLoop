@@ -331,3 +331,46 @@ The harness at `5b6828c` records discarded warm-up requests separately and exclu
 - [Detailed stats](20261128T023129Z-inkling-8d33d2a7/stats.json)
 - Mean throughput: 7.96 output tok/s
 - pass@1: 66.7% (3 problems)
+
+## Three warmed AIME requests on the custom engine
+
+One unseeded repetition of the same first three AIME problems, three loop passes and a 2,048-token cap per problem. The custom run used Flash Attention, async packed projections and CUDA graphs. A separate 32-token warm-up took 5.39 s before the timed repetition. The table pools decode tokens and elapsed decode time across requests. The original llama.cpp runs used a discarded warm-up, the same checkpoint and sampling settings, and recorded the whole-request server decode metric. Their three-question times sum the measured request durations.
+
+| Runtime | Generated tokens | Pooled full decode tok/s | Measured request time | Correct |
+| --- | ---: | ---: | ---: | ---: |
+| Custom | 4,971 | 8.06 | 10m 24s | 2/3 |
+| Tuned llama.cpp | 3,999 | 27.85 | 2m 27s | 2/3 |
+| Stock automatic llama.cpp | 4,928 | 6.29 | 13m 10s | 2/3 |
+
+The custom steady window included 4,920 decode steps after discarding 16 steps per question. This changed its pooled rate from 8.0576 to 8.0600 tok/s. Per-question steady rates were 7.95, 8.05 and 8.18 tok/s. Question 2 reached the cap on all three engines. Unseeded output lengths differed on the other questions. [Custom request timings](20261128T023129Z-inkling-8d33d2a7/stats.json)
+
+The short arithmetic test holds both prompt and continuation constant and times eight warmed forward steps. It went from 7.84 to 8.14 tok/s with Flash Attention. The single 64-token AIME smoke used unseeded sampling and timed a full request. Its forward rate went from 7.98 to 7.71 tok/s, while its end-to-end rate went from 6.32 to 5.89 tok/s. Of the 0.75 s additional request time, 0.46 s was in prefill and 0.28 s in decode. The exact cause of the single sampled decode difference is unresolved. Holding the 183-token AIME prompt and continuation fixed, eager attention took 128.48 ms/step at a maximum prefill chunk of 512 and 125.84 ms/step at 64. Flash Attention took 123.55 ms/step at 64. Mean prefill over the last two repetitions was 2.21, 2.46 and 2.47 s respectively. Chunk size explains most of the observed prefill difference on this prompt.
+
+### Where one AIME decode step spends its time
+
+Forward profiling used the same 183-token first question and recorded token IDs on both engines, with 16 discarded decode steps followed by eight measured steps per repetition, three repetitions and three model loop passes. The custom engine averaged 123.55 ms/step and tuned in-process libllama averaged 33.40 ms/step. Synchronous routed ggml CPU graph calls took 15.71 and 15.50 ms/step respectively. These counters include any neighboring operations inside the same CPU graph.
+
+The component pass at `d186717` measured host wall time around named regions in the custom forward and deducted timed children from their parents. The regions sum to the separately instrumented total of 127.44 ms/step, 3.89 ms above the control. The timers preserve asynchronous execution. A region includes submission and any waiting it performs, and a GPU kernel it launches can finish later. Sampling and prefill fall outside the forward interval.
+
+| Exclusive forward region | Calls/step | ms/step |
+| --- | ---: | ---: |
+| Attention Q, K, V and output projections outside separately timed regions | 192 | 24.85 |
+| Short convolutions, including K/V and post-layer convolutions | 192 | 20.36 |
+| CPU-placed experts, including transfers, waits and combining expert outputs | 12 | 18.97 |
+| GPU-placed experts | 36 | 12.15 |
+| Learned relative-position bias | 48 | 11.66 |
+| Remaining attention body, including sinks, mask preparation and the Flash Attention adapter | 48 | 11.40 |
+| RMSNorm module calls | 154 | 8.35 |
+| Block residual and loop message mixing graphs | 216 | 7.49 |
+| Remaining decoder-layer work | 48 | 4.66 |
+| KV-cache update | 48 | 2.17 |
+| Expert routing | 48 | 1.96 |
+| Outer forward work outside measured regions | — | 1.73 |
+| Remaining MoE block work | 48 | 0.82 |
+| Final device synchronization | 1 | 0.62 |
+| Embedding and output head | 2 | 0.25 |
+| **Total** | | **127.44** |
+
+The native routed CPU graph counter inside this component pass averaged 15.76 ms/step. The CPU expert module took 18.97 ms/step including that work. The remaining 3.21 ms includes transfers, activation, reductions, dispatch and waits. On the GPU trace, the 48 Flash Attention forward kernels plus their 48 combine kernels accumulated 0.40 ms/step. The custom engine issued 5,450 ordinary kernel launches, 689 graph launches and 1,877 async copies per step. Of the device copy records, 1,826 were device-to-device, totaling 21.70 MiB and 2.43 ms of copy activity per step. Tuned libllama issued 32 graph launches and 57 async copies per step. Whole-graph tracing hides the kernels inside each graph.
+
+Nsight raised forward wall time to 176.91 ms/step on the custom engine and 33.74 on libllama. Recorded GPU kernels, whole graph spans and copy/memset activity covered 26.79 of 176.88 ms and 16.59 of 33.71 ms between the first and last GPU events respectively. These device spans overlap host execution and graph spans can include internal gaps. This supports testing larger GPU graphs around the attention projections and short-convolution path. A matched-token ablation is needed to measure the recoverable latency. [Matched timings, component repeats, CUDA summaries and three-question rollup](profiling/aime3-steady-decode-profile.json)
