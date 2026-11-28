@@ -75,7 +75,7 @@ uv run --locked pytest -q --gpu-parity
 uv run --locked pytest -q --strict-llama-parity
 ```
 
-The GPU tests need the built extension, checkpoint and AIME dataset. They use argmax without a seed, repeat requests after cache reset, restart the optimized process and compare all vocabulary logits between eager dispatch and CUDA graphs using the same attention kernel. Cross-engine tests check greedy IDs and full-vocabulary probability differences on 12 arithmetic and 32 AIME positions. The strict option applies the original 0.0002 absolute top-eight log-probability tolerance and currently exposes residual cross-engine disagreement. Standard serving benchmarks continue to use unseeded sampling.
+The GPU tests need the built extension, checkpoint and AIME dataset. They use argmax without a seed, repeat requests after cache reset, restart the optimized process and compare all vocabulary logits between eager dispatch and CUDA graphs using the same attention kernel. Cross-engine tests check greedy IDs and full-vocabulary probability differences on 12 arithmetic and 32 AIME positions. A separate check covers the known AIME token-37 near tie, flags any earlier divergence and reports an expected failure until the choice agrees. The strict option makes this reversal a failure and applies the original 0.0002 absolute top-eight log-probability tolerance and currently exposes residual cross-engine disagreement. Standard serving benchmarks continue to use unseeded sampling.
 
 ## Run the baseline
 
