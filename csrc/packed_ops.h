@@ -17,6 +17,9 @@
 
 // Internal accessor in the pinned llama.cpp revision, also used by its quantization tests.
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model *);
+cudaError_t launch_rms(const float *, const float *, float *, int, int, float, cudaStream_t);
+struct ggml_backend_cuda_context;
+void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context &, ggml_tensor *);
 
 class PackedOps {
     using Backend = std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)>;
@@ -76,6 +79,93 @@ class PackedOps {
     }
 
 public:
+    pybind11::object depth_mix(pybind11::object states, pybind11::object queries) {
+        // The callers pass [tokens, blocks, width] and [queries, width].
+        auto s = states.attr("shape").cast<std::vector<int64_t>>();
+        auto q = queries.attr("shape").cast<std::vector<int64_t>>();
+        if (s.size() != 3 || q.size() != 2 || q[1] != s[2] || s[0] < 1 || s[1] < 1 || q[0] < 1)
+            throw std::invalid_argument("Incompatible depth mix shapes");
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ggml_init({
+            ggml_graph_overhead_custom(32, false) + 20 * ggml_tensor_overhead(), nullptr, true}), ggml_free};
+        auto c = ctx.get();
+        if (!c) throw std::runtime_error("Cannot allocate depth mixer");
+        auto x = ggml_new_tensor_3d(c, GGML_TYPE_F32, s[2], s[1], s[0]);
+        auto query = ggml_new_tensor_2d(c, GGML_TYPE_F32, q[1], q[0]);
+        auto normalized = ggml_rms_norm(c, x, 1e-6f);
+        auto repeated = ggml_repeat_4d(c, query, q[1], q[0], s[0], 1);
+        auto scores = ggml_mul_mat(c, normalized, repeated);
+        auto probs = ggml_soft_max_ext(c, scores, nullptr, 1.0f/sqrtf(s[2]), 0.0f);
+        auto out = ggml_mul_mat(c, ggml_cont(c, ggml_transpose(c, normalized)), probs);
+        auto graph = ggml_new_graph_custom(c, 32, false);
+        ggml_build_forward_expand(graph, out);
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{
+            ggml_backend_alloc_ctx_tensors(c, gpu.get()), ggml_backend_buffer_free};
+        if (!buffer) throw std::runtime_error("Depth mixer allocation failed");
+        auto output = states.attr("new_empty")(pybind11::make_tuple(s[0], q[0], s[2]));
+        check(cudaDeviceSynchronize());
+        transfer(x->data, data(states, true, "torch.float32"), ggml_nbytes(x), true);
+        transfer(query->data, data(queries, true, "torch.float32"), ggml_nbytes(query), true);
+        check(cudaDeviceSynchronize());
+        if (ggml_backend_graph_compute(gpu.get(), graph) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("Depth mixer computation failed");
+        transfer(data(output, true, "torch.float32"), out->data, ggml_nbytes(out), true);
+        check(cudaDeviceSynchronize());
+        return output;
+    }
+
+    pybind11::object attention(pybind11::object q, pybind11::object k, pybind11::object v,
+                               pybind11::object mask, pybind11::object sinks, float scale) {
+        namespace py = pybind11;
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{
+            ggml_init({8 * ggml_tensor_overhead(), nullptr, true}), ggml_free};
+        if (!ctx) throw std::runtime_error("Cannot allocate attention descriptors");
+        auto from_torch = [&](py::object x, bool fp32) {
+            auto shape = x.attr("shape").cast<std::vector<int64_t>>();
+            if (shape.size() != 4 || shape[0] != 1) throw std::invalid_argument("Expected BS=1 attention");
+            auto t = ggml_new_tensor_4d(ctx.get(), fp32 ? GGML_TYPE_F32 : GGML_TYPE_F16,
+                                        shape[3], shape[2], shape[1], shape[0]);
+            t->data = data(x, true, fp32 ? "torch.float32" : "torch.float16");
+            return t;
+        };
+        auto qt = from_torch(q, true), kt = from_torch(k, false), vt = from_torch(v, false);
+        auto mt = from_torch(mask, false);
+        if (kt->ne[0] != qt->ne[0] || !ggml_are_same_shape(kt, vt) || qt->ne[2] % kt->ne[2] ||
+            kt->ne[1] % 256 || mt->ne[0] != kt->ne[1] || mt->ne[1] != qt->ne[1] ||
+            mt->ne[2] != qt->ne[2] || sinks.attr("numel")().cast<int64_t>() != qt->ne[2] ||
+            (qt->ne[0] != 128 && qt->ne[0] != 64))
+            throw std::invalid_argument("Incompatible Inkling attention shapes");
+        auto st = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, qt->ne[2]);
+        st->data = data(sinks, true, "torch.float32");
+        auto out = ggml_flash_attn_ext(ctx.get(), qt, kt, vt, mt, scale, 0.f, 0.f);
+        ggml_flash_attn_ext_add_sinks(out, st);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        auto y = q.attr("new_empty")(py::make_tuple(1, qt->ne[1], qt->ne[2], qt->ne[0]));
+        out->data = data(y, true, "torch.float32");
+        check(cudaDeviceSynchronize());
+        ggml_cuda_flash_attn_ext(*static_cast<ggml_backend_cuda_context *>(gpu->context), out);
+        ggml_backend_synchronize(gpu.get());
+        return y;
+    }
+
+    static pybind11::object rms_norm(pybind11::object x, pybind11::object weight, float eps, uintptr_t stream) {
+        const auto shape = x.attr("shape").cast<std::vector<int64_t>>();
+        if (shape.empty() || shape.back() <= 0 || shape.back() > 4096 || shape.back() % 4)
+            throw std::invalid_argument("Unsupported RMSNorm width");
+        const auto width = shape.back();
+        auto output = x.attr("new_empty")(shape);
+        const auto rows = x.attr("numel")().cast<int64_t>() / width;
+        if (!rows) return output;
+        if (rows > INT32_MAX || (!weight.is_none() && weight.attr("numel")().cast<int64_t>() != width))
+            throw std::invalid_argument("Incompatible RMSNorm shape");
+        auto * input = static_cast<const float *>(data(x, true, "torch.float32"));
+        auto * weights = weight.is_none() ? nullptr : static_cast<const float *>(data(weight, true, "torch.float32"));
+        if ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weights)) % 16)
+            throw std::invalid_argument("Expected aligned RMSNorm inputs");
+        check(launch_rms(input, weights, static_cast<float *>(data(output, true, "torch.float32")), rows, width, eps,
+                         reinterpret_cast<cudaStream_t>(stream)));
+        return output;
+    }
+
     explicit PackedOps(llama_model * model) {
         if (!gpu || !cpu) throw std::runtime_error("Packed backend unavailable");
         ggml_backend_cpu_set_n_threads(cpu.get(), 8);

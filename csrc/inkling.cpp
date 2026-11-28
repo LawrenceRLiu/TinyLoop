@@ -136,6 +136,14 @@ public:
         if (!ops) throw std::runtime_error("Async projections require a weights-only model");
         ops->enable_async();
     }
+    py::object attention(py::object q, py::object k, py::object v, py::object mask, py::object sinks, float scale) {
+        if (!ops) throw std::runtime_error("Packed attention requires a weights-only model");
+        return ops->attention(q, k, v, mask, sinks, scale);
+    }
+    py::object depth_mix(py::object x, py::object q) {
+        if (!ops) throw std::runtime_error("Depth mixer requires a weights-only model");
+        return ops->depth_mix(x, q);
+    }
     py::object matmul(const std::string & name, py::object x, py::object ids) {
         if (!ops) throw std::runtime_error("Packed operation requires a weights-only model");
         return ops->matmul(name, x, ids);
@@ -228,6 +236,9 @@ public:
 
 PYBIND11_MODULE(_inkling, m) {
     py::class_<Forward>(m, "Forward").def(py::init<const std::string &, bool, bool>(), py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false)
+        .def_static("rms_norm", &PackedOps::rms_norm)
+        .def("attention", &Forward::attention)
+        .def("depth_mix", &Forward::depth_mix)
         .def("enable_async", &Forward::enable_async).def("matmul", &Forward::matmul).def("tokenize", &Forward::tokenize).def("chat_template", &Forward::chat_template)
         .def("reset", &Forward::reset).def("decode", &Forward::decode, py::arg("tokens"), py::arg("want_logits") = true)
         .def("sample", &Forward::sample).def("logits", &Forward::logits)
