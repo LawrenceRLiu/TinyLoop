@@ -374,3 +374,21 @@ The component pass at `d186717` measured host wall time around named regions in 
 The native routed CPU graph counter inside this component pass averaged 15.76 ms/step. The CPU expert module took 18.97 ms/step including that work. The remaining 3.21 ms includes transfers, activation, reductions, dispatch and waits. On the GPU trace, the 48 Flash Attention forward kernels plus their 48 combine kernels accumulated 0.40 ms/step. The custom engine issued 5,450 ordinary kernel launches, 689 graph launches and 1,877 async copies per step. Of the device copy records, 1,826 were device-to-device, totaling 21.70 MiB and 2.43 ms of copy activity per step. Tuned libllama issued 32 graph launches and 57 async copies per step. Whole-graph tracing hides the kernels inside each graph.
 
 Nsight raised forward wall time to 176.91 ms/step on the custom engine and 33.74 on libllama. Recorded GPU kernels, whole graph spans and copy/memset activity covered 26.79 of 176.88 ms and 16.59 of 33.71 ms between the first and last GPU events respectively. These device spans overlap host execution and graph spans can include internal gaps. This supports testing larger GPU graphs around the attention projections and short-convolution path. A matched-token ablation is needed to measure the recoverable latency. [Matched timings, component repeats, CUDA summaries and three-question rollup](profiling/aime3-steady-decode-profile.json)
+
+## Fuse the static short convolution during cached decode
+
+The first pass at `e1d110b` combined the FP32 history update, four-tap convolution, residual and scale into one CUDA kernel. The tap order and separate rounding of the convolution output were chosen to match the PyTorch fallback. The Nsight trace showed 96 fused launches per token and 80 remaining static depthwise convolution launches. The first wrapper skipped K/V calls because they pass the optional dynamic input positionally. This partial run moved matched decode from 125.00 to 120.77 ms/token over six timed windows per mode. It removed 384 ordinary kernel launches per token. Commit `30841d0` fixed the positional dispatch.
+
+The corrected path fuses all 176 static calls per token, including 80 K/V calls and 96 post-layer calls. The 16 dynamic K/V calls follow the existing path. The default remains the PyTorch control and the fused path is available with `--short-conv fused`.
+
+AIME question 1 used the same 183-token prompt and continuation, async projections, CUDA graphs, Flash Attention and three loop passes in each run. Each mode timed six windows of eight fixed decode steps after discarding 16 steps per window. The corrected fused processes ran after the positional fix. The control and preliminary fused processes ran in alternating order, with the second pair reversing that order.
+
+| Static convolution path | Mean ms/token | Forward tok/s | Window range, ms/token | Convolution scope, ms/token | Ordinary CUDA launches/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PyTorch fallback | 125.00 | 8.00 | 120.32–129.81 | 20.01 | 5,450 |
+| Fuse post-layer calls | 120.77 | 8.28 | 115.91–128.04 | 13.75 | 5,066 |
+| Fuse all static calls | 112.00 | 8.93 | 109.63–113.73 | 7.74 | 4,746 |
+
+The corrected path reduced forward latency by 13.01 ms/token. The independently instrumented convolution scope fell by 12.27 ms/token. The new kernel took 0.31 ms/token across its 176 device launches. Graph launch and async copy counts stayed at 689 and 1,877 per token. The remaining ordinary launches include 3,735 calls to the two main generic elementwise kernels and 362 generic reductions. The data supports testing RMSNorm fusion and fusing the relative-bias/mask preparation separately from removing copies at the packed projection boundary or covering larger GPU regions with graphs.
+
+Full GPU pytest reported 12 passes and the documented expected llama.cpp near-tie at AIME token 37. Fused decode matched the optimized PyTorch control bit for bit on logits and greedy IDs at 12 arithmetic and 37 AIME positions. This ablation measured a short fixed-token forward interval. [Raw timing windows, component timings and CUDA summaries](profiling/short-convolution-ablation.json)
