@@ -317,3 +317,17 @@ Both earlier three-question runs already discarded a capped 32-token warm-up req
 With tuned placement the first four decode steps averaged 44.29 ms/step on the first request, then 38.57 and 38.19 on repeats. Steps 17–64 ran at 29.30, 28.87 and 29.13 tok/s. Stock placement showed little consistent early penalty. Its first four steps averaged 151.90, 154.64 and 147.23 ms/step and the respective tails ran at 6.70, 6.69 and 6.67 tok/s. This short-context probe isolates first-use and per-request effects. The longer historical AIME runs cover different context lengths and sampled trajectories. [Raw timestamps and exact commands](profiling/llama-server-warmup.json)
 
 The harness at `5b6828c` records discarded warm-up requests separately and excludes an additional 16 decode steps from the new per-request and pooled steady-state rates. The original decode, TTFT and E2E metrics remain available for direct historical comparisons.
+
+## 20261128T023129Z-inkling-8d33d2a7
+
+- Status: completed
+- Source commit: `5b6828cce8b89a649218eee59d57148e635d9e4c`
+- Engine: inkling · 5b6828cce8b89a649218eee59d57148e635d9e4c / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash
+- Experiment notes: Three-question AIME comparison against the existing tuned and stock llama.cpp runs. Async projections, CUDA graph replay, Flash Attention, FP16 KV, unseeded sampling. One discarded 32-token warm-up, first 16 decode steps excluded from the steady-state metric.
+- [Detailed stats](20261128T023129Z-inkling-8d33d2a7/stats.json)
+- Mean throughput: 7.96 output tok/s
+- pass@1: 66.7% (3 problems)
