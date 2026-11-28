@@ -1,0 +1,538 @@
+{
+  "source_commit": "c8690024af44f9c0e451db0afcfeb058acd51e84",
+  "joint_parity": {
+    "mask_0_routes_0": {
+      "matching_top1_of_12": 12,
+      "mean_abs_logp": 0.24729730227144073,
+      "max_abs_logp": 1.5826193999452371,
+      "max_abs_probability": 0.03561453960850974,
+      "reference_max_abs_logp_vs_server": 3.5498558261792823e-06,
+      "natural_router_set_mismatches": 200,
+      "audited_sets": 1632,
+      "uncaptured_sets": 0
+    },
+    "mask_1_routes_0": {
+      "matching_top1_of_12": 12,
+      "mean_abs_logp": 0.1686760449325019,
+      "max_abs_logp": 1.4614329485514155,
+      "max_abs_probability": 0.015028672034969714,
+      "reference_max_abs_logp_vs_server": 3.5498558261792823e-06,
+      "natural_router_set_mismatches": 176,
+      "audited_sets": 1632,
+      "uncaptured_sets": 0
+    },
+    "mask_0_routes_1": {
+      "matching_top1_of_12": 12,
+      "mean_abs_logp": 0.050530741278102746,
+      "max_abs_logp": 0.21770725836371696,
+      "max_abs_probability": 0.005558066305570153,
+      "reference_max_abs_logp_vs_server": 3.5498558261792823e-06,
+      "natural_router_set_mismatches": 60,
+      "audited_sets": 1632,
+      "uncaptured_sets": 0
+    },
+    "mask_1_routes_1": {
+      "matching_top1_of_12": 12,
+      "mean_abs_logp": 0.05112486171333344,
+      "max_abs_logp": 0.26051523657386966,
+      "max_abs_probability": 0.002704627154122452,
+      "reference_max_abs_logp_vs_server": 3.5498558261792823e-06,
+      "natural_router_set_mismatches": 71,
+      "audited_sets": 1632,
+      "uncaptured_sets": 0
+    }
+  },
+  "forward_wall": {
+    "transformers": {
+      "backend": "transformers",
+      "steps_per_rep": 8,
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 178.483843375
+            },
+            {
+              "wall_ms_per_token": 176.739748125
+            },
+            {
+              "wall_ms_per_token": 177.97450075
+            }
+          ],
+          "mean_ms_per_token": 177.73269741666667
+        },
+        {
+          "time_projections": true,
+          "reps": [
+            {
+              "wall_ms_per_token": 178.039637875,
+              "projection_ms_per_token": {
+                "gpu_dense": 27.04533825,
+                "cpu_expert": 16.231366625,
+                "gpu_expert": 7.302443625
+              },
+              "calls_per_token": {
+                "gpu_dense": 353.0,
+                "cpu_expert": 24.0,
+                "gpu_expert": 72.0
+              },
+              "outside_projection_ms_per_token": 127.460489375
+            },
+            {
+              "wall_ms_per_token": 177.273407625,
+              "projection_ms_per_token": {
+                "gpu_dense": 26.01929725,
+                "cpu_expert": 16.195817375,
+                "gpu_expert": 7.4077775
+              },
+              "calls_per_token": {
+                "gpu_dense": 353.0,
+                "cpu_expert": 24.0,
+                "gpu_expert": 72.0
+              },
+              "outside_projection_ms_per_token": 127.6505155
+            },
+            {
+              "wall_ms_per_token": 179.11914675,
+              "projection_ms_per_token": {
+                "gpu_dense": 26.3241465,
+                "cpu_expert": 16.223664,
+                "gpu_expert": 7.908969125
+              },
+              "calls_per_token": {
+                "gpu_dense": 353.0,
+                "cpu_expert": 24.0,
+                "gpu_expert": 72.0
+              },
+              "outside_projection_ms_per_token": 128.662367125
+            }
+          ],
+          "mean_ms_per_token": 178.14406408333335
+        }
+      ]
+    },
+    "libllama": {
+      "backend": "ggml",
+      "steps_per_rep": 8,
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 34.08057
+            },
+            {
+              "wall_ms_per_token": 33.156061125
+            },
+            {
+              "wall_ms_per_token": 33.395918875
+            }
+          ],
+          "mean_ms_per_token": 33.544183333333336
+        }
+      ]
+    }
+  },
+  "nsys": {
+    "transformers": {
+      "steps": 8,
+      "first_to_last_gpu_activity_ms_per_token": 236.99368925,
+      "gpu_active_ms_per_token": 26.394748625,
+      "gpu_active_fraction_of_span": 0.11137321296837022,
+      "kernel_launches_per_token": 9972.0,
+      "kernel": {
+        "vectorized_elementwise_kernel": {
+          "calls_per_token": 4797.0,
+          "ms_per_token": 6.8484765
+        },
+        "mul_mat_vec_q": {
+          "calls_per_token": 361.0,
+          "ms_per_token": 6.152618125
+        },
+        "elementwise_kernel": {
+          "calls_per_token": 1554.0,
+          "ms_per_token": 3.00072575
+        },
+        "reduce_kernel": {
+          "calls_per_token": 722.0,
+          "ms_per_token": 2.237909
+        },
+        "kernel": {
+          "calls_per_token": 424.0,
+          "ms_per_token": 1.314211875
+        },
+        "CatArrayBatchedCopy_vectorized": {
+          "calls_per_token": 328.0,
+          "ms_per_token": 0.68861225
+        },
+        "conv_depthwise2d_forward_kernel_generic": {
+          "calls_per_token": 176.0,
+          "ms_per_token": 0.61600875
+        },
+        "dot_kernel": {
+          "calls_per_token": 184.0,
+          "ms_per_token": 0.61278275
+        },
+        "quantize_q8_1": {
+          "calls_per_token": 361.0,
+          "ms_per_token": 0.6090365
+        },
+        "CatArrayBatchedCopy_alignedK_contig": {
+          "calls_per_token": 240.0,
+          "ms_per_token": 0.59752025
+        },
+        "gemmSN_TN_kernel": {
+          "calls_per_token": 32.0,
+          "ms_per_token": 0.379158375
+        },
+        "reduce_1Block_kernel": {
+          "calls_per_token": 184.0,
+          "ms_per_token": 0.337805875
+        },
+        "_scatter_gather_elementwise_kernel": {
+          "calls_per_token": 96.0,
+          "ms_per_token": 0.305326125
+        },
+        "gatherTopK": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.264401875
+        },
+        "softmax_warp_forward": {
+          "calls_per_token": 168.0,
+          "ms_per_token": 0.259426375
+        },
+        "index_elementwise_kernel": {
+          "calls_per_token": 88.0,
+          "ms_per_token": 0.237402625
+        },
+        "ampere_sgemm_128x32_nn": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.18650525
+        },
+        "mul_mat_vec_f": {
+          "calls_per_token": 64.0,
+          "ms_per_token": 0.1711175
+        },
+        "unrolled_elementwise_kernel": {
+          "calls_per_token": 52.0,
+          "ms_per_token": 0.09913675
+        },
+        "gemmSN_NN_kernel": {
+          "calls_per_token": 32.0,
+          "ms_per_token": 0.071840875
+        },
+        "elementwise_kernel_with_index": {
+          "calls_per_token": 13.0,
+          "ms_per_token": 0.014808125
+        }
+      },
+      "runtime": {
+        "cudaLaunchKernel_v7000": {
+          "calls_per_token": 9972.0,
+          "ms_per_token": 43.030069625
+        },
+        "cudaStreamSynchronize_v3020": {
+          "calls_per_token": 476.0,
+          "ms_per_token": 8.4949115
+        },
+        "cudaDeviceSynchronize_v3020": {
+          "calls_per_token": 1276.0,
+          "ms_per_token": 7.67114675
+        },
+        "cudaMemcpy_v3020": {
+          "calls_per_token": 922.0,
+          "ms_per_token": 6.687123625
+        },
+        "cudaMalloc_v3020": {
+          "calls_per_token": 425.125,
+          "ms_per_token": 1.863213875
+        },
+        "cuKernelGetName": {
+          "calls_per_token": 9972.0,
+          "ms_per_token": 1.414486125
+        },
+        "cudaFree_v3020": {
+          "calls_per_token": 425.0,
+          "ms_per_token": 1.321381375
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls_per_token": 99.0,
+          "ms_per_token": 0.947807375
+        },
+        "cudaStreamIsCapturing_v10000": {
+          "calls_per_token": 51.125,
+          "ms_per_token": 0.031494875
+        },
+        "cudaMemsetAsync_v3020": {
+          "calls_per_token": 2.0,
+          "ms_per_token": 0.030036875
+        },
+        "cuProfilerStart": {
+          "calls_per_token": 0.125,
+          "ms_per_token": 0.000419625
+        },
+        "cuLibraryGetKernel": {
+          "calls_per_token": 0.125,
+          "ms_per_token": 0.0001315
+        }
+      }
+    },
+    "libllama": {
+      "steps": 8,
+      "first_to_last_gpu_activity_ms_per_token": 35.0587835,
+      "gpu_active_ms_per_token": 17.30751425,
+      "gpu_active_fraction_of_span": 0.49367127213641054,
+      "kernel_launches_per_token": null,
+      "kernel": {},
+      "runtime": {
+        "cudaStreamSynchronize_v3020": {
+          "calls_per_token": 134.0,
+          "ms_per_token": 16.25103175
+        },
+        "cudaGraphLaunch_v10000": {
+          "calls_per_token": 32.0,
+          "ms_per_token": 2.066903
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls_per_token": 57.0,
+          "ms_per_token": 0.24930575
+        },
+        "cuProfilerStart": {
+          "calls_per_token": 0.125,
+          "ms_per_token": 0.00040075
+        }
+      }
+    }
+  },
+  "host_profile": {
+    "backend": "transformers",
+    "steps_per_rep": 8,
+    "nsys": false,
+    "results": [
+      {
+        "time_projections": false,
+        "reps": [
+          {
+            "wall_ms_per_token": 193.4747035,
+            "python_calls": [
+              {
+                "name": "transformers_forward.py:26 forward",
+                "calls_per_token": 353.0,
+                "self_ms_per_token": 29.991915000000002,
+                "inclusive_ms_per_token": 30.684636125
+              },
+              {
+                "name": "transformers_forward.py:49 project",
+                "calls_per_token": 96.0,
+                "self_ms_per_token": 26.6841645,
+                "inclusive_ms_per_token": 50.505078875
+              },
+              {
+                "name": "registry.py:1093 eager_router",
+                "calls_per_token": 336.0,
+                "self_ms_per_token": 7.364126375000001,
+                "inclusive_ms_per_token": 9.493827750000001
+              },
+              {
+                "name": "modeling_inkling2_loop.py:72 forward",
+                "calls_per_token": 360.0,
+                "self_ms_per_token": 6.618435000000001,
+                "inclusive_ms_per_token": 15.381502000000001
+              },
+              {
+                "name": "<built-in method torch._C._nn.linear>",
+                "calls_per_token": 336.0,
+                "self_ms_per_token": 6.184859250000001,
+                "inclusive_ms_per_token": 6.184859250000001
+              },
+              {
+                "name": "<method 'to' of 'torch._C.TensorBase' objects>",
+                "calls_per_token": 2268.0,
+                "self_ms_per_token": 6.175788000000001,
+                "inclusive_ms_per_token": 6.175788000000001
+              },
+              {
+                "name": "<built-in method torch.cat>",
+                "calls_per_token": 568.0,
+                "self_ms_per_token": 5.589337,
+                "inclusive_ms_per_token": 5.589337
+              },
+              {
+                "name": "module.py:1791 _call_impl",
+                "calls_per_token": 2274.0,
+                "self_ms_per_token": 5.321546125000001,
+                "inclusive_ms_per_token": 0.0
+              },
+              {
+                "name": "modeling_inkling2_loop.py:345 forward",
+                "calls_per_token": 176.0,
+                "self_ms_per_token": 4.6824595,
+                "inclusive_ms_per_token": 17.69425275
+              },
+              {
+                "name": "module.py:1783 _wrapped_call_impl",
+                "calls_per_token": 2272.0,
+                "self_ms_per_token": 4.268525375,
+                "inclusive_ms_per_token": 0.0
+              },
+              {
+                "name": "<method 'mean' of 'torch._C.TensorBase' objects>",
+                "calls_per_token": 514.0,
+                "self_ms_per_token": 4.177025875,
+                "inclusive_ms_per_token": 4.177025875
+              },
+              {
+                "name": "modeling_inkling2_loop.py:111 eager_attention_forward",
+                "calls_per_token": 168.0,
+                "self_ms_per_token": 4.0705142500000004,
+                "inclusive_ms_per_token": 22.852489875000003
+              },
+              {
+                "name": "<built-in method torch.matmul>",
+                "calls_per_token": 336.0,
+                "self_ms_per_token": 3.70295475,
+                "inclusive_ms_per_token": 13.196782500000001
+              },
+              {
+                "name": "modeling_inkling2_loop.py:740 forward",
+                "calls_per_token": 154.0,
+                "self_ms_per_token": 3.6573001250000003,
+                "inclusive_ms_per_token": 7.913355625
+              },
+              {
+                "name": "<method 'square' of 'torch._C.TensorBase' objects>",
+                "calls_per_token": 360.0,
+                "self_ms_per_token": 2.991919375,
+                "inclusive_ms_per_token": 2.991919375
+              },
+              {
+                "name": "module.py:1963 __getattr__",
+                "calls_per_token": 4880.0,
+                "self_ms_per_token": 2.958497125,
+                "inclusive_ms_per_token": 2.958497125
+              },
+              {
+                "name": "<built-in method torch.conv1d>",
+                "calls_per_token": 176.0,
+                "self_ms_per_token": 2.8538210000000004,
+                "inclusive_ms_per_token": 2.8538210000000004
+              },
+              {
+                "name": "modeling_inkling2_loop.py:89 forward",
+                "calls_per_token": 96.0,
+                "self_ms_per_token": 2.85017675,
+                "inclusive_ms_per_token": 21.305633750000002
+              },
+              {
+                "name": "modeling_inkling2_loop.py:260 forward",
+                "calls_per_token": 48.0,
+                "self_ms_per_token": 2.73511825,
+                "inclusive_ms_per_token": 13.483599625
+              },
+              {
+                "name": "<built-in method torch.rsqrt>",
+                "calls_per_token": 514.0,
+                "self_ms_per_token": 2.715105375,
+                "inclusive_ms_per_token": 2.715105375
+              },
+              {
+                "name": "modeling_inkling2_loop.py:198 forward",
+                "calls_per_token": 80.0,
+                "self_ms_per_token": 2.61772,
+                "inclusive_ms_per_token": 5.6353993749999995
+              },
+              {
+                "name": "transformers_forward.py:58 forward",
+                "calls_per_token": 48.0,
+                "self_ms_per_token": 2.55138375,
+                "inclusive_ms_per_token": 36.202543125
+              },
+              {
+                "name": "<method 'reshape' of 'torch._C.TensorBase' objects>",
+                "calls_per_token": 978.0,
+                "self_ms_per_token": 2.5182882500000003,
+                "inclusive_ms_per_token": 2.5182882500000003
+              },
+              {
+                "name": "<built-in method torch.tanh>",
+                "calls_per_token": 289.0,
+                "self_ms_per_token": 2.0586195,
+                "inclusive_ms_per_token": 2.0586195
+              },
+              {
+                "name": "modeling_inkling2_loop.py:285 causal_conv1d_update",
+                "calls_per_token": 176.0,
+                "self_ms_per_token": 1.9338017500000002,
+                "inclusive_ms_per_token": 9.72944425
+              },
+              {
+                "name": "<method 'transpose' of 'torch._C.TensorBase' objects>",
+                "calls_per_token": 1080.0,
+                "self_ms_per_token": 1.74186,
+                "inclusive_ms_per_token": 1.74186
+              },
+              {
+                "name": "<method 'clamp' of 'torch._C.TensorBase' objects>",
+                "calls_per_token": 208.0,
+                "self_ms_per_token": 1.740228375,
+                "inclusive_ms_per_token": 1.740228375
+              },
+              {
+                "name": "<method 'copy_' of 'torch._C.TensorBase' objects>",
+                "calls_per_token": 192.0,
+                "self_ms_per_token": 1.6629470000000002,
+                "inclusive_ms_per_token": 1.6629470000000002
+              },
+              {
+                "name": "modeling_inkling2_loop.py:1163 forward",
+                "calls_per_token": 48.0,
+                "self_ms_per_token": 1.633684875,
+                "inclusive_ms_per_token": 4.584112375
+              },
+              {
+                "name": "modeling_inkling2_loop.py:756 forward",
+                "calls_per_token": 97.0,
+                "self_ms_per_token": 1.5275021250000003,
+                "inclusive_ms_per_token": 2.229309
+              },
+              {
+                "name": "<built-in method torch._C._linalg.linalg_vector_norm>",
+                "calls_per_token": 144.0,
+                "self_ms_per_token": 1.4824510000000002,
+                "inclusive_ms_per_token": 1.4824510000000002
+              },
+              {
+                "name": "<method 'pow' of 'torch._C.TensorBase' objects>",
+                "calls_per_token": 154.0,
+                "self_ms_per_token": 1.409257125,
+                "inclusive_ms_per_token": 1.409257125
+              },
+              {
+                "name": "<method 'softmax' of 'torch._C.TensorBase' objects>",
+                "calls_per_token": 168.0,
+                "self_ms_per_token": 1.2720145,
+                "inclusive_ms_per_token": 1.2720145
+              },
+              {
+                "name": "modeling_inkling2_loop.py:183 forward",
+                "calls_per_token": 64.0,
+                "self_ms_per_token": 1.2237262500000001,
+                "inclusive_ms_per_token": 3.5935521250000004
+              },
+              {
+                "name": "<method 'float' of 'torch._C.TensorBase' objects>",
+                "calls_per_token": 1777.0,
+                "self_ms_per_token": 1.2210591250000002,
+                "inclusive_ms_per_token": 1.2210591250000002
+              }
+            ]
+          }
+        ],
+        "mean_ms_per_token": 193.4747035
+      }
+    ]
+  }
+}
