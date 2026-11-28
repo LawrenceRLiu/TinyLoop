@@ -9,6 +9,7 @@ import re
 import statistics
 import subprocess
 import time
+from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -58,12 +59,13 @@ class ChatEngine:
     def __init__(self, args):
         self.args = args
 
-    def generate(self, problem, max_tokens):
+    def generate(self, problem, max_tokens, seed):
         args = self.args
         payload = {
             "messages": [{"role": "user", "content": problem + PROMPT_SUFFIX}],
-            "temperature": 0,
-            "seed": args.seed,
+            "temperature": args.temperature,
+            "top_p": args.top_p,
+            "seed": seed,
             "reasoning_effort": args.reasoning_effort,
             "max_tokens": max_tokens,
             "stream": True,
@@ -72,7 +74,12 @@ class ChatEngine:
         if args.model:
             payload["model"] = args.model
         if args.engine == "llama.cpp":
-            payload.update(cache_prompt=False, reasoning_format="deepseek")
+            payload.update(
+                cache_prompt=False,
+                reasoning_format="deepseek",
+                top_k=args.top_k,
+                min_p=args.min_p,
+            )
         request = Request(
             args.base_url.rstrip("/") + "/chat/completions",
             data=json.dumps(payload).encode(),
@@ -185,6 +192,28 @@ def summarize(rows, elapsed):
     return metrics, totals
 
 
+def pass_rates(reps):
+    outcomes = defaultdict(list)
+    for rep in reps:
+        for row in rep["requests"]:
+            if row["correct"] is not None:
+                outcomes[row["problem_id"]].append(row["correct"])
+
+    scores = {}
+    for k in (1, 3):
+        values = [
+            1
+            - math.comb(len(attempts) - sum(attempts), k) / math.comb(len(attempts), k)
+            for attempts in outcomes.values()
+            if len(attempts) >= k
+        ]
+        scores[f"pass@{k}"] = {
+            "rate": statistics.fmean(values) if values else None,
+            "problems": len(values),
+        }
+    return scores
+
+
 def mean_across_reps(reps):
     averaged = {}
     for metric, fields in reps[0]["metrics"].items():
@@ -241,6 +270,11 @@ def record(path, result, commit):
             log.write(
                 f"- Mean throughput: {totals['aggregate_output_tok_s']:.2f} output tok/s\n"
             )
+        for metric, score in result.get("pass_rates", {}).items():
+            if score["rate"] is not None:
+                log.write(
+                    f"- {metric}: {score['rate']:.1%} ({score['problems']} problems)\n"
+                )
         if result.get("error"):
             log.write(f"- Error: `{result['error']}`\n")
     if commit:
@@ -299,7 +333,13 @@ def parse_args():
     parser.add_argument(
         "--limit", type=int, help="Use the first N problems for a smoke run"
     )
-    parser.add_argument("--seed", default=42, type=int)
+    parser.add_argument("--temperature", default=1.0, type=float)
+    parser.add_argument("--top-p", default=1.0, type=float)
+    parser.add_argument("--top-k", default=0, type=int, help="llama.cpp only")
+    parser.add_argument("--min-p", default=0.0, type=float, help="llama.cpp only")
+    parser.add_argument(
+        "--seed", default=42, type=int, help="First rep seed; increments per rep"
+    )
     parser.add_argument(
         "--timeout", default=600, type=float, help="Stream read timeout in seconds"
     )
@@ -350,7 +390,6 @@ def main():
             "checkpoint_sha256": sha256_file(args.checkpoint_file)
             if args.checkpoint_file
             else None,
-            "temperature": 0,
             "concurrency": 1,
             "prompt_suffix": PROMPT_SUFFIX,
         },
@@ -370,13 +409,14 @@ def main():
     save(path, result)
     try:
         print(f"{identifier} · warm-up", flush=True)
-        engine.generate("What is 2 + 2?", min(32, args.max_tokens))
+        engine.generate("What is 2 + 2?", min(32, args.max_tokens), args.seed)
         for rep in range(1, args.reps + 1):
-            run = {"rep": rep, "requests": []}
+            seed = args.seed + rep - 1
+            run = {"rep": rep, "seed": seed, "requests": []}
             result["reps"].append(run)
             start = time.perf_counter()
             for key, problem, expected in problems:
-                row = engine.generate(problem, args.max_tokens)
+                row = engine.generate(problem, args.max_tokens, seed)
                 row["correct"] = (
                     row["boxed_answer"] == int(expected)
                     if expected is not None
@@ -406,6 +446,8 @@ def main():
         print_summary(
             "Mean across repetitions", result["mean_metrics"], result["mean_totals"]
         )
+        result["pass_rates"] = pass_rates(result["reps"])
+        print(json.dumps(result["pass_rates"], sort_keys=True), flush=True)
         result["status"] = "completed"
     except (Exception, KeyboardInterrupt) as error:
         result["status"] = (

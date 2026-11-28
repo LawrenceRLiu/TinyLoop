@@ -6,7 +6,7 @@ Each entry records the code revision measured, engine and checkpoint pins, run s
 
 ## Full AIME 2026 and startup depth sweep
 
-The full comparison uses all 30 problems, three repetitions per configuration, one active request, medium reasoning, greedy generation, and an 8,192-token cap. Both servers use the same pinned GGUF, 12,288-token context, FP16 KV, and fresh prompt state. Stock uses upstream automatic fit, default batching, and default operation placement. Tuned uses the loop-first expert placement and 64-token physical prefill batch documented in the README. This compares two complete configurations. The results cannot isolate the impact of each changed flag.
+The full comparison uses all 30 problems, three repetitions per configuration, one active request, medium reasoning, temperature 1.0, top-p 1.0, top-k 0, min-p 0.0, and an 8,192-token cap. Both servers use the same pinned GGUF, 12,288-token context, FP16 KV, and fresh prompt state. Stock uses upstream automatic fit, default batching, and default operation placement. Tuned uses the loop-first expert placement and 64-token physical prefill batch documented in the README. This compares two complete configurations. The results cannot isolate the impact of each changed flag.
 
 Stock automatic fit started at three passes with 559 MiB of free VRAM. The CUDA memory breakdown assigned 0 MiB to model weights and KV, and 8,448 MiB to compute scratch.
 
@@ -21,7 +21,7 @@ The fixed-loop loader requires at least two passes. Each extra pass adds 12 logi
 | 6 | CUDA out of memory reserving the compute buffer |
 | 7–41 | GGML allocation assertion while reserving the model graph |
 
-The benchmark queue runs tuned at depth 3, stock at depth 3, and a tuned two-pass ablation. The shipped checkpoint is designed for three passes. The startup probes above characterize runtime limits. They do not establish valid inference settings for this checkpoint. Four- and five-pass full runs were dropped. The two-pass run changes the computation and may change accuracy and generation length. Compare engines at three passes when judging lossless speedups.
+The initial greedy run was interrupted and saved as a pilot. Sampled runs use seeds 42, 43, and 44 per problem across both engines and report pass@1 and pass@3. The benchmark queue runs tuned at depth 3, stock at depth 3, and a tuned two-pass ablation. The shipped checkpoint is designed for three passes. The startup probes above characterize runtime limits. They do not establish valid inference settings for this checkpoint. Four- and five-pass full runs were dropped. The two-pass run changes the computation and may change accuracy and generation length. Compare engines at three passes when judging lossless speedups.
 
 ## Placement fit and smoke summary
 

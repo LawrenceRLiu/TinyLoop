@@ -43,7 +43,7 @@ baselines/llama.cpp/build/bin/llama-server \
   --no-cache-prompt --no-context-shift --threads 8 --threads-batch 8
 ```
 
-Then run the benchmark from a clean commit. It defaults to three repetitions of all 30 questions with greedy decoding, a warm-up request, and natural stopping subject to the output cap.
+Then run the benchmark from a clean commit. It defaults to three repetitions of all 30 questions with sampling, a warm-up request, and natural stopping subject to the output cap.
 
 ```sh
 uv run --locked python scripts/benchmark_single_turn.py \
@@ -55,12 +55,15 @@ uv run --locked python scripts/benchmark_single_turn.py \
 
 Use `--limit 1 --reps 1 --max-tokens 32` for a smoke run and describe it in `--notes`. For another server, use `--engine openai-compatible --base-url URL --engine-revision REV --model MODEL_ID`. The endpoint must stream chat completions and report usage. Accurate TTFAT requires reasoning deltas in `reasoning_content` and answer deltas in `content`. Servers without structured reasoning cannot provide comparable TTFAT. Engine-specific settings, including prefix cache behavior, belong in `--server-config`.
 
+The default sampling settings are temperature 1.0, top-p 1.0, top-k 0, and min-p 0.0. Reps use seeds 42, 43, and 44, shared across the configurations. The OpenAI-compatible adapter sends temperature, top-p, and seed. Set top-k and min-p on that server when needed for parity. [Unsloth sampling settings](https://unsloth.ai/docs/models/inkling-2-mini#recommended-settings)
+
 ## Read and compare results
 
 - **TTFT** measures milliseconds to the first streamed text delta, including reasoning. **TTFAT** measures milliseconds to the first non-whitespace answer delta. Missing answer deltas produce a null TTFAT. Stream buffering and channel parsing can affect both.
 - **Prefill** and **server decode** come from llama.cpp's final timing event. OpenAI-compatible servers may omit these fields.
 - **Client decode tok/s** uses completion tokens after the first over the interval from first to last text delta. **Overall tok/s** divides completion tokens by request-to-stream-completion time. **Aggregate output tok/s** divides all output tokens by repetition wall time. Completion token counts include reasoning.
 - Each repetition reports mean, p50, p90, p99, and valid sample count. The final summary averages the corresponding statistics across repetitions. Per-request output hashes cover the reasoning and answer text and help identify divergent runs. Use token parity and logits for numerical validation.
+- **Pass@1** averages one-attempt success across problems. **Pass@3** measures the chance that at least one of three attempts is correct. With three reps it is the share of problems answered correctly at least once. Scoring uses the last boxed integer in the answer channel, and reports the number of eligible problems.
 - A normal run writes `experiment_results/<run-id>/stats.json`, appends to `experiment_results/log.md`, and commits both. The JSON records the measured source commit, and the script prints the separate results commit. Use `git log -- experiment_results/<run-id>/stats.json` to recover it later. `--no-commit` saves the results and log for manual review.
 
 ## Loop-depth ablations
