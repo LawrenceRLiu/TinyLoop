@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "id": "20261128T004528Z-llama.cpp-26f29492",
+  "started_utc": "2026-11-28T00:45:28.965921+00:00",
+  "status": "interrupted",
+  "source_commit": "03c2859b34268cc958737202ed2897a12a247676",
+  "source_worktree_status": "",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "settings": {
+    "dataset": "aime2026",
+    "engine": "llama.cpp",
+    "base_url": "http://127.0.0.1:18081/v1",
+    "model": null,
+    "checkpoint": "unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1",
+    "checkpoint_file": "baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "engine_revision": "f5e6915c28f10330885fcb9243a93ae98d3115ab",
+    "server_config": "baselines/llama.cpp/build/bin/llama-server -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 18081 --parallel 1 --ctx-size 12288 --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --no-ui --log-verbosity 4 --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off --no-op-offload --flash-attn on --threads 8 --threads-batch 8 --override-tensor '^blk\\.([0-5]|1[89]|2[0-3])\\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU'",
+    "notes": "tuned-experts-sampled, 3 architectural passes, 651 MiB free VRAM at startup.",
+    "reasoning_effort": "medium",
+    "loop_passes": 3,
+    "max_tokens": 8192,
+    "reps": 3,
+    "limit": null,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0,
+    "seed": null,
+    "timeout": 600,
+    "no_commit": false,
+    "checkpoint_sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
+    "concurrency": 1,
+    "prompt_suffix": "\n\nSolve the problem and give your final integer answer in \\boxed{}."
+  },
+  "dataset": {
+    "path": "data/aime2026/data/train-00000-of-00001.parquet",
+    "sha256": "ae72853349a46c5f08666feb42db2d09fb4ac4fd4768c726b29702df21c7768e",
+    "requests": 30
+  },
+  "reps": [
+    {
+      "rep": 1,
+      "seed": null,
+      "requests": [
+        {
+          "problem_id": "1",
+          "ttft_ms": 1618.7309730003108,
+          "ttfat_ms": 21519.9698739998,
+          "e2e_ms": 35316.2510760003,
+          "prefill_ms": 1525.306,
+          "server_decode_ms": 33789.156,
+          "server_decode_tok_s": 27.93795737306963,
+          "decode_tok_s": 28.074335473257825,
+          "overall_tok_s": 26.758219550720924,
+          "input_tokens": 183,
+          "output_tokens": 945,
+          "finish_reason": "stop",
+          "boxed_answer": 277,
+          "output_sha256": "f52012f62f662313d830b053cab0d0a2c761cf34f9de2cedf1876227093f7f8c",
+          "system_fingerprint": "b1-f5e6915",
+          "correct": true
+        },
+        {
+          "problem_id": "2",
+          "ttft_ms": 997.6797850004004,
+          "ttfat_ms": 80802.32890099978,
+          "e2e_ms": 90515.97947899972,
+          "prefill_ms": 909.511,
+          "server_decode_ms": 89604.698,
+          "server_decode_tok_s": 28.313247593334893,
+          "decode_tok_s": 28.362867730526798,
+          "overall_tok_s": 28.03924803784322,
+          "input_tokens": 96,
+          "output_tokens": 2538,
+          "finish_reason": "stop",
+          "boxed_answer": 62,
+          "output_sha256": "50e4b573b29c6e1a942e50828762b6d383606b4e1079f6ea49bc5ce5dbf2205c",
+          "system_fingerprint": "b1-f5e6915",
+          "correct": true
+        }
+      ]
+    }
+  ],
+  "error": "KeyboardInterrupt: ",
+  "finished_utc": "2026-11-28T00:48:11.396237+00:00"
+}
