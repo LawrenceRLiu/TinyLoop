@@ -434,3 +434,25 @@ The annotated capture reconciled exactly with the unannotated fused-convolution 
 The current Torch graph wrapper selects stateless, fixed-shape residual mixing, message mixing and routing modules. It excludes subtrees with packed projections. The packed engine uses its own graph replays for individual projections. Python dispatch, workspace copies and CUDA event handoffs remain between the two runtimes. Attention bias, masks and KV storage also depend on current context length. Growing KV storage must move to fixed-address buffers, with fixed shapes for each context bucket, to capture those regions together. Synchronous CPU expert work separates GPU graph segments. RMSNorm is a fixed-shape example outside the current allowlist. It issues six kernels on each of 154 calls.
 
 With async projections enabled in both modes, enabling the existing Torch graphs reduced untraced wall time from 156.64 to 110.79 ms/token, or 29.3%, and raised forward throughput from 6.38 to 9.03 tok/s. The six-window ranges were 149.75–181.26 and 107.73–113.84 ms/token. Graph replay amortizes host submission. The next experiment would need to measure the savings from larger captures and the cost of staging inputs and outputs. Moving work into a graph preserves its GPU computation and copy dependencies. [Raw launch breakdown and timing windows](profiling/decode-launch-attribution.json)
+
+## Fuse RMSNorm and expand GPU expert capture
+
+At `4c38a38`, the CUDA RMSNorm replaced six launches with one for eligible FP32 width-2304 single-token tensors. It follows the locked ATen reduction order, with four accumulators per lane and the same descending block reduction. A standalone test compared 768 vectors spanning input scales from zero to 100 and found bitwise-identical outputs. The fused option preserves the existing path for other shapes and dtypes.
+
+The optional `--graph-scope experts` captures two GPU regions per routed expert block visit. The first covers scaling and softcapped SwiGLU between the packed gate/up and down projections. The second covers output scaling, routing weights and the ordered expert sum after the down projection. The captures use the existing graph pool and leave the packed backend's two projection graphs and CPU expert path in place. The independent ablation flags are `--rms-norm fused` and `--graph-scope experts` with graph execution enabled.
+
+The variants ran sequentially as three windows of eight fixed-token forward steps on AIME question 1 after prefill and 16 warm-up steps, with Flash Attention, fused short convolution, async packed projections and three loop passes. Capture and timing runs were separate. The matching control's launch counts came from the previous annotated trace.
+
+| Variant | Decode ms/token | Decode tok/s | Direct CUDA launches/token | Graph replays/token | Async copies/token |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control | 114.45 | 8.74 | 4,746 | 689 | 1,877 |
+| Fused RMSNorm | 105.33 | 9.49 | 3,976 | 689 | 1,877 |
+| Fused RMSNorm and GPU expert captures | 98.85 | 10.12 | 3,148 | 761 | 2,129 |
+
+RMSNorm removed 770 direct launches per token. The expert captures moved another 828 submissions into 72 graph replays per token, with 252 additional staging copies. The mean decode step fell by 15.60 ms, or 13.6%, in the combined ablation.
+
+The pinned llama.cpp build uses CUDA graphs. Its ggml scheduler forms backend splits and the CUDA backend targets 512 ggml nodes per capture chunk by default. It allows a split to extend through fusions and concurrent regions and exposes the chunk target as `GGML_CUDA_GRAPH_CHUNK_SIZE`. The unit is a ggml operation in the scheduled graph. Actual replay sizes depend on the split, fusion and how operations lower to kernels.
+
+A matching llama.cpp Nsight run used `--cuda-graph-trace=node` and `--backend ggml`. Grouping kernel activities by the CUDA correlation ID of each `cudaGraphLaunch` accounted for all 56,528 CUDA kernels in the eight captured steps. There were 32 graph replays per token. Each replay recorded 15–338 kernel activities, with a median of 287 and a mean of 220.81. We can follow the same approach by capturing contiguous GPU regions between backend boundaries. Widening the packed projection and Torch stages requires stable device buffers and fewer handoffs. [Raw timing windows, CUDA traces and graph-size histogram](profiling/rms-norm-expert-cuda-graphs.json)
+
+The CUDA smoke test passed. The full GPU pytest run reported 12 passes and the existing expected llama.cpp near-tie failure at AIME token 37. The combined ablation matched the control bit for bit across full-vocabulary logits and greedy token IDs at 12 arithmetic and 37 AIME positions, including repeated requests after cache reset.

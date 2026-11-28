@@ -1,0 +1,860 @@
+{
+  "source_commit": "4c38a38",
+  "checkpoint_sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
+  "trace": "aime1-decode-trace.json",
+  "protocol": "RTX 3080 and AIME question 1, 183 prompt tokens and three loop passes. All variants use async projection workspaces, Flash Attention and fused static short convolutions. Refill and discard 16 fixed continuation tokens before timing eight decode steps per repetition. Wall timing uses three windows per variant in separate processes. Nsight capture is separate and traces whole graph replays with per-component NVTX labels. The control launch counts are reused from decode-launch-attribution.json.",
+  "summary": {
+    "control": {
+      "forward_ms_per_token": 114.45277287500001,
+      "forward_tok_s": 8.737228246030819,
+      "forward_ms_per_token_range": [
+        113.4164725,
+        115.429465375
+      ],
+      "cpu_expert_split_ms_per_token": 15.888506833333338,
+      "direct_kernel_launches": 4746.0,
+      "graph_launches": 689.0,
+      "async_copies": 1877.0,
+      "rms_norm_direct_launches": 924.0,
+      "gpu_expert_direct_launches": 864.0,
+      "gpu_expert_graph_launches": 72.0,
+      "gpu_expert_copies": 216.0
+    },
+    "fused": {
+      "forward_ms_per_token": 105.32508166666666,
+      "forward_tok_s": 9.494414665300758,
+      "forward_ms_per_token_range": [
+        102.972423125,
+        106.56270425
+      ],
+      "cpu_expert_split_ms_per_token": 16.06146983333331,
+      "direct_kernel_launches": 3976.0,
+      "graph_launches": 689.0,
+      "async_copies": 1877.0,
+      "rms_norm_direct_launches": 154.0,
+      "gpu_expert_direct_launches": 864.0,
+      "gpu_expert_graph_launches": 72.0,
+      "gpu_expert_copies": 216.0
+    },
+    "expanded": {
+      "forward_ms_per_token": 98.85354108333333,
+      "forward_tok_s": 10.115975503163838,
+      "forward_ms_per_token_range": [
+        98.180320625,
+        99.343399875
+      ],
+      "cpu_expert_split_ms_per_token": 15.719604083333346,
+      "direct_kernel_launches": 3148.0,
+      "graph_launches": 761.0,
+      "async_copies": 2129.0,
+      "rms_norm_direct_launches": 154.0,
+      "gpu_expert_direct_launches": 36.0,
+      "gpu_expert_graph_launches": 144.0,
+      "gpu_expert_copies": 468.0
+    }
+  },
+  "wall_measurements": {
+    "control": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "torch",
+      "graph_scope": "module",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 113.4164725,
+              "prefill_ms": 2683.430246,
+              "cpu_expert_split_ms_per_token": 15.739234124999996,
+              "cpu_expert_split_prefill_ms": 1087.73602,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 114.51238075,
+              "prefill_ms": 2496.819414,
+              "cpu_expert_split_ms_per_token": 15.89526437500001,
+              "cpu_expert_split_prefill_ms": 1066.1140589999998,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 115.429465375,
+              "prefill_ms": 2518.620277,
+              "cpu_expert_split_ms_per_token": 16.031022000000007,
+              "cpu_expert_split_prefill_ms": 1067.884317,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 114.45277287500001
+        }
+      ]
+    },
+    "fused": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "module",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 106.440117625,
+              "prefill_ms": 2637.623479,
+              "cpu_expert_split_ms_per_token": 16.552158875000003,
+              "cpu_expert_split_prefill_ms": 1070.57348,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 102.972423125,
+              "prefill_ms": 2455.983539,
+              "cpu_expert_split_ms_per_token": 15.790094874999966,
+              "cpu_expert_split_prefill_ms": 1071.247156,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 106.56270425,
+              "prefill_ms": 2433.928631,
+              "cpu_expert_split_ms_per_token": 15.84215574999996,
+              "cpu_expert_split_prefill_ms": 1049.937233,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 105.32508166666666
+        }
+      ]
+    },
+    "expanded": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "experts",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 98.180320625,
+              "prefill_ms": 2639.041282,
+              "cpu_expert_split_ms_per_token": 15.762999250000007,
+              "cpu_expert_split_prefill_ms": 1060.910762,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 99.343399875,
+              "prefill_ms": 2453.526937,
+              "cpu_expert_split_ms_per_token": 15.80882712500005,
+              "cpu_expert_split_prefill_ms": 1046.398259,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 99.03690275,
+              "prefill_ms": 2468.896496,
+              "cpu_expert_split_ms_per_token": 15.586985874999982,
+              "cpu_expert_split_prefill_ms": 1044.782796,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 98.85354108333333
+        }
+      ]
+    }
+  },
+  "cuda_trace": {
+    "control": {
+      "steps": 8,
+      "device_copy_activity": {
+        "Device-to-Device": {
+          "calls_per_token": 1826.0,
+          "bytes_per_token": 22752512.0,
+          "ms_per_token": 2.41366275
+        },
+        "Device-to-Host": {
+          "calls_per_token": 37.0,
+          "bytes_per_token": 111752.0,
+          "ms_per_token": 0.041464
+        },
+        "Host-to-Device": {
+          "calls_per_token": 14.0,
+          "bytes_per_token": 119816.0,
+          "ms_per_token": 0.011488125
+        }
+      },
+      "first_to_last_gpu_activity_ms_per_token": 165.458195,
+      "gpu_active_ms_per_token": 24.972507875,
+      "gpu_active_fraction_of_span": 0.15092941074934366,
+      "kernel_launches_per_token": 4746.0,
+      "kernel": {
+        "vectorized_elementwise_kernel": {
+          "calls_per_token": 2797.0,
+          "ms_per_token": 4.0358915
+        },
+        "elementwise_kernel": {
+          "calls_per_token": 938.0,
+          "ms_per_token": 1.922947125
+        },
+        "reduce_kernel": {
+          "calls_per_token": 362.0,
+          "ms_per_token": 1.161777125
+        },
+        "CatArrayBatchedCopy_vectorized": {
+          "calls_per_token": 112.0,
+          "ms_per_token": 0.312051625
+        },
+        "short_conv4_kernel": {
+          "calls_per_token": 176.0,
+          "ms_per_token": 0.307587
+        },
+        "flash_attn_ext_vec": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.303308
+        },
+        "index_elementwise_kernel": {
+          "calls_per_token": 88.0,
+          "ms_per_token": 0.248318625
+        },
+        "_scatter_gather_elementwise_kernel": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.224298625
+        },
+        "ampere_sgemm_128x32_nn": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.186141125
+        },
+        "flash_attn_combine_results": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.1038605
+        },
+        "unrolled_elementwise_kernel": {
+          "calls_per_token": 52.0,
+          "ms_per_token": 0.098717125
+        },
+        "CatArrayBatchedCopy_alignedK_contig": {
+          "calls_per_token": 16.0,
+          "ms_per_token": 0.03942425
+        },
+        "elementwise_kernel_with_index": {
+          "calls_per_token": 13.0,
+          "ms_per_token": 0.014752125
+        }
+      },
+      "runtime": {
+        "cudaLaunchKernel_v7000": {
+          "calls_per_token": 4746.0,
+          "ms_per_token": 22.711990125
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls_per_token": 1877.0,
+          "ms_per_token": 13.0013815
+        },
+        "cudaGraphLaunch_v10000": {
+          "calls_per_token": 689.0,
+          "ms_per_token": 7.082885625
+        },
+        "cudaStreamWaitEvent_v3020": {
+          "calls_per_token": 1371.0,
+          "ms_per_token": 1.546375375
+        },
+        "cudaEventRecord_v3020": {
+          "calls_per_token": 1371.0,
+          "ms_per_token": 1.301612625
+        },
+        "cuKernelGetName": {
+          "calls_per_token": 4746.0,
+          "ms_per_token": 0.715778875
+        },
+        "cudaDeviceSynchronize_v3020": {
+          "calls_per_token": 1.0,
+          "ms_per_token": 0.563667125
+        },
+        "cudaStreamSynchronize_v3020": {
+          "calls_per_token": 51.0,
+          "ms_per_token": 0.11966875
+        },
+        "cudaStreamIsCapturing_v10000": {
+          "calls_per_token": 51.0,
+          "ms_per_token": 0.03141275
+        },
+        "cudaMemsetAsync_v3020": {
+          "calls_per_token": 2.0,
+          "ms_per_token": 0.013746125
+        },
+        "cuProfilerStart": {
+          "calls_per_token": 0.125,
+          "ms_per_token": 0.000455875
+        }
+      },
+      "launches_by_scope": {
+        "outside_scopes": {
+          "cudaMemcpyAsync_v3020": 1.0,
+          "cudaLaunchKernel_v7000": 3.0
+        },
+        "embed_tokens": {
+          "cudaMemcpyAsync_v3020": 2.0
+        },
+        "rms_norm": {
+          "cudaLaunchKernel_v7000": 924.0
+        },
+        "model_setup_and_loop_bookkeeping": {
+          "cudaLaunchKernel_v7000": 43.0
+        },
+        "q_proj": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 400.0
+        },
+        "k_proj": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 288.0
+        },
+        "static_short_convolution": {
+          "cudaLaunchKernel_v7000": 176.0
+        },
+        "v_proj": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 240.0
+        },
+        "kv_update": {
+          "cudaLaunchKernel_v7000": 192.0
+        },
+        "relative_position_bias": {
+          "cudaMemcpyAsync_v3020": 144.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 736.0
+        },
+        "attention_other": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 528.0
+        },
+        "o_proj": {
+          "cudaMemcpyAsync_v3020": 192.0,
+          "cudaGraphLaunch_v10000": 96.0,
+          "cudaLaunchKernel_v7000": 96.0
+        },
+        "decoder_layer_other": {
+          "cudaLaunchKernel_v7000": 96.0
+        },
+        "residual_and_message_mixing": {
+          "cudaMemcpyAsync_v3020": 664.0,
+          "cudaGraphLaunch_v10000": 216.0
+        },
+        "router": {
+          "cudaMemcpyAsync_v3020": 192.0,
+          "cudaGraphLaunch_v10000": 48.0
+        },
+        "cpu_experts": {
+          "cudaMemcpyAsync_v3020": 48.0
+        },
+        "dynamic_short_convolution": {
+          "cudaMemcpyAsync_v3020": 32.0,
+          "cudaGraphLaunch_v10000": 16.0,
+          "cudaLaunchKernel_v7000": 160.0
+        },
+        "cuda_experts": {
+          "cudaLaunchKernel_v7000": 864.0,
+          "cudaMemcpyAsync_v3020": 216.0,
+          "cudaGraphLaunch_v10000": 72.0
+        },
+        "lm_head": {
+          "cudaMemcpyAsync_v3020": 2.0,
+          "cudaGraphLaunch_v10000": 1.0
+        }
+      }
+    },
+    "fused": {
+      "steps": 8,
+      "device_copy_activity": {
+        "Device-to-Device": {
+          "calls_per_token": 1826.0,
+          "bytes_per_token": 22752512.0,
+          "ms_per_token": 2.394242125
+        },
+        "Device-to-Host": {
+          "calls_per_token": 37.0,
+          "bytes_per_token": 111752.0,
+          "ms_per_token": 0.04294825
+        },
+        "Host-to-Device": {
+          "calls_per_token": 14.0,
+          "bytes_per_token": 119816.0,
+          "ms_per_token": 0.01188825
+        }
+      },
+      "first_to_last_gpu_activity_ms_per_token": 154.18805125,
+      "gpu_active_ms_per_token": 23.887166625,
+      "gpu_active_fraction_of_span": 0.15492229411648395,
+      "kernel_launches_per_token": 3976.0,
+      "kernel": {
+        "vectorized_elementwise_kernel": {
+          "calls_per_token": 2181.0,
+          "ms_per_token": 3.170124
+        },
+        "elementwise_kernel": {
+          "calls_per_token": 784.0,
+          "ms_per_token": 1.635326875
+        },
+        "reduce_kernel": {
+          "calls_per_token": 208.0,
+          "ms_per_token": 0.653597375
+        },
+        "rms_norm_kernel": {
+          "calls_per_token": 154.0,
+          "ms_per_token": 0.567368375
+        },
+        "CatArrayBatchedCopy_vectorized": {
+          "calls_per_token": 112.0,
+          "ms_per_token": 0.314965625
+        },
+        "short_conv4_kernel": {
+          "calls_per_token": 176.0,
+          "ms_per_token": 0.30461025
+        },
+        "flash_attn_ext_vec": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.298855
+        },
+        "index_elementwise_kernel": {
+          "calls_per_token": 88.0,
+          "ms_per_token": 0.249417875
+        },
+        "_scatter_gather_elementwise_kernel": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.224090375
+        },
+        "ampere_sgemm_128x32_nn": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.186214
+        },
+        "flash_attn_combine_results": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.103905
+        },
+        "unrolled_elementwise_kernel": {
+          "calls_per_token": 52.0,
+          "ms_per_token": 0.09903725
+        },
+        "CatArrayBatchedCopy_alignedK_contig": {
+          "calls_per_token": 16.0,
+          "ms_per_token": 0.03931625
+        },
+        "elementwise_kernel_with_index": {
+          "calls_per_token": 13.0,
+          "ms_per_token": 0.014668125
+        }
+      },
+      "runtime": {
+        "cudaLaunchKernel_v7000": {
+          "calls_per_token": 3976.0,
+          "ms_per_token": 18.896554
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls_per_token": 1877.0,
+          "ms_per_token": 12.50354975
+        },
+        "cudaGraphLaunch_v10000": {
+          "calls_per_token": 689.0,
+          "ms_per_token": 6.44479925
+        },
+        "cudaStreamWaitEvent_v3020": {
+          "calls_per_token": 1371.0,
+          "ms_per_token": 1.479133625
+        },
+        "cudaEventRecord_v3020": {
+          "calls_per_token": 1371.0,
+          "ms_per_token": 1.2710105
+        },
+        "cuKernelGetName": {
+          "calls_per_token": 3976.0,
+          "ms_per_token": 0.61305975
+        },
+        "cudaDeviceSynchronize_v3020": {
+          "calls_per_token": 1.0,
+          "ms_per_token": 0.5887415
+        },
+        "cudaStreamSynchronize_v3020": {
+          "calls_per_token": 51.0,
+          "ms_per_token": 0.252326125
+        },
+        "cudaStreamIsCapturing_v10000": {
+          "calls_per_token": 51.0,
+          "ms_per_token": 0.032830375
+        },
+        "cudaMemsetAsync_v3020": {
+          "calls_per_token": 2.0,
+          "ms_per_token": 0.012376875
+        },
+        "cuProfilerStart": {
+          "calls_per_token": 0.125,
+          "ms_per_token": 0.00042575
+        }
+      },
+      "launches_by_scope": {
+        "outside_scopes": {
+          "cudaMemcpyAsync_v3020": 1.0,
+          "cudaLaunchKernel_v7000": 3.0
+        },
+        "embed_tokens": {
+          "cudaMemcpyAsync_v3020": 2.0
+        },
+        "rms_norm": {
+          "cudaLaunchKernel_v7000": 154.0
+        },
+        "model_setup_and_loop_bookkeeping": {
+          "cudaLaunchKernel_v7000": 43.0
+        },
+        "q_proj": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 400.0
+        },
+        "k_proj": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 288.0
+        },
+        "static_short_convolution": {
+          "cudaLaunchKernel_v7000": 176.0
+        },
+        "v_proj": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 240.0
+        },
+        "kv_update": {
+          "cudaLaunchKernel_v7000": 192.0
+        },
+        "relative_position_bias": {
+          "cudaMemcpyAsync_v3020": 144.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 736.0
+        },
+        "attention_other": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 528.0
+        },
+        "o_proj": {
+          "cudaMemcpyAsync_v3020": 192.0,
+          "cudaGraphLaunch_v10000": 96.0,
+          "cudaLaunchKernel_v7000": 96.0
+        },
+        "decoder_layer_other": {
+          "cudaLaunchKernel_v7000": 96.0
+        },
+        "residual_and_message_mixing": {
+          "cudaMemcpyAsync_v3020": 664.0,
+          "cudaGraphLaunch_v10000": 216.0
+        },
+        "router": {
+          "cudaMemcpyAsync_v3020": 192.0,
+          "cudaGraphLaunch_v10000": 48.0
+        },
+        "cpu_experts": {
+          "cudaMemcpyAsync_v3020": 48.0
+        },
+        "dynamic_short_convolution": {
+          "cudaMemcpyAsync_v3020": 32.0,
+          "cudaGraphLaunch_v10000": 16.0,
+          "cudaLaunchKernel_v7000": 160.0
+        },
+        "cuda_experts": {
+          "cudaLaunchKernel_v7000": 864.0,
+          "cudaMemcpyAsync_v3020": 216.0,
+          "cudaGraphLaunch_v10000": 72.0
+        },
+        "lm_head": {
+          "cudaMemcpyAsync_v3020": 2.0,
+          "cudaGraphLaunch_v10000": 1.0
+        }
+      },
+      "forward_wall_ms_per_token": 154.2198465
+    },
+    "expanded": {
+      "steps": 8,
+      "device_copy_activity": {
+        "Device-to-Device": {
+          "calls_per_token": 2078.0,
+          "bytes_per_token": 29723264.0,
+          "ms_per_token": 2.748123
+        },
+        "Device-to-Host": {
+          "calls_per_token": 37.0,
+          "bytes_per_token": 111752.0,
+          "ms_per_token": 0.04202425
+        },
+        "Host-to-Device": {
+          "calls_per_token": 14.0,
+          "bytes_per_token": 119816.0,
+          "ms_per_token": 0.011496
+        }
+      },
+      "first_to_last_gpu_activity_ms_per_token": 144.494075625,
+      "gpu_active_ms_per_token": 23.9962005,
+      "gpu_active_fraction_of_span": 0.16607048002629832,
+      "kernel_launches_per_token": 3148.0,
+      "kernel": {
+        "vectorized_elementwise_kernel": {
+          "calls_per_token": 1641.0,
+          "ms_per_token": 2.37448325
+        },
+        "elementwise_kernel": {
+          "calls_per_token": 568.0,
+          "ms_per_token": 1.211654125
+        },
+        "reduce_kernel": {
+          "calls_per_token": 208.0,
+          "ms_per_token": 0.65402125
+        },
+        "rms_norm_kernel": {
+          "calls_per_token": 154.0,
+          "ms_per_token": 0.566876625
+        },
+        "CatArrayBatchedCopy_vectorized": {
+          "calls_per_token": 112.0,
+          "ms_per_token": 0.314430875
+        },
+        "short_conv4_kernel": {
+          "calls_per_token": 176.0,
+          "ms_per_token": 0.30519075
+        },
+        "flash_attn_ext_vec": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.30382725
+        },
+        "_scatter_gather_elementwise_kernel": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.223494375
+        },
+        "ampere_sgemm_128x32_nn": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.18616125
+        },
+        "flash_attn_combine_results": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.1046135
+        },
+        "unrolled_elementwise_kernel": {
+          "calls_per_token": 52.0,
+          "ms_per_token": 0.099304875
+        },
+        "index_elementwise_kernel": {
+          "calls_per_token": 16.0,
+          "ms_per_token": 0.040736125
+        },
+        "CatArrayBatchedCopy_alignedK_contig": {
+          "calls_per_token": 16.0,
+          "ms_per_token": 0.039252375
+        },
+        "elementwise_kernel_with_index": {
+          "calls_per_token": 13.0,
+          "ms_per_token": 0.015080125
+        }
+      },
+      "runtime": {
+        "cudaLaunchKernel_v7000": {
+          "calls_per_token": 3148.0,
+          "ms_per_token": 15.08002875
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls_per_token": 2129.0,
+          "ms_per_token": 13.568395125
+        },
+        "cudaGraphLaunch_v10000": {
+          "calls_per_token": 761.0,
+          "ms_per_token": 7.093802125
+        },
+        "cudaStreamWaitEvent_v3020": {
+          "calls_per_token": 1371.0,
+          "ms_per_token": 1.471161125
+        },
+        "cudaEventRecord_v3020": {
+          "calls_per_token": 1371.0,
+          "ms_per_token": 1.26270675
+        },
+        "cudaDeviceSynchronize_v3020": {
+          "calls_per_token": 1.0,
+          "ms_per_token": 0.5845375
+        },
+        "cuKernelGetName": {
+          "calls_per_token": 3148.0,
+          "ms_per_token": 0.474999625
+        },
+        "cudaStreamSynchronize_v3020": {
+          "calls_per_token": 51.0,
+          "ms_per_token": 0.334335125
+        },
+        "cudaStreamIsCapturing_v10000": {
+          "calls_per_token": 51.125,
+          "ms_per_token": 0.03272825
+        },
+        "cudaMalloc_v3020": {
+          "calls_per_token": 0.125,
+          "ms_per_token": 0.020501375
+        },
+        "cudaMemsetAsync_v3020": {
+          "calls_per_token": 2.0,
+          "ms_per_token": 0.013472875
+        },
+        "cuProfilerStart": {
+          "calls_per_token": 0.125,
+          "ms_per_token": 0.000489625
+        }
+      },
+      "launches_by_scope": {
+        "outside_scopes": {
+          "cudaMemcpyAsync_v3020": 1.0,
+          "cudaLaunchKernel_v7000": 3.0
+        },
+        "embed_tokens": {
+          "cudaMemcpyAsync_v3020": 2.0
+        },
+        "rms_norm": {
+          "cudaLaunchKernel_v7000": 154.0
+        },
+        "model_setup_and_loop_bookkeeping": {
+          "cudaLaunchKernel_v7000": 43.0
+        },
+        "q_proj": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 400.0
+        },
+        "k_proj": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 288.0
+        },
+        "static_short_convolution": {
+          "cudaLaunchKernel_v7000": 176.0
+        },
+        "v_proj": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 240.0
+        },
+        "kv_update": {
+          "cudaLaunchKernel_v7000": 192.0
+        },
+        "relative_position_bias": {
+          "cudaMemcpyAsync_v3020": 144.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 736.0
+        },
+        "attention_other": {
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0,
+          "cudaLaunchKernel_v7000": 528.0
+        },
+        "o_proj": {
+          "cudaMemcpyAsync_v3020": 192.0,
+          "cudaGraphLaunch_v10000": 96.0,
+          "cudaLaunchKernel_v7000": 96.0
+        },
+        "decoder_layer_other": {
+          "cudaLaunchKernel_v7000": 96.0
+        },
+        "residual_and_message_mixing": {
+          "cudaMemcpyAsync_v3020": 664.0,
+          "cudaGraphLaunch_v10000": 216.0
+        },
+        "router": {
+          "cudaMemcpyAsync_v3020": 192.0,
+          "cudaGraphLaunch_v10000": 48.0
+        },
+        "cpu_experts": {
+          "cudaMemcpyAsync_v3020": 48.0
+        },
+        "dynamic_short_convolution": {
+          "cudaMemcpyAsync_v3020": 32.0,
+          "cudaGraphLaunch_v10000": 16.0,
+          "cudaLaunchKernel_v7000": 160.0
+        },
+        "cuda_experts": {
+          "cudaLaunchKernel_v7000": 36.0,
+          "cudaMemcpyAsync_v3020": 468.0,
+          "cudaGraphLaunch_v10000": 144.0
+        },
+        "lm_head": {
+          "cudaMemcpyAsync_v3020": 2.0,
+          "cudaGraphLaunch_v10000": 1.0
+        }
+      },
+      "forward_wall_ms_per_token": 144.526712875
+    }
+  },
+  "llama_cpp_profile": {
+    "llama_cpp_source_commit": "f5e6915c28f10330885fcb9243a93ae98d3115ab",
+    "default_chunk_ggml_nodes": 512,
+    "measured_steps": 8,
+    "graph_replays_per_token": 32.0,
+    "device_kernel_activities_per_token": 7066.0,
+    "minimum_kernel_activities_per_replay": 15,
+    "mean_kernel_activities_per_replay": 220.8125,
+    "median_kernel_activities_per_replay": 287.0,
+    "maximum_kernel_activities_per_replay": 338,
+    "histogram_kernel_activities_per_replay": {
+      "15": 8,
+      "22": 8,
+      "87": 8,
+      "103": 32,
+      "107": 16,
+      "109": 16,
+      "137": 8,
+      "139": 8,
+      "268": 8,
+      "275": 8,
+      "283": 8,
+      "291": 8,
+      "293": 16,
+      "302": 8,
+      "305": 8,
+      "306": 8,
+      "313": 8,
+      "314": 8,
+      "315": 24,
+      "318": 8,
+      "320": 8,
+      "327": 8,
+      "331": 8,
+      "338": 8
+    },
+    "method": "Nsight Systems --cuda-graph-trace=node on the tuned in-process libllama backend and the same continuation. A kernel activity is assigned to each cudaGraphLaunch by its CUDA correlation ID. Kernel counts exclude non-kernel graph nodes. Every kernel in the captured interval matched a graph launch."
+  },
+  "gpu_parity": "............x                                                            [100%]\n12 passed, 1 xfailed in 260.05s (0:04:20)"
+}
