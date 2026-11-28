@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <unordered_set>
 #include "packed_ops.h"
 
 namespace py = pybind11;
@@ -21,6 +22,7 @@ using Handle = std::unique_ptr<T, decltype(Free)>;
 // The two expert weight descriptors refer to immutable, model-owned CPU storage.
 struct BlockTrace {
     py::dict values;
+    std::unordered_set<std::string> requested;
     ggml_tensor * gate_up = nullptr;
     ggml_tensor * down = nullptr;
 
@@ -41,7 +43,16 @@ struct BlockTrace {
         const bool gate = weight == "blk.0.ffn_gate_up_exps.weight";
         const bool down = weight == "blk.0.ffn_down_exps.weight";
         const bool result = name == "ffn_moe_out-0" && t->ne[1] == 1;
-        if (ask) return gate || down || result;
+        const bool named = trace.requested.count(name) && ggml_is_contiguous(t) &&
+                           (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_I32);
+        const bool q = trace.requested.count("q_linear") && t->op == GGML_OP_MUL_MAT &&
+                       std::string(t->src[0]->name) == "blk.0.attn_q.weight";
+        if (ask) return gate || down || result || named || q;
+        if (named) trace.values[py::str(name)] = read(t);
+        if (q) {
+            trace.values["q_input"] = read(t->src[1]);
+            trace.values["q_linear"] = read(t);
+        }
         if (gate) {
             trace.gate_up = t->src[0];
             trace.values["input"] = read(t->src[1]);
@@ -166,6 +177,10 @@ public:
         return py::bytes(s);
     }
     bool is_end(llama_token token) const { return llama_vocab_is_eog(vocab, token); }
+    void capture(const std::vector<std::string> & names) {
+        trace.requested = {names.begin(), names.end()};
+        trace.values.clear();
+    }
     py::dict block_trace() const { return trace.values; }
 
     // Run one block-0 projection on the captured, still-packed CPU tensor.
@@ -199,5 +214,5 @@ PYBIND11_MODULE(_inkling, m) {
         .def("reset", &Forward::reset).def("decode", &Forward::decode, py::arg("tokens"), py::arg("want_logits") = true)
         .def("sample", &Forward::sample).def("logits", &Forward::logits)
         .def("piece", &Forward::piece).def("is_end", &Forward::is_end)
-        .def("block_trace", &Forward::block_trace).def("project", &Forward::project);
+        .def("capture", &Forward::capture).def("block_trace", &Forward::block_trace).def("project", &Forward::project);
 }
