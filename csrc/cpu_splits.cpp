@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <dlfcn.h>
+#include <nvtx3/nvToolsExt.h>
 
 namespace {
 std::atomic<uint64_t> nanos[2]{};
@@ -25,9 +26,12 @@ extern "C" enum ggml_status ggml_graph_compute(struct ggml_cgraph * graph, struc
         }
     }
     using clock = std::chrono::steady_clock;
+    static const bool trace = std::getenv("INKLING_TRACE_CPU_SPLITS") != nullptr;
+    if (trace) nvtxRangePushA(routed ? "ggml-cpu:expert" : "ggml-cpu:other");
     const auto start = clock::now();
     auto status = compute(graph, plan);
     const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start);
+    if (trace) nvtxRangePop();
     nanos[routed].fetch_add(elapsed.count(), std::memory_order_relaxed);
     return status;
 }

@@ -43,7 +43,10 @@ if(BUILD_INKLING_ENGINE)
     execute_process(COMMAND "${Python3_EXECUTABLE}" -c
         "import sysconfig; print(sysconfig.get_path('purelib') + '/torch/include')"
         OUTPUT_VARIABLE TORCH_INCLUDE OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-    Python3_add_library(_inkling MODULE csrc/inkling.cpp csrc/short_convolution.cu csrc/rms_norm.cu)
+    Python3_add_library(_inkling MODULE
+        csrc/inkling.cpp csrc/short_convolution.cu csrc/rms_norm.cu csrc/attention_decode.cu
+        csrc/moe_decode.cu
+    )
     set_target_properties(_inkling PROPERTIES CXX_VISIBILITY_PRESET hidden)
     target_include_directories(_inkling PRIVATE "${TORCH_INCLUDE}" "${LLAMA_ROOT}/include" "${LLAMA_ROOT}/ggml/include" "${LLAMA_ROOT}/ggml/src")
     target_link_libraries(_inkling PRIVATE CUDA::cudart)
@@ -55,5 +58,5 @@ if(BUILD_INKLING_ENGINE)
     add_library(cpu_splits SHARED csrc/cpu_splits.cpp)
     target_include_directories(cpu_splits PRIVATE "${LLAMA_ROOT}/ggml/include")
     target_link_options(cpu_splits PRIVATE -Wl,--no-as-needed)
-    target_link_libraries(cpu_splits PRIVATE "${ggml-cpu_PATH}" "${ggml-base_PATH}" ${CMAKE_DL_LIBS})
+    target_link_libraries(cpu_splits PRIVATE "${ggml-cpu_PATH}" "${ggml-base_PATH}" CUDA::nvtx3 ${CMAKE_DL_LIBS})
 endif()

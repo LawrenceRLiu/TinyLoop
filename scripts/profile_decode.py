@@ -16,6 +16,7 @@ from decode_scopes import DecodeScopes, instrument_decode, launch_scope, nvtx_ra
 from inference_engine.checkpoint import ROOT
 from inference_engine.runtime import (
     ATTENTION_MODES,
+    DECODE_PATHS,
     EXECUTION_MODES,
     GRAPH_SCOPES,
     RMS_NORM_MODES,
@@ -199,6 +200,11 @@ def main():
         help="Mark model regions with NVTX. Capture with nsys --trace=cuda,nvtx.",
     )
     parser.add_argument(
+        "--forward-ranges",
+        action="store_true",
+        help="Mark each measured forward with NVTX for a CUDA timeline",
+    )
+    parser.add_argument(
         "--summarize-nsys",
         type=Path,
         help="Summarize a CUDA capture using the same trace and warm-up step count",
@@ -208,6 +214,7 @@ def main():
     parser.add_argument("--short-conv", choices=SHORT_CONV_MODES)
     parser.add_argument("--rms-norm", choices=RMS_NORM_MODES)
     parser.add_argument("--graph-scope", choices=GRAPH_SCOPES)
+    parser.add_argument("--decode-path", choices=DECODE_PATHS)
     parser.add_argument(
         "--trace",
         type=Path,
@@ -227,6 +234,8 @@ def main():
         help="Override the custom prefill chunk for a controlled ablation",
     )
     args = parser.parse_args()
+    if args.forward_ranges and not args.nsys:
+        parser.error("--forward-ranges requires --nsys")
     if args.launch_scopes and (
         not args.nsys or args.backend != "transformers" or args.python_profile
     ):
@@ -253,6 +262,7 @@ def main():
         short_conv=args.short_conv,
         rms_norm=args.rms_norm,
         graph_scope=args.graph_scope,
+        decode_path=args.decode_path,
     )
     if args.prefill_chunk is not None:
         runtime.prefill_chunk = args.prefill_chunk
@@ -316,8 +326,12 @@ def main():
                 instrumentation = instrument_decode(fwd, nvtx_range, launch_scope)
             with instrumentation:
                 start = perf_counter_ns()
-                for token in measured:
-                    fwd.decode([token])
+                for step, token in enumerate(measured):
+                    if args.forward_ranges:
+                        with torch.cuda.nvtx.range(f"inkling-forward:{step}"):
+                            fwd.decode([token])
+                    else:
+                        fwd.decode([token])
                 elapsed = perf_counter_ns() - start
             if profiler:
                 profiler.disable()
@@ -357,6 +371,7 @@ def main():
             {
                 "backend": args.backend,
                 "execution": args.execution,
+                "decode_path": args.decode_path or "torch",
                 "attention": args.attention or "flash",
                 "short_conv": (args.short_conv or "torch")
                 if args.backend == "transformers"

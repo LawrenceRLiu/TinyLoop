@@ -8,6 +8,7 @@ from benchmark_single_turn import PROMPT_SUFFIX, load_dataset
 
 from inference_engine.checkpoint import ROOT, SHA256
 from inference_engine.runtime import (
+    DECODE_PATHS,
     GRAPH_SCOPES,
     RMS_NORM_MODES,
     SHORT_CONV_MODES,
@@ -40,6 +41,7 @@ def main():
     parser.add_argument("--short-conv", choices=SHORT_CONV_MODES)
     parser.add_argument("--rms-norm", choices=RMS_NORM_MODES)
     parser.add_argument("--graph-scope", choices=GRAPH_SCOPES)
+    parser.add_argument("--decode-path", choices=DECODE_PATHS)
     parser.add_argument("--reference", help="NPZ produced by the ggml run")
     parser.add_argument("--aime-steps", type=int, default=32)
     args = parser.parse_args()
@@ -49,6 +51,7 @@ def main():
         short_conv=args.short_conv,
         rms_norm=args.rms_norm,
         graph_scope=args.graph_scope,
+        decode_path=args.decode_path,
     )
     golden = json.loads(
         (

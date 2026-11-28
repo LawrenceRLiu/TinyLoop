@@ -2,6 +2,7 @@
 
 import codecs
 import ctypes
+from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
 from time import perf_counter
 
@@ -14,6 +15,7 @@ EXECUTION_MODES = ("eager", "async", "graphs", "async-graphs")
 SHORT_CONV_MODES = ("torch", "fused")
 RMS_NORM_MODES = ("torch", "fused")
 GRAPH_SCOPES = ("module", "experts")
+DECODE_PATHS = ("torch", "packed", "shared", "attention", "native-moe")
 
 
 class Runtime:
@@ -27,12 +29,21 @@ class Runtime:
         short_conv=None,
         rms_norm=None,
         graph_scope=None,
+        decode_path=None,
     ):
         if attention is not None and (
             attention not in ATTENTION_MODES or backend != "transformers"
         ):
             raise ValueError(f"Unsupported attention {attention} for {backend}")
         attention = attention or "flash"
+        decode_path = decode_path or "torch"
+        if decode_path not in DECODE_PATHS or (
+            decode_path != "torch"
+            and (backend != "transformers" or diagnostic or attention != "flash")
+        ):
+            raise ValueError(
+                f"Unsupported decode path {decode_path} for {backend} {attention}"
+            )
         if short_conv is not None and (
             short_conv not in SHORT_CONV_MODES
             or backend != "transformers"
@@ -71,11 +82,34 @@ class Runtime:
             from .transformers_forward import TransformersForward
 
             self.forward = TransformersForward(
-                module.Forward(str(CHECKPOINT), False, True),
+                module.Forward(
+                    str(CHECKPOINT),
+                    False,
+                    True,
+                    decode_path != "torch",
+                    decode_path in ("shared", "attention", "native-moe"),
+                ),
                 execution,
                 attention,
                 graph_scope=graph_scope or "module",
             )
+            if decode_path != "torch":
+                from .decode_kv import DecodeKV
+                from .packed_attention import install_packed_attention
+
+                static_kv = decode_path in ("attention", "native-moe")
+                install_packed_attention(
+                    self.forward.model,
+                    module._prepare_attention_mask if static_kv else None,
+                )
+                if static_kv:
+                    self.forward.cache_factory = partial(
+                        DecodeKV, launch=module._write_kv
+                    )
+                    self.forward.reset()
+                if decode_path == "native-moe":
+                    for layer in self.forward.model.model.layers:
+                        layer.mlp.experts.enable_native()
             if short_conv == "fused":
                 from .short_convolution import install_short_convolution
 
@@ -132,6 +166,9 @@ class Runtime:
                 stop = min(start + self.prefill_chunk, end)
                 self.forward.decode(tokens[start:stop], stop == len(tokens))
                 start = stop
+        begin_decode = getattr(self.forward, "begin_decode", None)
+        if begin_decode is not None:
+            begin_decode()
 
     def stream(self, text, max_tokens, effort="medium", *, steady_after=0):
         tokens = self.prompt_tokens(text, effort)

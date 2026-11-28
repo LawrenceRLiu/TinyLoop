@@ -18,6 +18,8 @@ using Tokens = std::vector<llama_token>;
 void short_conv4(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t output,
                  int channels, uintptr_t stream);
 void rms_norm_2304(uintptr_t input, uintptr_t weight, uintptr_t output, float eps, uintptr_t stream);
+cudaError_t inkling_write_kv(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, uintptr_t);
+cudaError_t inkling_prepare_mask(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, uintptr_t);
 template <typename T, void (*Free)(T *)>
 using Handle = std::unique_ptr<T, decltype(Free)>;
 
@@ -93,7 +95,8 @@ class Forward {
     bool have_logits = false;
 
 public:
-    Forward(const std::string & path, bool diagnostic, bool weights_only) {
+    Forward(const std::string & path, bool diagnostic, bool weights_only,
+            bool pack_attention, bool shared_q8) {
         llama_log_set([](ggml_log_level level, const char * msg, void *) {
             if (level != GGML_LOG_LEVEL_DEBUG) std::fputs(msg, stderr);
         }, nullptr);
@@ -105,14 +108,22 @@ public:
             {R"(^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps)", ggml_backend_cpu_buffer_type()},
             {nullptr, nullptr}
         };
+        static const llama_model_tensor_buft_override packed_placement[] = {
+            {R"(^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps)", ggml_backend_cpu_buffer_type()},
+            {R"(^blk\.[0-9]+\.attn_(q|k|v|rel|gate)\.weight$)", ggml_backend_cpu_buffer_type()},
+            {nullptr, nullptr}
+        };
+        if (pack_attention && !weights_only)
+            throw std::invalid_argument("Packed attention requires the custom forward");
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = 99;
-        mp.tensor_buft_overrides = placement;
+        mp.tensor_buft_overrides = pack_attention ? packed_placement : placement;
         model.reset(llama_model_load_from_file(path.c_str(), mp));
         if (!model) throw std::runtime_error("Failed to load the pinned GGUF");
         vocab = llama_model_get_vocab(model.get());
         if (weights_only) {
             ops = std::make_unique<PackedOps>(model.get());
+            if (pack_attention) ops->pack_attention(shared_q8);
             return;
         }
         auto cp = llama_context_default_params();
@@ -146,6 +157,11 @@ public:
     py::object matmul(const std::string & name, py::object x, py::object ids) {
         if (!ops) throw std::runtime_error("Packed operation requires a weights-only model");
         return ops->matmul(name, x, ids);
+    }
+    py::object experts(const std::string & prefix, py::object x, py::object ids, py::object routing,
+                       py::object up_scale, py::object down_scale, float gate_cap, float up_cap) {
+        if (!ops) throw std::runtime_error("Native experts require a weights-only model");
+        return ops->experts(prefix, x, ids, routing, up_scale, down_scale, gate_cap, up_cap);
     }
     void reset() {
         if (!ctx) throw std::runtime_error("No libllama context in weights-only mode");
@@ -236,7 +252,20 @@ public:
 PYBIND11_MODULE(_inkling, m) {
     m.def("_short_conv4", &short_conv4);
     m.def("_rms_norm_2304", &rms_norm_2304);
-    py::class_<Forward>(m, "Forward").def(py::init<const std::string &, bool, bool>(), py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false)
+    m.def("_write_kv", [](uintptr_t k, uintptr_t v, uintptr_t keys, uintptr_t values,
+                           int width, int heads, int pitch, int index, int mirror, uintptr_t stream) {
+        auto status = inkling_write_kv(k, v, keys, values, width, heads, pitch, index, mirror, stream);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
+    m.def("_prepare_attention_mask", [](uintptr_t logits, uintptr_t sinks, uintptr_t distance,
+                           uintptr_t causal, uintptr_t output, int extent, int visible, int padded,
+                           int heads, uintptr_t stream) {
+        auto status = inkling_prepare_mask(logits, sinks, distance, causal, output,
+                                            extent, visible, padded, heads, stream);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
+    py::class_<Forward>(m, "Forward").def(py::init<const std::string &, bool, bool, bool, bool>(), py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false, py::arg("pack_attention") = false, py::arg("shared_q8") = false)
+        .def("experts", &Forward::experts)
         .def("attention", &Forward::attention)
         .def("enable_async", &Forward::enable_async).def("matmul", &Forward::matmul).def("tokenize", &Forward::tokenize).def("chat_template", &Forward::chat_template)
         .def("reset", &Forward::reset).def("decode", &Forward::decode, py::arg("tokens"), py::arg("want_logits") = true)

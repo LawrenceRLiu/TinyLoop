@@ -18,15 +18,27 @@
 // Internal accessor in the pinned llama.cpp revision, also used by its quantization tests.
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model *);
 struct ggml_backend_cuda_context;
+struct ggml_cuda_mm_fusion_args_host;
 // Kernel entry points exported by the pinned ggml-cuda library.
+void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context &, const ggml_tensor *,
+                            const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
+                            const ggml_cuda_mm_fusion_args_host *);
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context &, ggml_tensor *);
 bool ggml_cuda_flash_attn_ext_supported(int, const ggml_tensor *);
+cudaError_t inkling_activate_experts(const float *, const int *, const float *, float *, int, float, float, cudaStream_t);
+cudaError_t inkling_combine_experts(const float *, const int *, const float *, const float *, float *, int, cudaStream_t);
 
 class PackedOps {
     using Backend = std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)>;
     Backend cpu{ggml_backend_cpu_init(), ggml_backend_free};
     Backend gpu{ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr), ggml_backend_free};
     std::unordered_map<std::string, ggml_tensor *> tensors;
+    struct PackedWeights {
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> context{nullptr, ggml_free};
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
+    };
+    std::vector<PackedWeights> attention_weights;
+    bool shared_q8 = false;
 
     struct Workspace {
         std::unique_ptr<ggml_context, decltype(&ggml_free)> context{nullptr, ggml_free};
@@ -88,22 +100,146 @@ class PackedOps {
         current_stream = pybind11::module_::import("torch.cuda").attr("current_stream");
     }
 
+    cudaStream_t torch_stream() {
+        prepare_events();
+        return reinterpret_cast<cudaStream_t>(current_stream().attr("cuda_stream").cast<uintptr_t>());
+    }
+
+    void begin_native(cudaStream_t stream) {
+        check(cudaEventRecord(reinterpret_cast<cudaEvent_t>(ready->context), stream));
+        ggml_backend_event_wait(gpu.get(), ready.get());
+    }
+
+    void end_native(cudaStream_t stream) {
+        ggml_backend_event_record(done.get(), gpu.get());
+        check(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(done->context), 0));
+    }
+
+    void matvec(ggml_tensor * weight, ggml_tensor * input, ggml_tensor * ids,
+                ggml_tensor * result, cudaStream_t stream) {
+        begin_native(stream);
+        ggml_cuda_mul_mat_vec_q(*static_cast<ggml_backend_cuda_context *>(gpu->context),
+                               weight, input, ids, result, nullptr);
+        end_native(stream);
+    }
+
 public:
+    pybind11::object experts(const std::string & prefix, pybind11::object x,
+                            pybind11::object ids, pybind11::object routing,
+                            pybind11::object up_scale, pybind11::object down_scale,
+                            float gate_cap, float up_cap) {
+        namespace py = pybind11;
+        auto * w1 = tensors.at(prefix + "gate_up_exps.weight");
+        auto * w2 = tensors.at(prefix + "down_exps.weight");
+        const auto width = w1->ne[0];
+        const auto inter = w2->ne[0];
+        if (w1->type != GGML_TYPE_NVFP4 || w2->type != GGML_TYPE_NVFP4 ||
+            ggml_backend_buffer_is_host(w1->buffer) || ggml_backend_buffer_is_host(w2->buffer) ||
+            w1->ne[1] != 2 * inter || w2->ne[1] != width || w1->ne[2] != w2->ne[2] ||
+            x.attr("shape").cast<std::vector<int64_t>>() != std::vector<int64_t>{1, width} ||
+            ids.attr("numel")().cast<int>() != 8 || routing.attr("numel")().cast<int>() != 8 ||
+            up_scale.attr("numel")().cast<int64_t>() != w1->ne[2] ||
+            down_scale.attr("numel")().cast<int64_t>() != w2->ne[2])
+            throw std::invalid_argument("Incompatible native decode experts");
+        auto scratch = x.attr("new_empty")(py::make_tuple(8 * (3 * inter + width)));
+        auto output = x.attr("new_empty")(py::make_tuple(1, width));
+        auto * gate_up = static_cast<float *>(data(scratch, true, "torch.float32"));
+        auto * activated = gate_up + 16 * inter;
+        auto * down = activated + 8 * inter;
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{
+            ggml_init({6 * ggml_tensor_overhead(), nullptr, true}), ggml_free};
+        if (!ctx) throw std::runtime_error("Cannot allocate native expert descriptors");
+        auto * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, width, 1, 1);
+        auto * selected = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 8, 1);
+        auto * first = ggml_mul_mat_id(ctx.get(), w1, input, selected);
+        auto * hidden = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, inter, 8, 1);
+        auto * second = ggml_mul_mat_id(ctx.get(), w2, hidden, selected);
+        input->data = data(x, true, "torch.float32");
+        selected->data = data(ids, true, "torch.int32");
+        first->data = gate_up;
+        hidden->data = activated;
+        second->data = down;
+        auto stream = torch_stream();
+        matvec(w1, input, selected, first, stream);
+        check(inkling_activate_experts(
+            gate_up, static_cast<int *>(selected->data), static_cast<float *>(data(up_scale, true, "torch.float32")),
+            activated, inter, gate_cap, up_cap, stream));
+        matvec(w2, hidden, selected, second, stream);
+        check(inkling_combine_experts(
+            down, static_cast<int *>(selected->data), static_cast<float *>(data(down_scale, true, "torch.float32")),
+            static_cast<float *>(data(routing, true, "torch.float32")),
+            static_cast<float *>(data(output, true, "torch.float32")), width, stream));
+        return output;
+    }
+    void pack_attention(bool shared) {
+        shared_q8 = shared;
+        for (int layer = 0; layer < 24; ++layer) {
+            const std::string prefix = "blk." + std::to_string(layer) + ".attn_";
+            const char *parts[] = {"q", "rel", "gate", "k", "v"};
+            std::vector<std::pair<std::string, ggml_tensor *>> sources;
+            int64_t width = 0, total = 0, query = 0;
+            for (const char * part : parts) {
+                const std::string name = prefix + part + ".weight";
+                auto * src = tensors.at(name);
+                if (width == 0) width = src->ne[0];
+                if (src->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(src) ||
+                    src->ne[0] != width || !ggml_is_contiguous(src) ||
+                    !ggml_backend_buffer_is_host(src->buffer))
+                    throw std::runtime_error("Unexpected packed attention source: " + name);
+                sources.emplace_back(name, src);
+                total += src->ne[1];
+                if (sources.size() == 3) query = total;
+            }
+            PackedWeights packed;
+            packed.context.reset(ggml_init({8 * ggml_tensor_overhead(), nullptr, true}));
+            if (!packed.context) throw std::runtime_error("Cannot allocate attention weight descriptors");
+            auto * ctx = packed.context.get();
+            auto * all = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, width, total);
+            auto * qrg = ggml_view_2d(ctx, all, width, query, all->nb[1], 0);
+            size_t offset = 0;
+            for (const auto & [name, src] : sources) {
+                tensors[name] = ggml_view_2d(ctx, all, width, src->ne[1], all->nb[1], offset);
+                offset += ggml_nbytes(src);
+            }
+            packed.buffer.reset(ggml_backend_alloc_ctx_tensors(ctx, gpu.get()));
+            if (!packed.buffer) throw std::runtime_error("Cannot allocate packed attention weights");
+            ggml_backend_buffer_set_usage(packed.buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            offset = 0;
+            for (const auto & [name, src] : sources) {
+                ggml_backend_tensor_set(all, src->data, offset, ggml_nbytes(src));
+                offset += ggml_nbytes(src);
+            }
+            tensors.emplace(prefix + "qrgkv", all);
+            tensors.emplace(prefix + "qrg", qrg);
+            attention_weights.push_back(std::move(packed));
+        }
+    }
+
     pybind11::object attention(pybind11::object q, pybind11::object k, pybind11::object v,
                                pybind11::object mask, pybind11::object sinks, float scale) {
         namespace py = pybind11;
         std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{
             ggml_init({8 * ggml_tensor_overhead(), nullptr, true}), ggml_free};
         if (!ctx) throw std::runtime_error("Cannot allocate attention descriptors");
-        auto from_torch = [&](py::object x, bool fp32) {
+        auto from_torch = [&](py::object x, bool fp32, bool kv = false) {
             auto shape = x.attr("shape").cast<std::vector<int64_t>>();
             if (shape.size() != 4 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0 || shape[3] <= 0) throw std::invalid_argument("Expected BS=1 attention");
             auto t = ggml_new_tensor_4d(ctx.get(), fp32 ? GGML_TYPE_F32 : GGML_TYPE_F16,
                                         shape[3], shape[2], shape[1], shape[0]);
-            t->data = data(x, true, fp32 ? "torch.float32" : "torch.float16");
+            if (kv) {
+                auto strides = x.attr("stride")().cast<std::vector<int64_t>>();
+                if (strides[3] != 1 || strides[2] != shape[3] ||
+                    strides[1] < shape[3] * shape[2] || !x.attr("is_cuda").cast<bool>() ||
+                    py::str(x.attr("dtype")).cast<std::string>() != "torch.float16")
+                    throw std::invalid_argument("Expected head-major FP16 attention cache");
+                for (int d = 1; d < 4; ++d) t->nb[d] = strides[3 - d] * sizeof(uint16_t);
+                t->data = reinterpret_cast<void *>(x.attr("data_ptr")().cast<uintptr_t>());
+            } else {
+                t->data = data(x, true, fp32 ? "torch.float32" : "torch.float16");
+            }
             return t;
         };
-        auto qt = from_torch(q, true), kt = from_torch(k, false), vt = from_torch(v, false);
+        auto qt = from_torch(q, true), kt = from_torch(k, false, true), vt = from_torch(v, false, true);
         auto mt = from_torch(mask, false);
         if (kt->ne[0] != qt->ne[0] || !ggml_are_same_shape(kt, vt) || qt->ne[2] % kt->ne[2] ||
             kt->ne[1] % 256 || mt->ne[0] != kt->ne[1] || mt->ne[1] != qt->ne[1] ||
@@ -167,6 +303,22 @@ public:
             if (ids.attr("shape").cast<std::vector<int64_t>>() != std::vector<int64_t>{shape[0], 8})
                 throw std::invalid_argument("Expected eight selected experts per token");
             id_data = data(ids, device, "torch.int32");
+        }
+
+        if (shared_q8 && device && !routed && shape[0] == 1 && w->type == GGML_TYPE_Q8_0 &&
+            name != "output.weight") {
+            // Native MMVQ reads and writes the Torch allocations directly. The
+            // completion wait on the caller stream protects allocator lifetime.
+            auto output = x.attr("new_empty")(py::make_tuple(1, 1, w->ne[1]));
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{
+                ggml_init({3 * ggml_tensor_overhead(), nullptr, true}), ggml_free};
+            if (!ctx) throw std::runtime_error("Cannot allocate shared projection descriptors");
+            auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, shape[2], 1);
+            auto * result = ggml_mul_mat(ctx.get(), w, input);
+            input->data = input_data;
+            result->data = data(output, true, "torch.float32");
+            matvec(w, input, nullptr, result, torch_stream());
+            return output;
         }
 
         bool queued = device && async_decode && shape[0] == 1;

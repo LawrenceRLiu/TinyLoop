@@ -53,6 +53,7 @@ def traces(pytestconfig, tmp_path_factory):
         "restart",
         "fused_short_conv",
         "expanded",
+        "native_decode",
     ):
         path = folder / f"{name}.npz"
         args = [
@@ -65,12 +66,20 @@ def traces(pytestconfig, tmp_path_factory):
         ]
         if name != "reference":
             args.extend(["--reference", str(folder / "reference.npz")])
-        if name in ("optimized", "restart", "fused_short_conv", "expanded"):
+        if name in (
+            "optimized",
+            "restart",
+            "fused_short_conv",
+            "expanded",
+            "native_decode",
+        ):
             args.extend(["--execution", "async-graphs"])
-        if name in ("fused_short_conv", "expanded"):
+        if name in ("fused_short_conv", "expanded", "native_decode"):
             args.extend(["--short-conv", "fused"])
-        if name == "expanded":
+        if name in ("expanded", "native_decode"):
             args.extend(["--rms-norm", "fused", "--graph-scope", "experts"])
+        if name == "native_decode":
+            args.extend(["--decode-path", "native-moe"])
         subprocess.run(args, cwd=ROOT, check=True)
         results[name] = np.load(path)
     yield results
@@ -81,7 +90,13 @@ def traces(pytestconfig, tmp_path_factory):
 @pytest.mark.parametrize("case", ["arithmetic", "aime"])
 def test_greedy_repeats_and_execution_modes(traces, case):
     eager = traces["eager"]
-    for name in ("optimized", "restart", "fused_short_conv", "expanded"):
+    for name in (
+        "optimized",
+        "restart",
+        "fused_short_conv",
+        "expanded",
+        "native_decode",
+    ):
         np.testing.assert_array_equal(
             traces[name][case].view("u4"), eager[case].view("u4")
         )

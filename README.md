@@ -52,6 +52,8 @@ Use `--short-conv fused` to run static FP32 four-tap convolutions with a single 
 
 Use `--rms-norm fused` to run one CUDA kernel per supported single-token FP32 weighted RMSNorm using the locked PyTorch reduction order. With graph execution enabled, `--graph-scope experts` also captures the GPU expert activation and output reduction between packed projections. Both flags are independent ablations. The defaults are `--rms-norm torch` and `--graph-scope module`.
 
+Use `--decode-path native-moe` with Flash Attention for the cumulative single-token optimizations. The intermediate settings are `packed` for grouped Q8_0 rows, `shared` for direct Torch buffers in Q8_0 matvecs, and `attention` for in-place FP16 KV writes and fused attention-mask preparation. `native-moe` adds the native GPU experts with fused SiTU and weighted reduction. The default `torch` uses the original forward. These settings leave multi-token prefill and CPU expert computation on their existing paths.
+
 ```sh
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy --execution async-graphs

@@ -3,6 +3,7 @@ def main():
 
     from .runtime import (
         ATTENTION_MODES,
+        DECODE_PATHS,
         EXECUTION_MODES,
         GRAPH_SCOPES,
         RMS_NORM_MODES,
@@ -21,6 +22,7 @@ def main():
     parser.add_argument("--short-conv", choices=SHORT_CONV_MODES)
     parser.add_argument("--rms-norm", choices=RMS_NORM_MODES)
     parser.add_argument("--graph-scope", choices=GRAPH_SCOPES)
+    parser.add_argument("--decode-path", choices=DECODE_PATHS)
     args = parser.parse_args()
     runtime = Runtime(
         execution=args.execution,
@@ -28,6 +30,7 @@ def main():
         short_conv=args.short_conv,
         rms_norm=args.rms_norm,
         graph_scope=args.graph_scope,
+        decode_path=args.decode_path,
     )
     for event in runtime.stream(args.prompt, args.max_tokens, args.reasoning_effort):
         delta = event["choices"][0]["delta"]

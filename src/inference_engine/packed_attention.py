@@ -1,0 +1,147 @@
+"""Single-token Inkling attention with the checkpoint's Q8_0 rows packed by input."""
+
+from functools import partial
+
+import torch
+
+from .attention import flash
+
+
+def kv_projection(projection, values, source, cache, conv_mask, cache_offset, kwargs):
+    values = projection.sconv(
+        values,
+        source,
+        cache=cache,
+        conv_mask=conv_mask,
+        cache_offset=cache_offset,
+        **kwargs,
+    )
+    values = values.view(*values.shape[:-1], -1, projection.head_dim)
+    return projection.norm(values).transpose(1, 2)
+
+
+def relative_logits(bias, values, position_ids):
+    states = values.view(*values.shape[:-1], bias.num_heads, -1)
+    return (bias.norm(states, position_ids) @ bias.proj).transpose(1, 2)
+
+
+def prepared_attention(attn, q, slot, logits, sinks, distance, causal):
+    from .decode_kv import padded_keys
+
+    if (
+        distance.numel() != slot.visible
+        or distance.dtype != torch.int64
+        or (
+            causal is not None
+            and (causal.dtype != torch.float32 or causal.numel() != slot.visible)
+        )
+    ):
+        return None
+    k, v = slot.padded()
+    shape = (1, attn.num_heads, 1, padded_keys(slot.visible))
+    mask = q.new_empty(shape, dtype=torch.float16)
+    distance = distance.contiguous()
+    causal = causal.contiguous() if causal is not None else None
+    logits = logits.contiguous()
+    sinks = sinks.contiguous()
+    attn.prepare_decode_mask(
+        logits.data_ptr(),
+        sinks.data_ptr(),
+        distance.data_ptr(),
+        causal.data_ptr() if causal is not None else 0,
+        mask.data_ptr(),
+        logits.shape[-1],
+        slot.visible,
+        shape[-1],
+        attn.num_heads,
+        torch.cuda.current_stream(q.device).cuda_stream,
+    )
+    return attn.packed_store.attention(
+        q.contiguous(), k, v, mask, attn.zero_sinks, attn.scaling
+    )
+
+
+def decode_attention(
+    attn,
+    hidden_states,
+    attention_mask,
+    relative_distance,
+    conv_mask=None,
+    cache=None,
+    key_hidden_states=None,
+    value_hidden_states=None,
+    cache_offset=0,
+    **kwargs,
+):
+    key_source = hidden_states if key_hidden_states is None else key_hidden_states
+    value_source = hidden_states if value_hidden_states is None else value_hidden_states
+    single_source = key_source is hidden_states and value_source is hidden_states
+    q_proj, k_proj, v_proj = attn.q_proj, attn.k_proj, attn.v_proj
+    rb, out_proj = attn.relative_position_bias, attn.o_proj
+    query_sizes = (q_proj.linear.width, rb.linear.width, out_proj.gate_proj.width)
+    kv_sizes = (k_proj.linear.width, v_proj.linear.width)
+    group = "qrgkv" if single_source else "qrg"
+    widths = query_sizes + kv_sizes if single_source else query_sizes
+    x = hidden_states.view(1, 1, -1)
+    projected = attn.packed_store.matmul(attn.packed_prefix + group, x, None)
+    q, r, gate, *kv = projected.split(widths, dim=-1)
+    if single_source:
+        k, v = kv
+    else:
+        k, v = k_proj.linear(key_source), v_proj.linear(value_source)
+
+    position = kwargs["position_ids"]
+    q = q_proj.norm(q.view(1, 1, -1, q_proj.head_dim), position).transpose(1, 2)
+    k = kv_projection(k_proj, k, key_source, cache, conv_mask, cache_offset, kwargs)
+    v = kv_projection(v_proj, v, value_source, cache, conv_mask, cache_offset, kwargs)
+    cache_layer = attn.layer_idx + cache_offset
+    if cache is not None:
+        k, v = cache.update(k, v, cache_layer, kwargs=kwargs)
+
+    logits = relative_logits(rb, r, position)
+    sinks = attn.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
+    slot = cache.slots.get(cache_layer) if hasattr(cache, "slots") else None
+    output = None
+    if slot is not None and attn.prepare_decode_mask is not None:
+        output = prepared_attention(
+            attn, q, slot, logits, sinks, relative_distance, attention_mask
+        )
+    if output is None:
+        indices = relative_distance.clamp(0, rb.rel_extent - 1)
+        bias = logits.gather(-1, indices.expand(*logits.shape[:2], -1, -1))
+        bias = bias.masked_fill(
+            (relative_distance < 0) | (relative_distance >= rb.rel_extent), 0.0
+        )
+        output, _ = flash(
+            attn,
+            q,
+            k,
+            v,
+            attention_mask,
+            scaling=attn.scaling,
+            position_bias=bias,
+            sinks=sinks,
+        )
+    output = output.reshape(1, 1, -1).contiguous()
+    return out_proj.linear(output * torch.sigmoid(gate)), None
+
+
+def forward(attn, fallback, hidden_states, *args, **kwargs):
+    if (
+        not args
+        and hidden_states.shape[:2] == (1, 1)
+        and hidden_states.dtype == torch.float32
+        and hidden_states.is_cuda
+        and hidden_states.is_contiguous()
+        and kwargs.get("conv_mask") is None
+    ):
+        return decode_attention(attn, hidden_states, **kwargs)
+    return fallback(hidden_states, *args, **kwargs)
+
+
+def install_packed_attention(model, prepare_decode_mask):
+    for i, layer in enumerate(model.model.layers):
+        attn = layer.self_attn
+        attn.packed_prefix = f"blk.{i}.attn_"
+        attn.prepare_decode_mask = prepare_decode_mask
+        attn.forward = partial(forward, attn, attn.forward)

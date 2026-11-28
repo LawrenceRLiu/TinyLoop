@@ -46,6 +46,22 @@ class PackedExperts(nn.Module):
             activation, self.load_scale(tensors, "gate_up")
         )
         self.combine = ExpertOutput(self.load_scale(tensors, "down"))
+        self.native = None
+
+    def enable_native(self):
+        activate = getattr(self.activate, "inner", self.activate)
+        combine = getattr(self.combine, "inner", self.combine)
+        if (
+            self.device == "cuda"
+            and activate.scale is not None
+            and combine.scale is not None
+        ):
+            self.native = (
+                activate.scale,
+                combine.scale,
+                activate.activation.gate_softcap.softcap,
+                activate.activation.up_softcap.softcap,
+            )
 
     def load_scale(self, tensors, projection):
         scale = tensors.get(self.prefix + projection + "_exps.scale")
@@ -57,6 +73,10 @@ class PackedExperts(nn.Module):
 
     def forward(self, x, selected, weights):
         ids = selected.to(device=self.device, dtype=torch.int32).contiguous()
+        if self.native is not None and x.shape[0] == 1 and x.dtype == torch.float32:
+            return self.store.experts(
+                self.prefix, x.contiguous(), ids, weights.contiguous(), *self.native
+            )
         gate_up = self.store.matmul(
             self.prefix + "gate_up_exps.weight",
             x.to(self.device).unsqueeze(1).contiguous(),
@@ -221,6 +241,7 @@ class TransformersForward:
 
         self.attention = attention
         self.store = store
+        self.cache_factory = HalfKV
         torch.set_num_threads(8)
         self.model = load_model(store)
         install_attention(self.model, store, attention)
@@ -233,10 +254,14 @@ class TransformersForward:
         self.reset()
 
     def reset(self):
-        self.cache = HalfKV(
+        self.cache = self.cache_factory(
             config=self.model.config, fp16_output=self.attention == "flash"
         )
         self.last = None
+
+    def begin_decode(self):
+        if hasattr(self.cache, "slots"):
+            self.cache.enabled = True
 
     @torch.inference_mode()
     def decode(self, tokens, want_logits=True):
