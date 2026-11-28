@@ -3,6 +3,26 @@
 Each entry records the code revision measured, engine and checkpoint pins, run settings, and a link to the per-request results. Find the corresponding result commit with `git log -- experiment_results/<run-id>/stats.json`. Use the notes field to name the comparison run and state the hypothesis or ablation.
 
 
+
+## Full AIME 2026 and startup depth sweep
+
+The full comparison uses all 30 problems, three repetitions per configuration, one active request, medium reasoning, greedy generation, and an 8,192-token cap. Both servers use the same pinned GGUF, 12,288-token context, FP16 KV, and fresh prompt state. Stock uses upstream automatic fit, default batching, and default operation placement. Tuned uses the loop-first expert placement and 64-token physical prefill batch documented in the README. This compares two complete configurations. The results cannot isolate the impact of each changed flag.
+
+Stock automatic fit started at three passes with 559 MiB of free VRAM. The CUDA memory breakdown assigned 0 MiB to model weights and KV, and 8,448 MiB to compute scratch.
+
+The fixed-loop loader requires at least two passes. Each extra pass adds 12 logical layers to its 24 physical layers, so its 512-slot cap admits at most 41 passes. Startup probes attempted each depth with the tuned launch flags and context held fixed.
+
+| Passes | Startup result |
+| --- | --- |
+| 2 | Healthy, 543 MiB free |
+| 3 | Healthy, 397 MiB free |
+| 4 | Healthy, 235 MiB free |
+| 5 | Healthy, 89 MiB free |
+| 6 | CUDA out of memory reserving the compute buffer |
+| 7–41 | GGML allocation assertion while reserving the model graph |
+
+The full queue runs tuned at depth 3, stock at depth 3, then tuned at depths 2, 4, and 5. Depth overrides change the computation and may change accuracy and generation length. Compare speed and answer behavior within a depth when judging lossless optimizations.
+
 ## Placement fit and smoke summary
 
 All smoke runs used AIME 2026 problem 1, a 128-token cap, medium reasoning, greedy decoding, a 12,288-token context, and FP16 KV. All reached the cap before an answer, so TTFAT is absent. These are single-request measurements. Three full AIME repetitions per configuration are the baseline protocol.
