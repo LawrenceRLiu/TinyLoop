@@ -1,0 +1,301 @@
+{
+  "schema_version": 1,
+  "id": "20261128T015534Z-inkling-8b755e72",
+  "started_utc": "2026-11-28T01:55:34.853202+00:00",
+  "status": "completed",
+  "source_commit": "5ffea3abbc14475c6e25c73741766dd90f505eb3",
+  "source_worktree_status": "",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "settings": {
+    "dataset": "aime2026",
+    "engine": "inkling",
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model": null,
+    "checkpoint": "unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1",
+    "checkpoint_file": "/home/lawrence-liu/projects/inference-engine/baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "engine_revision": "5ffea3abbc14475c6e25c73741766dd90f505eb3 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1",
+    "server_config": "Transformers eager Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs",
+    "notes": "Async packed projections and partial CUDA graph replay, AIME question 1, CPU split probe, same 64-token cap as eager.",
+    "reasoning_effort": "medium",
+    "loop_passes": 3,
+    "max_tokens": 64,
+    "reps": 1,
+    "limit": 1,
+    "offset": 0,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0,
+    "seed": null,
+    "timeout": 600,
+    "no_commit": false,
+    "execution": "async-graphs",
+    "checkpoint_sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
+    "concurrency": 1,
+    "prompt_suffix": "\n\nSolve the problem and give your final integer answer in \\boxed{}."
+  },
+  "dataset": {
+    "path": "data/aime2026/data/train-00000-of-00001.parquet",
+    "sha256": "ae72853349a46c5f08666feb42db2d09fb4ac4fd4768c726b29702df21c7768e",
+    "requests": 1
+  },
+  "reps": [
+    {
+      "rep": 1,
+      "seed": null,
+      "requests": [
+        {
+          "problem_id": "1",
+          "cpu_expert_split_prefill_ms": 1012.136915,
+          "cpu_expert_split_decode_ms": 991.829587,
+          "cpu_other_split_prefill_ms": 0.0,
+          "cpu_other_split_decode_ms": 0.0,
+          "ttft_ms": 2470.4862180005875,
+          "ttfat_ms": null,
+          "e2e_ms": 10123.437643000216,
+          "prefill_ms": 2217.7236529987567,
+          "server_decode_ms": 7890.158507003434,
+          "server_decode_tok_s": 7.984630466432349,
+          "decode_tok_s": 8.232145503853049,
+          "overall_tok_s": 6.3219631766342115,
+          "input_tokens": 183,
+          "output_tokens": 64,
+          "finish_reason": "length",
+          "boxed_answer": null,
+          "output_sha256": "4beaf75112eac70621f0096dd18d6ba155fbdc2e77fa42a1af1e393af7dac5f2",
+          "system_fingerprint": null,
+          "correct": false
+        }
+      ],
+      "metrics": {
+        "cpu_expert_split_prefill_ms": {
+          "mean": 1012.136915,
+          "p50": 1012.136915,
+          "p90": 1012.136915,
+          "p99": 1012.136915,
+          "n": 1
+        },
+        "cpu_expert_split_decode_ms": {
+          "mean": 991.829587,
+          "p50": 991.829587,
+          "p90": 991.829587,
+          "p99": 991.829587,
+          "n": 1
+        },
+        "cpu_other_split_prefill_ms": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p90": 0.0,
+          "p99": 0.0,
+          "n": 1
+        },
+        "cpu_other_split_decode_ms": {
+          "mean": 0.0,
+          "p50": 0.0,
+          "p90": 0.0,
+          "p99": 0.0,
+          "n": 1
+        },
+        "ttft_ms": {
+          "mean": 2470.4862180005875,
+          "p50": 2470.4862180005875,
+          "p90": 2470.4862180005875,
+          "p99": 2470.4862180005875,
+          "n": 1
+        },
+        "ttfat_ms": {
+          "mean": null,
+          "p50": null,
+          "p90": null,
+          "p99": null,
+          "n": 0
+        },
+        "e2e_ms": {
+          "mean": 10123.437643000216,
+          "p50": 10123.437643000216,
+          "p90": 10123.437643000216,
+          "p99": 10123.437643000216,
+          "n": 1
+        },
+        "prefill_ms": {
+          "mean": 2217.7236529987567,
+          "p50": 2217.7236529987567,
+          "p90": 2217.7236529987567,
+          "p99": 2217.7236529987567,
+          "n": 1
+        },
+        "server_decode_ms": {
+          "mean": 7890.158507003434,
+          "p50": 7890.158507003434,
+          "p90": 7890.158507003434,
+          "p99": 7890.158507003434,
+          "n": 1
+        },
+        "server_decode_tok_s": {
+          "mean": 7.984630466432349,
+          "p50": 7.984630466432349,
+          "p90": 7.984630466432349,
+          "p99": 7.984630466432349,
+          "n": 1
+        },
+        "decode_tok_s": {
+          "mean": 8.232145503853049,
+          "p50": 8.232145503853049,
+          "p90": 8.232145503853049,
+          "p99": 8.232145503853049,
+          "n": 1
+        },
+        "overall_tok_s": {
+          "mean": 6.3219631766342115,
+          "p50": 6.3219631766342115,
+          "p90": 6.3219631766342115,
+          "p99": 6.3219631766342115,
+          "n": 1
+        },
+        "input_tokens": {
+          "mean": 183.0,
+          "p50": 183.0,
+          "p90": 183.0,
+          "p99": 183.0,
+          "n": 1
+        },
+        "output_tokens": {
+          "mean": 64.0,
+          "p50": 64.0,
+          "p90": 64.0,
+          "p99": 64.0,
+          "n": 1
+        }
+      },
+      "totals": {
+        "requests": 1,
+        "wall_s": 10.123528235000776,
+        "output_tokens": 64,
+        "length_cap_hits": 1,
+        "aggregate_output_tok_s": 6.321906603542464,
+        "requests_s": 0.098779790680351,
+        "accuracy": 0.0
+      }
+    }
+  ],
+  "mean_metrics": {
+    "cpu_expert_split_prefill_ms": {
+      "mean": 1012.136915,
+      "p50": 1012.136915,
+      "p90": 1012.136915,
+      "p99": 1012.136915,
+      "n": 1.0
+    },
+    "cpu_expert_split_decode_ms": {
+      "mean": 991.829587,
+      "p50": 991.829587,
+      "p90": 991.829587,
+      "p99": 991.829587,
+      "n": 1.0
+    },
+    "cpu_other_split_prefill_ms": {
+      "mean": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p99": 0.0,
+      "n": 1.0
+    },
+    "cpu_other_split_decode_ms": {
+      "mean": 0.0,
+      "p50": 0.0,
+      "p90": 0.0,
+      "p99": 0.0,
+      "n": 1.0
+    },
+    "ttft_ms": {
+      "mean": 2470.4862180005875,
+      "p50": 2470.4862180005875,
+      "p90": 2470.4862180005875,
+      "p99": 2470.4862180005875,
+      "n": 1.0
+    },
+    "ttfat_ms": {
+      "mean": null,
+      "p50": null,
+      "p90": null,
+      "p99": null,
+      "n": 0.0
+    },
+    "e2e_ms": {
+      "mean": 10123.437643000216,
+      "p50": 10123.437643000216,
+      "p90": 10123.437643000216,
+      "p99": 10123.437643000216,
+      "n": 1.0
+    },
+    "prefill_ms": {
+      "mean": 2217.7236529987567,
+      "p50": 2217.7236529987567,
+      "p90": 2217.7236529987567,
+      "p99": 2217.7236529987567,
+      "n": 1.0
+    },
+    "server_decode_ms": {
+      "mean": 7890.158507003434,
+      "p50": 7890.158507003434,
+      "p90": 7890.158507003434,
+      "p99": 7890.158507003434,
+      "n": 1.0
+    },
+    "server_decode_tok_s": {
+      "mean": 7.984630466432349,
+      "p50": 7.984630466432349,
+      "p90": 7.984630466432349,
+      "p99": 7.984630466432349,
+      "n": 1.0
+    },
+    "decode_tok_s": {
+      "mean": 8.232145503853049,
+      "p50": 8.232145503853049,
+      "p90": 8.232145503853049,
+      "p99": 8.232145503853049,
+      "n": 1.0
+    },
+    "overall_tok_s": {
+      "mean": 6.3219631766342115,
+      "p50": 6.3219631766342115,
+      "p90": 6.3219631766342115,
+      "p99": 6.3219631766342115,
+      "n": 1.0
+    },
+    "input_tokens": {
+      "mean": 183.0,
+      "p50": 183.0,
+      "p90": 183.0,
+      "p99": 183.0,
+      "n": 1.0
+    },
+    "output_tokens": {
+      "mean": 64.0,
+      "p50": 64.0,
+      "p90": 64.0,
+      "p99": 64.0,
+      "n": 1.0
+    }
+  },
+  "mean_totals": {
+    "requests": 1.0,
+    "wall_s": 10.123528235000776,
+    "output_tokens": 64.0,
+    "length_cap_hits": 1.0,
+    "aggregate_output_tok_s": 6.321906603542464,
+    "requests_s": 0.098779790680351,
+    "accuracy": 0.0
+  },
+  "pass_rates": {
+    "pass@1": {
+      "rate": 0.0,
+      "problems": 1
+    },
+    "pass@3": {
+      "rate": null,
+      "problems": 0
+    }
+  },
+  "finished_utc": "2026-11-28T01:55:50.323556+00:00"
+}

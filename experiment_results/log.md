@@ -250,3 +250,17 @@ Applying the FP16 combined mask only in a diagnostic Transformers run, throughou
 Source `c869002`. Both engines used the pinned Q4 GGUF and the recorded arithmetic continuation. Capturing the reference's expert IDs throughout prefill and generation covered all 1,632 token/layer visits. All four Transformers runs matched 12/12 next-token choices. The mean absolute error across the server's 96 top-eight log-probabilities was 0.2473 for eager, 0.1687 with the FP16 combined attention mask, 0.0505 with reference routes, and 0.0511 with both. The maximum probability error fell from 3.56 to 0.27 percentage points with both. Reference routing is an intervention that needs another engine's answers. It measures sensitivity to router differences and cannot serve as an independent router.
 
 At batch size one, three repetitions of eight identical warmed decode steps averaged 177.73 ms/token for Transformers and 33.54 ms/token for libllama. With lightweight timing, Transformers spent 26.46 ms in 353 dense GPU projections, 7.54 ms in 72 GPU expert projections, 16.22 ms in 24 CPU expert projections, and 127.92 ms outside those native calls. The calls include waits for prior work. Nsight recorded 9,972 GPU kernel launches per eager token, including 6,351 elementwise kernels. GPU kernels or transfers occupied 26.4 ms of a 237.0 ms/token traced span. The trace adds overhead. libllama issued 32 CUDA graph launches per token; Nsight recorded whole graphs for that run. These results point to CPU-side dispatch of many small operations as the main eager decode bottleneck. The measurements apply to warmed decode at short context. [Timing, CUDA trace summaries, host call profile and parity](profiling/eager-decode-and-joint-parity.json)
+
+## 20261128T015534Z-inkling-8b755e72
+
+- Status: completed
+- Source commit: `5ffea3abbc14475c6e25c73741766dd90f505eb3`
+- Engine: inkling · 5ffea3abbc14475c6e25c73741766dd90f505eb3 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 1 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 64 tokens
+- Configuration: Transformers eager Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs
+- Experiment notes: Async packed projections and partial CUDA graph replay, AIME question 1, CPU split probe, same 64-token cap as eager.
+- [Detailed stats](20261128T015534Z-inkling-8b755e72/stats.json)
+- Mean throughput: 6.32 output tok/s
+- pass@1: 0.0% (1 problems)
