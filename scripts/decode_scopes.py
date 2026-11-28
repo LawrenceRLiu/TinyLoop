@@ -35,6 +35,47 @@ def module_scope(path, module):
     return None
 
 
+def launch_scope(path, module):
+    kind = type(module).__name__
+    if kind == "Inkling2LoopShortConvolution":
+        return "static_short_convolution"
+    if kind == "Inkling2LoopDynamicShortConvolution":
+        return "dynamic_short_convolution"
+    if kind == "Inkling2LoopTextModel":
+        return "model_setup_and_loop_bookkeeping"
+    scope = module_scope(path, module)
+    if scope in ("attention_projections", "embedding_and_output"):
+        return path.rsplit(".", 1)[-1]
+    return scope
+
+
+@contextmanager
+def instrument_decode(forward, wrap, scope=module_scope):
+    with ExitStack() as stack:
+        for path, module in forward.model.named_modules():
+            label = scope(path, module)
+            if label:
+                stack.enter_context(
+                    patch.object(module, "forward", wrap(label, module.forward))
+                )
+        for target, name, label in (
+            (forward.cache, "update", "kv_update"),
+            (torch.cuda, "synchronize", "device_synchronize"),
+        ):
+            stack.enter_context(
+                patch.object(target, name, wrap(label, getattr(target, name)))
+            )
+        yield
+
+
+def nvtx_range(label, original):
+    def marked(*args, **kwargs):
+        with torch.cuda.nvtx.range("inkling:" + label):
+            return original(*args, **kwargs)
+
+    return marked
+
+
 class DecodeScopes:
     def __init__(self):
         self.exclusive_ns = Counter()
@@ -57,25 +98,8 @@ class DecodeScopes:
 
         return timed
 
-    @contextmanager
     def instrument(self, forward):
-        with ExitStack() as stack:
-            for path, module in forward.model.named_modules():
-                label = module_scope(path, module)
-                if label:
-                    stack.enter_context(
-                        patch.object(
-                            module, "forward", self.wrap(label, module.forward)
-                        )
-                    )
-            for target, name, label in (
-                (forward.cache, "update", "kv_update"),
-                (torch.cuda, "synchronize", "device_synchronize"),
-            ):
-                stack.enter_context(
-                    patch.object(target, name, self.wrap(label, getattr(target, name)))
-                )
-            yield
+        return instrument_decode(forward, self.wrap)
 
     def report(self, wall_ns, steps):
         outside = wall_ns - sum(self.exclusive_ns.values())

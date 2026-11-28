@@ -5,13 +5,13 @@ import cProfile
 import json
 import sqlite3
 import statistics
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter_ns
 
 import torch
-from decode_scopes import DecodeScopes
+from decode_scopes import DecodeScopes, instrument_decode, launch_scope, nvtx_range
 
 from inference_engine.checkpoint import ROOT
 from inference_engine.runtime import (
@@ -38,6 +38,38 @@ class TimedProjections:
         self.elapsed_ns[group] += perf_counter_ns() - start
         self.calls[group] += 1
         return result
+
+
+def launch_counts(db, steps):
+    events = db.execute("""
+        SELECT start AS timestamp, globalTid AS thread, 1 AS phase, substr(text, 9) AS label
+        FROM NVTX_EVENTS WHERE end IS NOT NULL AND text GLOB 'inkling:*'
+        UNION ALL
+        SELECT end, globalTid, 0, substr(text, 9)
+        FROM NVTX_EVENTS WHERE end IS NOT NULL AND text GLOB 'inkling:*'
+        UNION ALL
+        SELECT a.start, a.globalTid, 2, s.value
+        FROM CUPTI_ACTIVITY_KIND_RUNTIME a JOIN StringIds s ON s.id=a.nameId
+        WHERE s.value GLOB 'cudaLaunchKernel*' OR s.value GLOB 'cudaGraphLaunch*'
+           OR s.value GLOB 'cudaMemcpyAsync*'
+        ORDER BY timestamp, phase
+    """)
+    scopes = defaultdict(list)
+    counts = defaultdict(Counter)
+    for _, thread, phase, label in events:
+        active = scopes[thread]
+        if phase == 1:
+            active.append(label)
+        elif phase == 0:
+            if not active or active.pop() != label:
+                raise ValueError("Model NVTX ranges must be nested on each host thread")
+        else:
+            scope = active[-1] if active else "outside_scopes"
+            counts[scope][label] += 1
+    return {
+        scope: {api: count / steps for api, count in calls.items()}
+        for scope, calls in counts.items()
+    }
 
 
 def timeline(path, steps):
@@ -81,6 +113,8 @@ def timeline(path, steps):
                 }
                 for n, calls, duration in rows
             }
+        if {"NVTX_EVENTS", "CUPTI_ACTIVITY_KIND_RUNTIME"} <= tables:
+            groups["launches_by_scope"] = launch_counts(db, steps)
         query = " UNION ALL ".join(
             "SELECT start,end FROM CUPTI_ACTIVITY_KIND_" + t
             for t in ("KERNEL", "MEMCPY", "MEMSET", "GRAPH_TRACE")
@@ -158,6 +192,11 @@ def main():
         help="Time exclusive host-wall intervals in the custom model without adding device fences",
     )
     parser.add_argument(
+        "--launch-scopes",
+        action="store_true",
+        help="Mark model regions with NVTX. Capture with nsys --trace=cuda,nvtx.",
+    )
+    parser.add_argument(
         "--summarize-nsys",
         type=Path,
         help="Summarize a CUDA capture using the same trace and warm-up step count",
@@ -184,6 +223,10 @@ def main():
         help="Override the custom prefill chunk for a controlled ablation",
     )
     args = parser.parse_args()
+    if args.launch_scopes and (
+        not args.nsys or args.backend != "transformers" or args.python_profile
+    ):
+        parser.error("--launch-scopes requires a separate custom --nsys run")
     if args.component_times and (
         args.backend != "transformers" or args.nsys or args.python_profile
     ):
@@ -260,7 +303,12 @@ def main():
             if profiler:
                 profiler.enable()
             scopes = DecodeScopes() if args.component_times else None
-            with scopes.instrument(fwd) if scopes else nullcontext():
+            instrumentation = nullcontext()
+            if scopes:
+                instrumentation = scopes.instrument(fwd)
+            elif args.launch_scopes:
+                instrumentation = instrument_decode(fwd, nvtx_range, launch_scope)
+            with instrumentation:
                 start = perf_counter_ns()
                 for token in measured:
                     fwd.decode([token])
