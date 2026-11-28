@@ -145,3 +145,17 @@ All smoke runs used AIME 2026 problem 1, a 128-token cap, medium reasoning, gree
 - [Detailed stats](20261128T004950Z-llama.cpp-e7eadd0f/stats.json)
 - Mean throughput: 6.25 output tok/s
 - pass@1: 100.0% (1 problems)
+
+## 20261128T005308Z-llama.cpp-4044d4c2
+
+- Status: completed
+- Source commit: `135d26387cee247dd5463ef3e152c29c9d10bed1`
+- Engine: llama.cpp · f5e6915c28f10330885fcb9243a93ae98d3115ab
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 2 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: baselines/llama.cpp/build/bin/llama-server -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 18081 --parallel 1 --ctx-size 12288 --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --no-ui --log-verbosity 4 --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off --no-op-offload --flash-attn on --threads 8 --threads-batch 8 --override-tensor '^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU'
+- Experiment notes: quick-tuned-questions-2-3, 3 architectural passes, 422 MiB free VRAM at startup.
+- [Detailed stats](20261128T005308Z-llama.cpp-4044d4c2/stats.json)
+- Mean throughput: 27.21 output tok/s
+- pass@1: 50.0% (2 problems)
