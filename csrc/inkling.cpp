@@ -50,7 +50,7 @@ struct BlockTrace {
         const bool gate = weight == "blk.0.ffn_gate_up_exps.weight";
         const bool down = weight == "blk.0.ffn_down_exps.weight";
         const bool result = name == "ffn_moe_out-0" && t->ne[1] == 1;
-        const bool named = trace.requested.count(name) && ggml_is_contiguous(t) &&
+        const bool named = trace.requested.count(name) &&
                            (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_I32);
         const bool q = trace.requested.count("q_linear") && t->op == GGML_OP_MUL_MAT &&
                        std::string(t->src[0]->name) == "blk.0.attn_q.weight";

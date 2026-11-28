@@ -207,19 +207,23 @@ def compare(trace, path):
     )
 
 
-def mask_ablation(trace):
-    from transformers.models.inkling2_loop import modeling_inkling2_loop as inkling
-
-    eager = inkling.eager_attention_forward
-
+def rounded_attention(eager):
     def rounded_mask(*args, position_bias=None, sinks=None, **kwargs):
         if sinks is not None:
             # Subtracting the sink logit from all scores preserves softmax in
-            # real arithmetic. llama.cpp then stores the combined mask as FP16.
+            # real arithmetic. llama.cpp stores the combined mask as FP16.
             position_bias = (position_bias - sinks).half().float()
             sinks = torch.zeros_like(sinks)
         return eager(*args, position_bias=position_bias, sinks=sinks, **kwargs)
 
+    return rounded_mask
+
+
+def mask_ablation(trace):
+    from transformers.models.inkling2_loop import modeling_inkling2_loop as inkling
+
+    eager = inkling.eager_attention_forward
+    rounded_mask = rounded_attention(eager)
     runtime = Runtime()
     results = {}
     for label, attention in (("standard", eager), ("rounded_mask", rounded_mask)):
@@ -248,6 +252,120 @@ def mask_ablation(trace):
     print(json.dumps(results, indent=2))
 
 
+def trace_batches(runtime, trace):
+    # Use exactly the regular prefill boundaries, including its logits flag.
+    with patch.object(runtime, "forward") as recorder:
+        runtime.prefill(trace["input_ids"], chat=False)
+    batches = [call.args for call in recorder.decode.call_args_list]
+    return batches + [([token], True) for token in trace["output_ids"][:-1]]
+
+
+def capture_routes(trace, path):
+    runtime = Runtime(backend="ggml", diagnostic=True)
+    fwd = runtime.forward
+    batches = trace_batches(runtime, trace)
+    out = {}
+    for i, (ids, want_logits) in enumerate(batches):
+        fwd.capture([f"ffn_moe_topk-{slot}" for slot in SLOTS])
+        fwd.decode(ids, want_logits)
+        data = fwd.block_trace()
+        for j, slot in enumerate(SLOTS):
+            key = f"ffn_moe_topk-{slot}"
+            if key in data:
+                out[f"r{i}_{j}"] = data[key].reshape(-1, 8).copy()
+        if want_logits:
+            out[f"logits{i}"] = fwd.logits().copy()
+    np.savez_compressed(path, **out)
+
+
+def joint_ablation(trace, path):
+    from transformers.models.inkling2_loop import modeling_inkling2_loop as inkling
+
+    runtime = Runtime()
+    fwd = runtime.forward
+    eager = inkling.eager_attention_forward
+    batches = trace_batches(runtime, trace)
+    results = {}
+
+    def route(module, args, output):
+        nonlocal visit, mismatched_sets, audited_sets, missing_sets
+        logits, _, selected = output
+        key = f"r{batch}_{visit}"
+        visit += 1
+        if key not in ref:
+            # The last layer of a no-logits prefill can be pruned.
+            missing_sets += selected.shape[0]
+            return output
+        ids = torch.as_tensor(ref[key], device=logits.device, dtype=torch.long)
+        assert ids.shape == selected.shape
+        mismatched_sets += int(
+            (ids.sort().values != selected.sort().values).any(-1).sum().item()
+        )
+        audited_sets += ids.shape[0]
+        if not forced:
+            return output
+        scores = logits.sigmoid().gather(-1, ids)
+        return (
+            logits,
+            module.routed_scaling_factor * scores.div(scores.sum(-1, keepdim=True)),
+            ids,
+        )
+
+    with np.load(path) as ref:
+        for rounded, forced in (
+            (False, False),
+            (True, False),
+            (False, True),
+            (True, True),
+        ):
+            fwd.reset()
+            log_errors, prob_errors, reference_errors = [], [], []
+            matching = mismatched_sets = audited_sets = missing_sets = 0
+
+            handles = [
+                layer.mlp.gate.register_forward_hook(route)
+                for layer in fwd.model.model.layers
+            ]
+            try:
+                attention = rounded_attention(eager) if rounded else eager
+                with patch.object(inkling, "eager_attention_forward", attention):
+                    for batch, (tokens, want_logits) in enumerate(batches):
+                        visit = 0
+                        fwd.decode(tokens, want_logits)
+                        assert visit == len(SLOTS)
+                        if not want_logits:
+                            continue
+                        pos = len(log_errors) // 8
+
+                        def log_probs(z):
+                            z = z.astype(np.float64) - z.max()
+                            return z - np.log(np.exp(z).sum())
+
+                        local = log_probs(fwd.logits())
+                        oracle = log_probs(ref[f"logits{batch}"])
+                        matching += int(local.argmax() == trace["output_ids"][pos])
+                        for c in trace["steps"][pos]["top_logprobs"]:
+                            k, expected = c["id"], c["logprob"]
+                            log_errors.append(abs(local[k] - expected))
+                            prob_errors.append(abs(np.exp(local[k]) - np.exp(expected)))
+                            reference_errors.append(abs(oracle[k] - expected))
+            finally:
+                for h in handles:
+                    h.remove()
+            assert len(log_errors) == 96
+            results[f"mask_{int(rounded)}_routes_{int(forced)}"] = {
+                "matching_top1_of_12": matching,
+                "mean_abs_logp": np.mean(log_errors),
+                "max_abs_logp": max(log_errors),
+                "max_abs_probability": max(prob_errors),
+                "reference_max_abs_logp_vs_server": max(reference_errors),
+                "natural_router_set_mismatches": mismatched_sets,
+                "audited_sets": audited_sets,
+                "uncaptured_sets": missing_sets,
+            }
+    print(json.dumps(results, indent=2))
+
+
 def errors(x, ref):
     ref = ref.ravel().astype(np.float64)
     delta = x.ravel().astype(np.float64) - ref
@@ -267,7 +385,16 @@ def trace_error(logits, trace):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("capture", "compare", "mask-ablation"))
+    parser.add_argument(
+        "mode",
+        choices=(
+            "capture",
+            "compare",
+            "mask-ablation",
+            "capture-routes",
+            "joint-ablation",
+        ),
+    )
     parser.add_argument("trace", type=Path)
     parser.add_argument("activations", type=Path, nargs="?")
     args = parser.parse_args()
@@ -277,4 +404,9 @@ if __name__ == "__main__":
     elif args.activations is None:
         parser.error("capture and compare require an activation file")
     else:
-        (capture if args.mode == "capture" else compare)(trace, args.activations)
+        {
+            "capture": capture,
+            "compare": compare,
+            "capture-routes": capture_routes,
+            "joint-ablation": joint_ablation,
+        }[args.mode](trace, args.activations)
