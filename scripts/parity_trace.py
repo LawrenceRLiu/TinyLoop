@@ -51,7 +51,8 @@ def loop_boundary(runtime, prompt, continuation):
         for i in indices:
             layer = fwd.cache.layers[i]
             digest.update(layer.get_seq_length().to_bytes(4, "little"))
-            for tensor in (layer.keys, layer.values, *layer.conv_states):
+            histories = [layer.conv_states[key] for key in sorted(layer.conv_states)]
+            for tensor in (layer.keys, layer.values, *histories):
                 digest.update(tensor.cpu().contiguous().numpy().tobytes())
         states.append(digest.hexdigest())
         replays.append(fwd.cache.loop_replays)
