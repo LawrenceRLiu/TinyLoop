@@ -11,10 +11,16 @@ from .checkpoint import CHECKPOINT, ROOT
 
 
 class HalfKV(DynamicCache):
+    def __init__(self, config, fp16_output=False):
+        super().__init__(config=config)
+        self.fp16_output = fp16_output
+
     def update(self, key_states, value_states, layer_idx, **kwargs):
         key, value = super().update(
             key_states.half(), value_states.half(), layer_idx, **kwargs
         )
+        if self.fp16_output:
+            return key, value
         return key.to(key_states.dtype), value.to(value_states.dtype)
 
 
@@ -185,10 +191,14 @@ def load_model(store):
 
 
 class TransformersForward:
-    def __init__(self, store, execution="eager"):
+    def __init__(self, store, execution="eager", attention="flash"):
+        from .attention import install_attention
+
+        self.attention = attention
         self.store = store
         torch.set_num_threads(8)
         self.model = load_model(store)
+        install_attention(self.model, store, attention)
         if execution in ("async", "async-graphs"):
             store.enable_async()
         if execution in ("graphs", "async-graphs"):
@@ -198,7 +208,9 @@ class TransformersForward:
         self.reset()
 
     def reset(self):
-        self.cache = HalfKV(config=self.model.config)
+        self.cache = HalfKV(
+            config=self.model.config, fp16_output=self.attention == "flash"
+        )
         self.last = None
 
     @torch.inference_mode()

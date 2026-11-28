@@ -43,8 +43,7 @@ if(BUILD_INKLING_ENGINE)
     execute_process(COMMAND "${Python3_EXECUTABLE}" -c
         "import sysconfig; print(sysconfig.get_path('purelib') + '/torch/include')"
         OUTPUT_VARIABLE TORCH_INCLUDE OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-    Python3_add_library(_inkling MODULE csrc/inkling.cpp csrc/rms_norm.cu)
-    target_compile_options(_inkling PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+    Python3_add_library(_inkling MODULE csrc/inkling.cpp)
     set_target_properties(_inkling PROPERTIES CXX_VISIBILITY_PRESET hidden)
     target_include_directories(_inkling PRIVATE "${TORCH_INCLUDE}" "${LLAMA_ROOT}/include" "${LLAMA_ROOT}/ggml/include" "${LLAMA_ROOT}/ggml/src")
     target_link_libraries(_inkling PRIVATE CUDA::cudart)

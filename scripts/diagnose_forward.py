@@ -44,7 +44,7 @@ def capture(trace, path):
 
 
 def compare(trace, path):
-    runtime = Runtime()
+    runtime = Runtime(attention="eager")
     fwd = runtime.forward
     model = fwd.model.model
     reference = np.load(path)
@@ -224,7 +224,7 @@ def mask_ablation(trace):
 
     eager = inkling.eager_attention_forward
     rounded_mask = rounded_attention(eager)
-    runtime = Runtime()
+    runtime = Runtime(attention="eager")
     results = {}
     for label, attention in (("standard", eager), ("rounded_mask", rounded_mask)):
         fwd = runtime.forward
@@ -281,7 +281,7 @@ def capture_routes(trace, path):
 def joint_ablation(trace, path):
     from transformers.models.inkling2_loop import modeling_inkling2_loop as inkling
 
-    runtime = Runtime()
+    runtime = Runtime(attention="eager")
     fwd = runtime.forward
     eager = inkling.eager_attention_forward
     batches = trace_batches(runtime, trace)

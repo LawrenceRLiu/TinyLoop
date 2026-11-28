@@ -171,6 +171,7 @@ class LocalEngine(ChatEngine):
         self.runtime = Runtime(
             backend="transformers" if args.engine == "inkling" else "ggml",
             execution=args.execution,
+            attention=args.attention,
         )
 
     def events(self, payload):
@@ -387,7 +388,16 @@ def parse_args():
         choices=("eager", "async", "graphs", "async-graphs"),
         default="eager",
     )
+    parser.add_argument(
+        "--attention",
+        choices=("flash", "eager", "eager-fp16-mask"),
+        help="Self-attention implementation for the custom engine (default flash)",
+    )
     args = parser.parse_args()
+    if args.engine == "inkling" and args.attention is None:
+        args.attention = "flash"
+    if args.engine != "inkling" and args.attention is not None:
+        parser.error("--attention applies to the inkling engine")
     if args.engine != "inkling" and args.execution != "eager":
         parser.error("--execution applies to the inkling engine")
     if min(args.reps, args.max_tokens, args.timeout, args.loop_passes) <= 0 or (
@@ -429,8 +439,10 @@ def parse_args():
             from transformers import __version__
 
             args.engine_revision += " / transformers " + __version__
-            args.server_config = "Transformers eager Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8"
-            args.server_config += f", execution {args.execution}"
+            args.server_config = "Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8"
+            args.server_config += (
+                f", execution {args.execution}, attention {args.attention}"
+            )
     elif not args.server_config:
         parser.error("--server-config is required for external engines")
     if args.engine_revision is None:

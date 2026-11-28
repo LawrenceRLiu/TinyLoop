@@ -9,20 +9,21 @@ import numpy as np
 import torch
 
 from inference_engine.checkpoint import ROOT
-from inference_engine.runtime import EXECUTION_MODES, Runtime
+from inference_engine.runtime import ATTENTION_MODES, EXECUTION_MODES, Runtime
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("reference", type=Path)
     p.add_argument("--execution", choices=EXECUTION_MODES, default="eager")
+    p.add_argument("--attention", choices=ATTENTION_MODES, default="flash")
     args = p.parse_args()
     trace = json.loads(
         (
             ROOT / "experiment_results/profiling/arithmetic-forward-reference.json"
         ).read_text()
     )
-    runtime = Runtime(execution=args.execution)
+    runtime = Runtime(execution=args.execution, attention=args.attention)
     fwd = runtime.forward
     rows, decode_ms = [], []
     stream = torch.cuda.Stream()
@@ -47,6 +48,7 @@ def main():
     errors = np.abs(ref - rows)
     report = {
         "execution": args.execution,
+        "attention": args.attention,
         "positions": len(rows),
         "vocab": rows.shape[-1],
         "max_abs_logit_diff": float(errors.max()),

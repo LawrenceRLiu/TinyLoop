@@ -9,11 +9,27 @@ from transformers.utils.chat_template_utils import _compile_jinja_template
 
 from .checkpoint import CHECKPOINT, ROOT, verify
 
+ATTENTION_MODES = ("flash", "eager", "eager-fp16-mask")
 EXECUTION_MODES = ("eager", "async", "graphs", "async-graphs")
 
 
 class Runtime:
-    def __init__(self, *, backend="transformers", diagnostic=False, execution="eager"):
+    def __init__(
+        self,
+        *,
+        backend="transformers",
+        diagnostic=False,
+        execution="eager",
+        attention=None,
+    ):
+        if attention is not None and (
+            attention not in ATTENTION_MODES or backend != "transformers"
+        ):
+            raise ValueError(f"Unsupported attention {attention} for {backend}")
+        attention = attention or "flash"
+        self.prefill_chunk = (
+            64 if backend == "transformers" and attention == "flash" else 512
+        )
         if execution not in EXECUTION_MODES or (
             execution != "eager" and backend != "transformers"
         ):
@@ -29,7 +45,7 @@ class Runtime:
             from .transformers_forward import TransformersForward
 
             self.forward = TransformersForward(
-                module.Forward(str(CHECKPOINT), False, True), execution
+                module.Forward(str(CHECKPOINT), False, True), execution, attention
             )
         elif backend == "ggml":
             self.forward = module.Forward(str(CHECKPOINT), diagnostic)
@@ -76,7 +92,7 @@ class Runtime:
         start = 0
         for end in sorted(pos for pos in ends if pos > 0):
             while start < end:
-                stop = min(start + 512, end)
+                stop = min(start + self.prefill_chunk, end)
                 self.forward.decode(tokens[start:stop], stop == len(tokens))
                 start = stop
 

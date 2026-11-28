@@ -12,7 +12,7 @@ from time import perf_counter_ns
 import torch
 
 from inference_engine.checkpoint import ROOT
-from inference_engine.runtime import EXECUTION_MODES, Runtime
+from inference_engine.runtime import ATTENTION_MODES, EXECUTION_MODES, Runtime
 from inference_engine.transformers_forward import PackedExperts, PackedLinear
 
 
@@ -123,6 +123,7 @@ def main():
         help="Summarize the eight-step CUDA capture exported to SQLite",
     )
     parser.add_argument("--execution", choices=EXECUTION_MODES, default="eager")
+    parser.add_argument("--attention", choices=ATTENTION_MODES)
     args = parser.parse_args()
     if args.summarize_nsys:
         print(json.dumps(timeline(args.summarize_nsys, 8), indent=2))
@@ -133,7 +134,9 @@ def main():
             ROOT / "experiment_results/profiling/arithmetic-forward-reference.json"
         ).read_text()
     )
-    runtime = Runtime(backend=args.backend, execution=args.execution)
+    runtime = Runtime(
+        backend=args.backend, execution=args.execution, attention=args.attention
+    )
     fwd = runtime.forward
     timer = None
     wrapped = []
@@ -203,6 +206,7 @@ def main():
             {
                 "backend": args.backend,
                 "execution": args.execution,
+                "attention": args.attention or "flash",
                 "steps_per_rep": count,
                 "nsys": args.nsys,
                 "results": results,
