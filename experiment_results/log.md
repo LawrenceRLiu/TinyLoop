@@ -21,7 +21,7 @@ The fixed-loop loader requires at least two passes. Each extra pass adds 12 logi
 | 6 | CUDA out of memory reserving the compute buffer |
 | 7–41 | GGML allocation assertion while reserving the model graph |
 
-The full queue runs tuned at depth 3, stock at depth 3, then tuned at depths 2, 4, and 5. Depth overrides change the computation and may change accuracy and generation length. Compare speed and answer behavior within a depth when judging lossless optimizations.
+The benchmark queue runs tuned at depth 3, stock at depth 3, and a tuned two-pass ablation. The shipped checkpoint is designed for three passes. The startup probes above characterize runtime limits. They do not establish valid inference settings for this checkpoint. Four- and five-pass full runs were dropped. The two-pass run changes the computation and may change accuracy and generation length. Compare engines at three passes when judging lossless speedups.
 
 ## Placement fit and smoke summary
 
