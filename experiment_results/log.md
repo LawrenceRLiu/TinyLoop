@@ -533,3 +533,32 @@ The optimized trace was reanalyzed by finding the longest interval between succe
 The zero direct submissions for llama.cpp reflect whole-graph tracing. The kernels inside each replay still execute. In the custom engine each visit through the core returns to the Transformers loop for the next operation. ggml launches on a separate stream with CUDA event handoffs. Fixed-shape PyTorch graph modules still stage their inputs and clone outputs for repeated physical layers. The in-place KV write removed concatenation during decode, while full-attention buffers can grow and sliding-window views change offsets. A single capture of the existing forward would encounter synchronous CPU expert work and changing host-side cache metadata. A larger replay can target the GPU-resident interval once the planner uses persistent buffers, position updates and stream dependencies valid across replay. [Aligned timeline](profiling/optimized-forward/decode-timeline.png)
 
 The updated GPU suite passed all 15 tests. The default preserved all 49 tested full-vocabulary logit rows bit for bit against the custom Torch control. The benchmark parser resolved the full native preset by default and retained explicit eager and attention-only ablation settings.
+
+## One CUDA graph for the first GPU loop pass
+
+Source `61a2a13`. Both custom modes used the pinned GGUF, the same expert placement, Flash Attention, fused short convolution and RMSNorm, and native GPU experts. Each of three windows prefills the 183-token AIME 2026 problem 1 prompt, discards 16 forced decode steps, and times eight more one-token forwards. The tuned llama.cpp result comes from the previous experiment with the same input, continuation and placement.
+
+| Mode | Forward ms/token | Forwards/s | Routed CPU compute ms/token |
+| --- | ---: | ---: | ---: |
+| Default custom | 77.46 | 12.91 | 15.68 |
+| First-loop graph | 66.81 | 14.97 | 15.44 |
+| Tuned llama.cpp | 33.44 | 29.90 | 15.48 |
+
+`--graph-scope first-loop` captures layers 6–17 on their first visit. The graph uses the current device position to write FP16 keys and values and construct the padded Flash Attention mask. Fused convolutions update the request's existing FP32 histories. CUDA rejected the nested executable graph launch from ggml's normal BF16 sink projection. Capture now calls the same ggml BF16 matvec kernel directly and records CUDA event dependencies between the native and Torch streams. The regular Transformers schedule consumes the graph's layer outputs and handles the two message-conditioned passes. [CUDA cross-stream capture](https://docs.nvidia.com/cuda/archive/13.1.0/cuda-programming-guide/04-special-topics/cuda-graphs.html#cross-stream-dependencies-and-events)
+
+The graph replayed on all 24 measured forwards and reduced mean forward latency by 13.8%. It captures per request after two ordinary decode steps and returns to the regular path at query position 256. The forward containing capture took 84.58–91.85 ms and was in the discarded warm-up. These timings measure forward throughput on a short fixed continuation. The opt-in mode still requires a longer-context graph before it can cover most of a full AIME generation.
+
+The Nsight captures use the same eight measured tokens. The table describes the longest interval between consecutive CPU expert graph calls in each forward. It covers the GPU-resident loop passes and nearby host work. Whole-graph spans can include internal gaps.
+
+| Between the CPU expert sections | Default custom | First-loop graph | Tuned llama.cpp |
+| --- | ---: | ---: | ---: |
+| Traced span | 70.36 ms | 51.30 ms | 14.61 ms |
+| GPU activity union | 15.99 ms | 15.52 ms | 14.34 ms |
+| Direct kernel submissions | 2,246 | 1,554 | 0 |
+| CUDA graph submissions | 280 | 229 | 20 |
+| Async CUDA copy submissions | 844 | 691 | 4 |
+| Longest device graph span | 0.04 ms | 3.14 ms | 1.06 ms |
+
+The first custom pass now has a single 3.14 ms device graph span. Nsight records 692 fewer direct kernel submissions per token in the loop interval. The device activity union changed by 0.47 ms while the traced interval shrank by 19.06 ms. The timeline shows separated GPU submissions throughout the two later passes. llama.cpp submits its 20 graphs in succession and keeps the GPU active for almost the entire interval. [Timeline PNG](profiling/first-loop-graph/decode-timeline.png) · [Perfetto trace](profiling/first-loop-graph/decode-perfetto.json.gz) · [Per-repetition timings and trace statistics](profiling/first-loop-graph/stats.json)
+
+The first-loop graph preserved all full-vocabulary logits at 12 arithmetic positions, 37 AIME problem 5 positions, and eight forced positions around the 256-key transition. The test also matched bitwise hashes of each captured layer's FP16 keys/values, FP32 convolution history and KV length at all eight boundary positions. It verifies graph use at positions 253–255 and fallback at positions 256–258. The native CUDA smoke test passed.
