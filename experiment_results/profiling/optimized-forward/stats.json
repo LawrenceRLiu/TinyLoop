@@ -1,0 +1,783 @@
+{
+  "source_commit": "7c75042",
+  "llama_cpp_source_commit": "f5e6915c28f10330885fcb9243a93ae98d3115ab",
+  "checkpoint_sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
+  "protocol": "RTX 3080, same 183-token AIME question and fixed continuation. Three repeats each with 16 discarded decode steps and eight measured single-token forwards at batch size 1. Flash Attention and FP16 KV on both engines, three loop passes and identical expert placement. Timing, host scopes and Nsight traces ran separately. The per-forward trace contains one eight-step window per engine. Host, CPU graph, and GPU activity can overlap.",
+  "trace": "../aime1-decode-trace.json",
+  "timing_summary": {
+    "torch": {
+      "forward_ms": 98.84075470833334,
+      "forward_per_second": 10.117284140037928,
+      "cpu_expert_graph_ms": 15.602509249999978,
+      "cpu_other_graph_ms": 0.0,
+      "forward_ms_range": [
+        98.56500725,
+        99.0296255
+      ]
+    },
+    "packed": {
+      "forward_ms": 91.03860387499999,
+      "forward_per_second": 10.984351225036843,
+      "cpu_expert_graph_ms": 15.504119375000016,
+      "cpu_other_graph_ms": 0.0,
+      "forward_ms_range": [
+        89.68014575,
+        92.206405375
+      ]
+    },
+    "shared": {
+      "forward_ms": 88.48771854166667,
+      "forward_per_second": 11.301003308488792,
+      "cpu_expert_graph_ms": 15.643323291666661,
+      "cpu_other_graph_ms": 0.0,
+      "forward_ms_range": [
+        87.0594865,
+        90.418669875
+      ]
+    },
+    "attention": {
+      "forward_ms": 83.72984925,
+      "forward_per_second": 11.943172105973904,
+      "cpu_expert_graph_ms": 15.60231270833332,
+      "cpu_other_graph_ms": 0.0,
+      "forward_ms_range": [
+        82.621769,
+        85.577324625
+      ]
+    },
+    "native-moe": {
+      "forward_ms": 77.43116175,
+      "forward_per_second": 12.914697098678104,
+      "cpu_expert_graph_ms": 15.55681979166665,
+      "cpu_other_graph_ms": 0.0,
+      "forward_ms_range": [
+        77.10072675,
+        77.729106
+      ]
+    },
+    "llama": {
+      "forward_ms": 33.444218291666665,
+      "forward_per_second": 29.90053441461872,
+      "cpu_expert_graph_ms": 15.48068116666668,
+      "cpu_other_graph_ms": 0.0020200416666666713,
+      "forward_ms_range": [
+        33.21523825,
+        33.737586625
+      ]
+    }
+  },
+  "instrumented_host_components_ms": {
+    "rms_norm": 2.6235899583333335,
+    "embedding_and_output": 0.2544961666666667,
+    "short_convolutions": 7.682486291666667,
+    "kv_update": 1.41420125,
+    "attention_other": 30.4942295,
+    "residual_and_message_mixing": 7.3202315,
+    "router": 1.8701051666666666,
+    "cpu_experts": 18.763158416666666,
+    "moe_other": 0.7773856666666666,
+    "decoder_layer_other": 5.034958041666667,
+    "cuda_experts": 2.5328969166666666,
+    "device_synchronize": 0.61393275,
+    "outside_scopes": 1.7093972083333333
+  },
+  "traced_forward_means": {
+    "Custom engine": {
+      "Any GPU activity": 19.375292875,
+      "forward_ms": 110.4019585,
+      "CPU expert graphs": 16.032452,
+      "GPU copies and memset": 1.336796125,
+      "Host model regions": 110.145668,
+      "Host CUDA synchronization": 0.79683,
+      "GPU kernels and graphs": 18.03849675,
+      "Host CUDA API": 25.786345,
+      "direct_launch_calls_per_token": 2852.0,
+      "graph_replays_per_token": 329.0,
+      "async_copies_per_token": 1037.0
+    },
+    "Tuned llama.cpp": {
+      "Any GPU activity": 17.501511375,
+      "forward_ms": 34.61406375,
+      "CPU expert graphs": 15.688671875,
+      "GPU copies and memset": 0.130688875,
+      "Host CUDA synchronization": 16.379742125,
+      "Other ggml CPU graphs": 0.00344,
+      "GPU kernels and graphs": 17.3708225,
+      "Host CUDA API": 2.143113,
+      "direct_launch_calls_per_token": 0,
+      "graph_replays_per_token": 32.0,
+      "async_copies_per_token": 57.0
+    }
+  },
+  "untraced_raw": {
+    "torch": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "decode_path": "torch",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "experts",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 98.56500725,
+              "prefill_ms": 2677.064424,
+              "cpu_expert_split_ms_per_token": 15.641203999999988,
+              "cpu_expert_split_prefill_ms": 1060.564358,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 99.0296255,
+              "prefill_ms": 2492.032691,
+              "cpu_expert_split_ms_per_token": 15.61242500000003,
+              "cpu_expert_split_prefill_ms": 1056.207331,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 98.927631375,
+              "prefill_ms": 2469.423877,
+              "cpu_expert_split_ms_per_token": 15.553898749999917,
+              "cpu_expert_split_prefill_ms": 1046.49507,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 98.84075470833334
+        }
+      ]
+    },
+    "packed": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "decode_path": "packed",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "experts",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 91.2292605,
+              "prefill_ms": 2655.840404,
+              "cpu_expert_split_ms_per_token": 15.414947499999982,
+              "cpu_expert_split_prefill_ms": 1060.879674,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 92.206405375,
+              "prefill_ms": 2412.473825,
+              "cpu_expert_split_ms_per_token": 15.481585375000009,
+              "cpu_expert_split_prefill_ms": 1037.010917,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 89.68014575,
+              "prefill_ms": 2418.508827,
+              "cpu_expert_split_ms_per_token": 15.615825250000057,
+              "cpu_expert_split_prefill_ms": 1052.4536749999997,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 91.03860387499999
+        }
+      ]
+    },
+    "shared": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "decode_path": "shared",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "experts",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 87.0594865,
+              "prefill_ms": 2604.241194,
+              "cpu_expert_split_ms_per_token": 15.617712250000011,
+              "cpu_expert_split_prefill_ms": 1060.383183,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 90.418669875,
+              "prefill_ms": 2362.951754,
+              "cpu_expert_split_ms_per_token": 15.699910999999986,
+              "cpu_expert_split_prefill_ms": 1050.663348,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 87.98499925,
+              "prefill_ms": 2371.958219,
+              "cpu_expert_split_ms_per_token": 15.612346624999986,
+              "cpu_expert_split_prefill_ms": 1055.0599060000004,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 88.48771854166667
+        }
+      ]
+    },
+    "attention": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "decode_path": "attention",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "experts",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 82.621769,
+              "prefill_ms": 2667.385658,
+              "cpu_expert_split_ms_per_token": 15.625955500000003,
+              "cpu_expert_split_prefill_ms": 1062.364097,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 82.990454125,
+              "prefill_ms": 2404.144842,
+              "cpu_expert_split_ms_per_token": 15.576251124999999,
+              "cpu_expert_split_prefill_ms": 1056.6483030000002,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 85.577324625,
+              "prefill_ms": 2391.648744,
+              "cpu_expert_split_ms_per_token": 15.604731499999957,
+              "cpu_expert_split_prefill_ms": 1040.550287,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 83.72984925
+        }
+      ]
+    },
+    "native-moe": {
+      "backend": "transformers",
+      "execution": "async-graphs",
+      "decode_path": "native-moe",
+      "attention": "flash",
+      "short_conv": "fused",
+      "rms_norm": "fused",
+      "graph_scope": "experts",
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 64,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 77.10072675,
+              "prefill_ms": 2626.82659,
+              "cpu_expert_split_ms_per_token": 15.54866262500002,
+              "cpu_expert_split_prefill_ms": 1055.711443,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 77.4636525,
+              "prefill_ms": 2328.889152,
+              "cpu_expert_split_ms_per_token": 15.542338374999986,
+              "cpu_expert_split_prefill_ms": 1045.589755,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            },
+            {
+              "wall_ms_per_token": 77.729106,
+              "prefill_ms": 2362.085639,
+              "cpu_expert_split_ms_per_token": 15.579458374999945,
+              "cpu_expert_split_prefill_ms": 1068.268948,
+              "cpu_other_split_ms_per_token": 0.0,
+              "cpu_other_split_prefill_ms": 0.0
+            }
+          ],
+          "mean_ms_per_token": 77.43116175
+        }
+      ]
+    },
+    "llama": {
+      "backend": "ggml",
+      "execution": "eager",
+      "decode_path": "torch",
+      "attention": "flash",
+      "short_conv": null,
+      "rms_norm": null,
+      "graph_scope": null,
+      "steps_per_rep": 8,
+      "discarded_prefix_decode_steps_per_rep": 16,
+      "prefill_tokens": 183,
+      "max_prefill_chunk": 512,
+      "trace": "aime1-decode-trace.json",
+      "nsys": false,
+      "results": [
+        {
+          "time_projections": false,
+          "reps": [
+            {
+              "wall_ms_per_token": 33.37983,
+              "prefill_ms": 1670.851439,
+              "cpu_expert_split_ms_per_token": 15.519991625000017,
+              "cpu_expert_split_prefill_ms": 1087.666271,
+              "cpu_other_split_ms_per_token": 0.0020949999999999996,
+              "cpu_other_split_prefill_ms": 0.138092
+            },
+            {
+              "wall_ms_per_token": 33.737586625,
+              "prefill_ms": 1457.673717,
+              "cpu_expert_split_ms_per_token": 15.491319499999975,
+              "cpu_expert_split_prefill_ms": 1083.535623,
+              "cpu_other_split_ms_per_token": 0.0019750000000000045,
+              "cpu_other_split_prefill_ms": 0.12816399999999997
+            },
+            {
+              "wall_ms_per_token": 33.21523825,
+              "prefill_ms": 1458.246469,
+              "cpu_expert_split_ms_per_token": 15.430732375000048,
+              "cpu_expert_split_prefill_ms": 1079.112665,
+              "cpu_other_split_ms_per_token": 0.0019901250000000092,
+              "cpu_other_split_prefill_ms": 0.12062799999999996
+            }
+          ],
+          "mean_ms_per_token": 33.444218291666665
+        }
+      ]
+    }
+  },
+  "host_timer_raw": {
+    "backend": "transformers",
+    "execution": "async-graphs",
+    "decode_path": "native-moe",
+    "attention": "flash",
+    "short_conv": "fused",
+    "rms_norm": "fused",
+    "graph_scope": "experts",
+    "steps_per_rep": 8,
+    "discarded_prefix_decode_steps_per_rep": 16,
+    "prefill_tokens": 183,
+    "max_prefill_chunk": 64,
+    "trace": "aime1-decode-trace.json",
+    "nsys": false,
+    "results": [
+      {
+        "time_projections": false,
+        "reps": [
+          {
+            "wall_ms_per_token": 80.998261875,
+            "prefill_ms": 2648.8793,
+            "components": {
+              "exclusive_ms_per_token": {
+                "rms_norm": 2.612482875,
+                "embedding_and_output": 0.25824675,
+                "short_convolutions": 7.677785875,
+                "kv_update": 1.421842875,
+                "attention_other": 30.484163625,
+                "residual_and_message_mixing": 7.297238125,
+                "router": 1.859989,
+                "cpu_experts": 18.700911375,
+                "moe_other": 0.772404125,
+                "decoder_layer_other": 5.036230125,
+                "cuda_experts": 2.532289375,
+                "device_synchronize": 0.6212455,
+                "outside_scopes": 1.72343225
+              },
+              "calls_per_token": {
+                "rms_norm": 154.0,
+                "embedding_and_output": 2.0,
+                "short_convolutions": 192.0,
+                "kv_update": 48.0,
+                "attention_other": 48.0,
+                "residual_and_message_mixing": 216.0,
+                "router": 48.0,
+                "cpu_experts": 12.0,
+                "moe_other": 48.0,
+                "decoder_layer_other": 48.0,
+                "cuda_experts": 36.0,
+                "device_synchronize": 1.0
+              }
+            },
+            "cpu_expert_split_ms_per_token": 15.537652124999994,
+            "cpu_expert_split_prefill_ms": 1049.725949,
+            "cpu_other_split_ms_per_token": 0.0,
+            "cpu_other_split_prefill_ms": 0.0
+          },
+          {
+            "wall_ms_per_token": 80.405363,
+            "prefill_ms": 2349.321198,
+            "components": {
+              "exclusive_ms_per_token": {
+                "rms_norm": 2.607193875,
+                "embedding_and_output": 0.25180725,
+                "short_convolutions": 7.60225275,
+                "kv_update": 1.394676625,
+                "attention_other": 30.154935875,
+                "residual_and_message_mixing": 7.25653525,
+                "router": 1.85584225,
+                "cpu_experts": 18.71743475,
+                "moe_other": 0.77254,
+                "decoder_layer_other": 4.982392375,
+                "cuda_experts": 2.514736375,
+                "device_synchronize": 0.612628,
+                "outside_scopes": 1.682387625
+              },
+              "calls_per_token": {
+                "rms_norm": 154.0,
+                "embedding_and_output": 2.0,
+                "short_convolutions": 192.0,
+                "kv_update": 48.0,
+                "attention_other": 48.0,
+                "residual_and_message_mixing": 216.0,
+                "router": 48.0,
+                "cpu_experts": 12.0,
+                "moe_other": 48.0,
+                "decoder_layer_other": 48.0,
+                "cuda_experts": 36.0,
+                "device_synchronize": 1.0
+              }
+            },
+            "cpu_expert_split_ms_per_token": 15.471969874999957,
+            "cpu_expert_split_prefill_ms": 1039.8256090000002,
+            "cpu_other_split_ms_per_token": 0.0,
+            "cpu_other_split_prefill_ms": 0.0
+          },
+          {
+            "wall_ms_per_token": 81.869581625,
+            "prefill_ms": 2358.069199,
+            "components": {
+              "exclusive_ms_per_token": {
+                "rms_norm": 2.651093125,
+                "embedding_and_output": 0.2534345,
+                "short_convolutions": 7.76742025,
+                "kv_update": 1.42608425,
+                "attention_other": 30.843589,
+                "residual_and_message_mixing": 7.406921125,
+                "router": 1.89448425,
+                "cpu_experts": 18.871129125,
+                "moe_other": 0.787212875,
+                "decoder_layer_other": 5.086251625,
+                "cuda_experts": 2.551665,
+                "device_synchronize": 0.60792475,
+                "outside_scopes": 1.72237175
+              },
+              "calls_per_token": {
+                "rms_norm": 154.0,
+                "embedding_and_output": 2.0,
+                "short_convolutions": 192.0,
+                "kv_update": 48.0,
+                "attention_other": 48.0,
+                "residual_and_message_mixing": 216.0,
+                "router": 48.0,
+                "cpu_experts": 12.0,
+                "moe_other": 48.0,
+                "decoder_layer_other": 48.0,
+                "cuda_experts": 36.0,
+                "device_synchronize": 1.0
+              }
+            },
+            "cpu_expert_split_ms_per_token": 15.563154749999967,
+            "cpu_expert_split_prefill_ms": 1049.139443,
+            "cpu_other_split_ms_per_token": 0.0,
+            "cpu_other_split_prefill_ms": 0.0
+          }
+        ],
+        "mean_ms_per_token": 81.09106883333332
+      }
+    ]
+  },
+  "nsight_summary": {
+    "custom": {
+      "steps": 8,
+      "device_copy_activity": {
+        "Device-to-Device": {
+          "calls_per_token": 986.0,
+          "bytes_per_token": 9954560.0,
+          "ms_per_token": 1.282242875
+        },
+        "Device-to-Host": {
+          "calls_per_token": 37.0,
+          "bytes_per_token": 111752.0,
+          "ms_per_token": 0.041693
+        },
+        "Host-to-Device": {
+          "calls_per_token": 14.0,
+          "bytes_per_token": 119816.0,
+          "ms_per_token": 0.01204825
+        }
+      },
+      "first_to_last_gpu_activity_ms_per_token": 110.37448925,
+      "gpu_active_ms_per_token": 19.375292875,
+      "gpu_active_fraction_of_span": 0.17554140460042944,
+      "kernel_launches_per_token": 2852.0,
+      "kernel": {
+        "mul_mat_vec_q": {
+          "calls_per_token": 224.0,
+          "ms_per_token": 4.95508975
+        },
+        "vectorized_elementwise_kernel": {
+          "calls_per_token": 1161.0,
+          "ms_per_token": 1.699205125
+        },
+        "reduce_kernel": {
+          "calls_per_token": 208.0,
+          "ms_per_token": 0.647824625
+        },
+        "rms_norm_kernel": {
+          "calls_per_token": 154.0,
+          "ms_per_token": 0.56686175
+        },
+        "elementwise_kernel": {
+          "calls_per_token": 280.0,
+          "ms_per_token": 0.532397375
+        },
+        "quantize_q8_1": {
+          "calls_per_token": 224.0,
+          "ms_per_token": 0.407659625
+        },
+        "flash_attn_ext_vec": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.315594625
+        },
+        "short_conv4_kernel": {
+          "calls_per_token": 176.0,
+          "ms_per_token": 0.31547075
+        },
+        "ampere_sgemm_128x32_nn": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.186282375
+        },
+        "prepare_mask": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.0975885
+        },
+        "flash_attn_combine_results": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.097428625
+        },
+        "unrolled_elementwise_kernel": {
+          "calls_per_token": 52.0,
+          "ms_per_token": 0.09738525
+        },
+        "activate_experts": {
+          "calls_per_token": 36.0,
+          "ms_per_token": 0.087157125
+        },
+        "combine_experts": {
+          "calls_per_token": 36.0,
+          "ms_per_token": 0.086141125
+        },
+        "write_kv": {
+          "calls_per_token": 48.0,
+          "ms_per_token": 0.067396875
+        },
+        "index_elementwise_kernel": {
+          "calls_per_token": 16.0,
+          "ms_per_token": 0.04135225
+        },
+        "CatArrayBatchedCopy_alignedK_contig": {
+          "calls_per_token": 16.0,
+          "ms_per_token": 0.03922475
+        },
+        "CatArrayBatchedCopy_vectorized": {
+          "calls_per_token": 16.0,
+          "ms_per_token": 0.038740375
+        },
+        "elementwise_kernel_with_index": {
+          "calls_per_token": 13.0,
+          "ms_per_token": 0.014916125
+        }
+      },
+      "runtime": {
+        "cudaLaunchKernel_v7000": {
+          "calls_per_token": 2852.0,
+          "ms_per_token": 13.57176775
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls_per_token": 1037.0,
+          "ms_per_token": 6.583550125
+        },
+        "cudaGraphLaunch_v10000": {
+          "calls_per_token": 329.0,
+          "ms_per_token": 3.644271
+        },
+        "cudaEventRecord_v3020": {
+          "calls_per_token": 739.0,
+          "ms_per_token": 0.814693375
+        },
+        "cudaStreamWaitEvent_v3020": {
+          "calls_per_token": 739.0,
+          "ms_per_token": 0.69706675
+        },
+        "cudaDeviceSynchronize_v3020": {
+          "calls_per_token": 1.0,
+          "ms_per_token": 0.5726015
+        },
+        "cuKernelGetName": {
+          "calls_per_token": 2852.0,
+          "ms_per_token": 0.429438
+        },
+        "cudaStreamSynchronize_v3020": {
+          "calls_per_token": 51.0,
+          "ms_per_token": 0.2242285
+        },
+        "cudaStreamIsCapturing_v10000": {
+          "calls_per_token": 51.0,
+          "ms_per_token": 0.032895125
+        },
+        "cudaMemsetAsync_v3020": {
+          "calls_per_token": 2.0,
+          "ms_per_token": 0.012662875
+        },
+        "cuProfilerStart": {
+          "calls_per_token": 0.125,
+          "ms_per_token": 0.000453375
+        }
+      },
+      "launches_by_scope": {
+        "outside_scopes": {
+          "cudaMemcpyAsync_v3020": 1.0,
+          "cudaLaunchKernel_v7000": 3.0
+        },
+        "embed_tokens": {
+          "cudaMemcpyAsync_v3020": 2.0
+        },
+        "rms_norm": {
+          "cudaLaunchKernel_v7000": 154.0
+        },
+        "model_setup_and_loop_bookkeeping": {
+          "cudaLaunchKernel_v7000": 43.0
+        },
+        "attention_other": {
+          "cudaLaunchKernel_v7000": 1920.0,
+          "cudaMemcpyAsync_v3020": 96.0,
+          "cudaGraphLaunch_v10000": 48.0
+        },
+        "static_short_convolution": {
+          "cudaLaunchKernel_v7000": 176.0
+        },
+        "kv_update": {
+          "cudaLaunchKernel_v7000": 48.0
+        },
+        "decoder_layer_other": {
+          "cudaLaunchKernel_v7000": 96.0
+        },
+        "residual_and_message_mixing": {
+          "cudaMemcpyAsync_v3020": 664.0,
+          "cudaGraphLaunch_v10000": 216.0
+        },
+        "router": {
+          "cudaMemcpyAsync_v3020": 192.0,
+          "cudaGraphLaunch_v10000": 48.0
+        },
+        "cpu_experts": {
+          "cudaMemcpyAsync_v3020": 48.0
+        },
+        "dynamic_short_convolution": {
+          "cudaMemcpyAsync_v3020": 32.0,
+          "cudaGraphLaunch_v10000": 16.0,
+          "cudaLaunchKernel_v7000": 160.0
+        },
+        "cuda_experts": {
+          "cudaLaunchKernel_v7000": 252.0
+        },
+        "lm_head": {
+          "cudaMemcpyAsync_v3020": 2.0,
+          "cudaGraphLaunch_v10000": 1.0
+        }
+      }
+    },
+    "llama": {
+      "steps": 8,
+      "device_copy_activity": {
+        "Device-to-Host": {
+          "calls_per_token": 25.0,
+          "bytes_per_token": 911208.0,
+          "ms_per_token": 0.0577885
+        },
+        "Host-to-Device": {
+          "calls_per_token": 32.0,
+          "bytes_per_token": 901164.0,
+          "ms_per_token": 0.072900375
+        }
+      },
+      "first_to_last_gpu_activity_ms_per_token": 34.603632375,
+      "gpu_active_ms_per_token": 17.501511375,
+      "gpu_active_fraction_of_span": 0.5057709313674328,
+      "kernel_launches_per_token": null,
+      "kernel": {},
+      "runtime": {
+        "cudaStreamSynchronize_v3020": {
+          "calls_per_token": 134.0,
+          "ms_per_token": 16.379742125
+        },
+        "cudaGraphLaunch_v10000": {
+          "calls_per_token": 32.0,
+          "ms_per_token": 1.93037725
+        },
+        "cudaMemcpyAsync_v3020": {
+          "calls_per_token": 57.0,
+          "ms_per_token": 0.21273575
+        },
+        "cuProfilerStart": {
+          "calls_per_token": 0.125,
+          "ms_per_token": 0.000428375
+        }
+      },
+      "launches_by_scope": {
+        "outside_scopes": {
+          "cudaMemcpyAsync_v3020": 57.0,
+          "cudaGraphLaunch_v10000": 32.0
+        }
+      }
+    }
+  },
+  "gpu_parity": ".............x                                                           [100%]\n13 passed, 1 xfailed in 303.73s (0:05:03)"
+}

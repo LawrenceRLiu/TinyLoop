@@ -483,3 +483,35 @@ At `fa8d889`, the pinned GGUF stores Q, K, V, learned relative-bias input projec
 All 12 GPU-resident expert layers have NVFP4 gate/up and down weights with separate FP32 per-expert scales. The file has 20 NVFP4 expert layers overall and four CPU-placed layers with Q5_K gate/up and Q8_0 down. Gate/up already shares one packed routed projection and down uses another. The saved llama.cpp node trace has 576 NVFP4 matvec kernel activities and 384 top-k routing kernels over eight steps, or 72 matvecs and 48 routers per token. The custom path uses the same ggml packed backend for both expert projections and brackets them with separate Torch graphs for softcapped SwiGLU and output reduction.
 
 The current vLLM and SGLang Inkling2 implementations merge compatible attention projections into a wider projection and use model-specific CUDA paths for quantized MoE. The upstream implementations are references for layout and staging. The pinned GGUF holds a mixture of exact formats, and this comparison holds activation precision and the SiTU and routing math fixed. [vLLM packed attention](https://raw.githubusercontent.com/vllm-project/vllm/main/vllm/models/inkling2/nvidia/attention.py) · [vLLM MoE](https://raw.githubusercontent.com/vllm-project/vllm/main/vllm/models/inkling2/nvidia/moe.py) · [SGLang packed attention](https://raw.githubusercontent.com/sgl-project/sglang/main/python/sglang/srt/models/inkling_common/inkling2_attn.py) · [SGLang MoE](https://raw.githubusercontent.com/sgl-project/sglang/main/python/sglang/srt/models/inkling_common/inkling2_moe.py)
+
+## Packed projections, fixed FP16 KV and native GPU experts
+
+Source `7c75042`. The same pinned Q4 checkpoint and tuned expert placement were used throughout. Each run prefills the 183-token AIME question 1, consumes 16 discarded continuation tokens and times eight one-token forwards. The table averages three windows per mode. Flash Attention, fused static short convolutions and fused RMSNorm are enabled throughout on the custom engine. The `torch` control also uses the previous expert CUDA graphs. The optimized paths are cumulative ablations of that control.
+
+| Path | Forward ms/token | Forward steps/s |
+| --- | ---: | ---: |
+| Previous custom engine | 98.84 | 10.12 |
+| Pack Q8_0 attention projections | 91.04 | 10.98 |
+| Share Torch buffers with Q8_0 matvecs | 88.49 | 11.30 |
+| Fixed FP16 KV and fused attention preparation | 83.73 | 11.94 |
+| Native GPU experts | 77.43 | 12.91 |
+| Tuned llama.cpp | 33.44 | 29.90 |
+
+Packing puts Q, relative bias and output-gate rows together in all 48 visits and adds K/V in the 20 visits with one common input. The grouped weights are loaded from unchanged GGUF rows into one device allocation per physical layer, with views for the original projections. The original rows stay mmap-backed on the host. The shared Q8_0 path binds device tensors to ggml descriptors and orders their use via stream events. The attention stage writes and casts K/V in place, presents a chronological sliding-window view and prepares the padded mask and sink subtraction in one kernel. Full-attention buffers grow between capacities. Clipping continues through the existing Torch path. The GPU MoE stage keeps the two ggml NVFP4 matvecs, fuses SiTU and per-expert gate/up scaling, and combines down scales and routing weights with the existing ordered sum. Synchronization between the Torch and ggml streams still orders these operations.
+
+Use `--execution async-graphs --short-conv fused --rms-norm fused --graph-scope experts --decode-path native-moe` for the optimized engine. This experiment measures one-token forward throughput with warmed state.
+
+| Time per measured forward | Optimized custom | Tuned llama.cpp |
+| --- | ---: | ---: |
+| Forward wall, without Nsight | 77.43 ms | 33.44 ms |
+| Routed CPU graph compute, without Nsight | 15.56 ms | 15.48 ms |
+| Forward wall, with Nsight | 110.40 ms | 34.61 ms |
+| Host CUDA API calls excluding explicit synchronization, with Nsight | 25.79 ms | 2.14 ms |
+| Host explicit CUDA synchronization, with Nsight | 0.80 ms | 16.38 ms |
+| GPU kernels, graph spans and copies, union with Nsight | 19.38 ms | 17.50 ms |
+
+Nsight records whole graph intervals, which can contain internal gaps. Host synchronization can overlap GPU activity. These are views of the same timeline and cannot be added to reconstruct wall time. The custom trace recorded 2,852 direct launches, 329 graph replays and 1,037 async copies per token, down from 3,148, 761 and 2,129 in the previous trace. Tuned llama.cpp recorded 32 graph replays and 57 async copy calls outside graphs. The custom CPU component profile places 30.49 ms inside the attention body excluding KV writes and separately timed convolutions. CPU expert calls took 18.76 ms including transfers and surrounding work, short convolutions 7.68 ms, residual and message mixing 7.32 ms, and GPU expert calls 2.53 ms. The remaining wall gap is 43.99 ms per forward. The comparable CPU expert compute and GPU activity durations and the scattered submission timeline point to host orchestration and between-stage dependencies.
+
+The trace uses Nsight CUDA and NVTX capture, whole-graph tracing, `--nsys --forward-ranges` on both engines, and `--launch-scopes` on custom. The probe enables NVTX with `INKLING_TRACE_CPU_SPLITS=1`. The PNG shows the fifth matched forward. The Perfetto export contains all eight paired forwards, with starts aligned pairwise and all intra-forward durations preserved. [Timeline PNG](profiling/optimized-forward/decode-timeline.png) · [Perfetto trace](profiling/optimized-forward/decode-perfetto.json.gz) · [Timing and profiling details](profiling/optimized-forward/stats.json)
+
+The complete GPU parity suite reported 13 passes and the existing expected failure for the llama.cpp near-tie at AIME token 37. The optimized custom path was bitwise identical to its custom control on all logits and greedy IDs at 12 arithmetic and 37 AIME positions. The standalone KV regression covered prefill, allocation growth, the 1,024-token sliding-window boundary and a return to multi-token updates. The CUDA smoke test passed.

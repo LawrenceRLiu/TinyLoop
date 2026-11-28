@@ -1,0 +1,166 @@
+{
+  "Custom engine": [
+    {
+      "forward_ms": 110.82401,
+      "Host model regions": 110.380218,
+      "CPU expert graphs": 16.189597,
+      "Host CUDA API": 25.756473,
+      "Host CUDA synchronization": 0.853077,
+      "GPU kernels and graphs": 18.040681,
+      "Any GPU activity": 19.391606,
+      "GPU copies and memset": 1.350925
+    },
+    {
+      "forward_ms": 110.427999,
+      "Host model regions": 110.188345,
+      "CPU expert graphs": 16.151785,
+      "Host CUDA API": 25.652422,
+      "Host CUDA synchronization": 0.927331,
+      "GPU kernels and graphs": 18.05094,
+      "Any GPU activity": 19.386663,
+      "GPU copies and memset": 1.335723
+    },
+    {
+      "forward_ms": 111.353935,
+      "Host model regions": 111.122276,
+      "CPU expert graphs": 16.107633,
+      "Host CUDA API": 26.072708,
+      "Host CUDA synchronization": 1.043489,
+      "GPU kernels and graphs": 18.04205,
+      "Any GPU activity": 19.378191,
+      "GPU copies and memset": 1.336141
+    },
+    {
+      "forward_ms": 109.722061,
+      "Host model regions": 109.499119,
+      "CPU expert graphs": 15.874694,
+      "Host CUDA API": 25.64979,
+      "Host CUDA synchronization": 0.767684,
+      "GPU kernels and graphs": 18.047481,
+      "Any GPU activity": 19.390916,
+      "GPU copies and memset": 1.343435
+    },
+    {
+      "forward_ms": 109.29968,
+      "Host model regions": 109.07327,
+      "CPU expert graphs": 15.756522,
+      "Host CUDA API": 25.494437,
+      "Host CUDA synchronization": 0.767045,
+      "GPU kernels and graphs": 18.019183,
+      "Any GPU activity": 19.350583,
+      "GPU copies and memset": 1.3314
+    },
+    {
+      "forward_ms": 108.531804,
+      "Host model regions": 108.301179,
+      "CPU expert graphs": 15.639918,
+      "Host CUDA API": 25.275936,
+      "Host CUDA synchronization": 0.668827,
+      "GPU kernels and graphs": 18.048349,
+      "Any GPU activity": 19.38062,
+      "GPU copies and memset": 1.332271
+    },
+    {
+      "forward_ms": 113.449146,
+      "Host model regions": 113.226966,
+      "CPU expert graphs": 16.707801,
+      "Host CUDA API": 26.638495,
+      "Host CUDA synchronization": 0.675304,
+      "GPU kernels and graphs": 18.024206,
+      "Any GPU activity": 19.36262,
+      "GPU copies and memset": 1.338414
+    },
+    {
+      "forward_ms": 109.607033,
+      "Host model regions": 109.373971,
+      "CPU expert graphs": 15.831666,
+      "Host CUDA API": 25.750499,
+      "Host CUDA synchronization": 0.671883,
+      "GPU kernels and graphs": 18.035084,
+      "Any GPU activity": 19.361144,
+      "GPU copies and memset": 1.32606
+    }
+  ],
+  "Tuned llama.cpp": [
+    {
+      "forward_ms": 35.675373,
+      "Other ggml CPU graphs": 0.007654,
+      "CPU expert graphs": 16.493922,
+      "Host CUDA synchronization": 16.433033,
+      "Host CUDA API": 2.278071,
+      "GPU kernels and graphs": 17.007768,
+      "Any GPU activity": 17.146937,
+      "GPU copies and memset": 0.139169
+    },
+    {
+      "forward_ms": 34.364748,
+      "Other ggml CPU graphs": 0.003146,
+      "CPU expert graphs": 15.602665,
+      "Host CUDA synchronization": 16.136608,
+      "Host CUDA API": 2.221803,
+      "GPU kernels and graphs": 17.343738,
+      "Any GPU activity": 17.472507,
+      "GPU copies and memset": 0.128769
+    },
+    {
+      "forward_ms": 34.149962,
+      "Other ggml CPU graphs": 0.002565,
+      "CPU expert graphs": 15.512396,
+      "Host CUDA synchronization": 16.135492,
+      "Host CUDA API": 2.120273,
+      "GPU kernels and graphs": 17.275802,
+      "Any GPU activity": 17.404636,
+      "GPU copies and memset": 0.128834
+    },
+    {
+      "forward_ms": 34.612439,
+      "Other ggml CPU graphs": 0.003016,
+      "CPU expert graphs": 15.481654,
+      "Host CUDA synchronization": 16.668038,
+      "Host CUDA API": 2.091533,
+      "GPU kernels and graphs": 17.605629,
+      "Any GPU activity": 17.735933,
+      "GPU copies and memset": 0.130304
+    },
+    {
+      "forward_ms": 33.931537,
+      "Other ggml CPU graphs": 0.003085,
+      "CPU expert graphs": 15.371376,
+      "Host CUDA synchronization": 16.079931,
+      "Host CUDA API": 2.087539,
+      "GPU kernels and graphs": 17.235352,
+      "Any GPU activity": 17.364601,
+      "GPU copies and memset": 0.129249
+    },
+    {
+      "forward_ms": 34.56105,
+      "Other ggml CPU graphs": 0.002594,
+      "CPU expert graphs": 15.826842,
+      "Host CUDA synchronization": 16.136765,
+      "Host CUDA API": 2.166984,
+      "GPU kernels and graphs": 17.254648,
+      "Any GPU activity": 17.383544,
+      "GPU copies and memset": 0.128896
+    },
+    {
+      "forward_ms": 35.252752,
+      "Other ggml CPU graphs": 0.002785,
+      "CPU expert graphs": 15.684028,
+      "Host CUDA synchronization": 17.112758,
+      "Host CUDA API": 2.087507,
+      "GPU kernels and graphs": 17.760798,
+      "Any GPU activity": 17.891582,
+      "GPU copies and memset": 0.130784
+    },
+    {
+      "forward_ms": 34.364649,
+      "Other ggml CPU graphs": 0.002675,
+      "CPU expert graphs": 15.536492,
+      "Host CUDA synchronization": 16.335312,
+      "Host CUDA API": 2.091194,
+      "GPU kernels and graphs": 17.482845,
+      "Any GPU activity": 17.612351,
+      "GPU copies and memset": 0.129506
+    }
+  ]
+}

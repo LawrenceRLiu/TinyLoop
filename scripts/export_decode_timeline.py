@@ -39,9 +39,10 @@ def read_capture(path):
             for s, e, label in regions
             if not label.startswith("inkling-forward:")
             for kind in [
-                "CPU expert graphs"
-                if label.startswith("ggml-cpu:")
-                else "Host model regions"
+                {
+                    "ggml-cpu:expert": "CPU expert graphs",
+                    "ggml-cpu:other": "Other ggml CPU graphs",
+                }.get(label, "Host model regions")
             ]
         ]
         for s, e, name, thread in db.execute("""
