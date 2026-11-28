@@ -1,5 +1,5 @@
 {
-  "source_commit": "1be1c989adbbec627fcc46a3a55697d8a2e939fd",
+  "source_commit": "de109bb0937618074d31135de751f9650611a714",
   "prior_experiment_commit": "f9bd1fa",
   "checkpoint_sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
   "protocol": "RTX 3080, batch size 1, one token per forward, three loop passes. Recorded AIME 2026 problem 1 trace, 16 discarded forced decode steps then eight measured steps in each of three requests. The long groups add repeated ordinary text tokens within the recorded prompt to reach 1273 prefill tokens. They cross position 1280 during warm-up and time query positions 1289\u20131296. The short run uses the native 183-token prompt. The prior short graph data is reused from the matched experiment at f9bd1fa.",
@@ -23,13 +23,13 @@
     },
     "long_graph": {
       "prefill_tokens": 1273,
-      "forward_ms_per_token": 38.83296225,
-      "forwards_per_second": 25.751319035673102,
-      "cpu_expert_graph_ms_per_token": 15.566151958333421,
+      "forward_ms_per_token": 38.346857125,
+      "forwards_per_second": 26.077756430997212,
+      "cpu_expert_graph_ms_per_token": 15.4969965000001,
       "last_capture_forward_ms_per_rep": [
-        123.26054,
-        122.014652,
-        119.676055
+        125.923832,
+        125.73051,
+        126.280459
       ]
     },
     "short_prior_graph": {
@@ -162,40 +162,40 @@
           "time_projections": false,
           "reps": [
             {
-              "wall_ms_per_token": 38.6978535,
-              "prefill_ms": 12210.25093,
+              "wall_ms_per_token": 38.082214875,
+              "prefill_ms": 12254.060502,
               "loop_replays": 8,
-              "loop_capture_forward_ms": 123.26054,
+              "loop_capture_forward_ms": 125.923832,
               "outer_attention_replays": 96,
-              "cpu_expert_split_ms_per_token": 15.68262075000007,
-              "cpu_expert_split_prefill_ms": 6118.495448,
+              "cpu_expert_split_ms_per_token": 15.465125875000012,
+              "cpu_expert_split_prefill_ms": 6110.395166,
               "cpu_other_split_ms_per_token": 0.0,
               "cpu_other_split_prefill_ms": 0.0
             },
             {
-              "wall_ms_per_token": 39.296194875,
-              "prefill_ms": 12474.724381,
+              "wall_ms_per_token": 38.595431125,
+              "prefill_ms": 12542.000024,
               "loop_replays": 8,
-              "loop_capture_forward_ms": 122.014652,
+              "loop_capture_forward_ms": 125.73051,
               "outer_attention_replays": 96,
-              "cpu_expert_split_ms_per_token": 15.66066812500003,
-              "cpu_expert_split_prefill_ms": 6117.635750999999,
+              "cpu_expert_split_ms_per_token": 15.599364124999965,
+              "cpu_expert_split_prefill_ms": 6120.061286000001,
               "cpu_other_split_ms_per_token": 0.0,
               "cpu_other_split_prefill_ms": 0.0
             },
             {
-              "wall_ms_per_token": 38.504838375,
-              "prefill_ms": 12426.446036,
+              "wall_ms_per_token": 38.362925375,
+              "prefill_ms": 12538.951633,
               "loop_replays": 8,
-              "loop_capture_forward_ms": 119.676055,
+              "loop_capture_forward_ms": 126.280459,
               "outer_attention_replays": 96,
-              "cpu_expert_split_ms_per_token": 15.355167000000165,
-              "cpu_expert_split_prefill_ms": 6087.462136,
+              "cpu_expert_split_ms_per_token": 15.426499500000318,
+              "cpu_expert_split_prefill_ms": 6125.079282999999,
               "cpu_other_split_ms_per_token": 0.0,
               "cpu_other_split_prefill_ms": 0.0
             }
           ],
-          "mean_ms_per_token": 38.83296225
+          "mean_ms_per_token": 38.346857125
         }
       ]
     },
@@ -293,7 +293,29 @@
         "sliding",
         "full"
       ]
+    },
+    "full_model_with_synthetic_kv_near_limit": {
+      "query_positions_inclusive": [
+        12283,
+        12287
+      ],
+      "bitwise_logits_and_all_48_cache_entries": true,
+      "loop_replays": [
+        0,
+        0,
+        1,
+        2,
+        3
+      ],
+      "outer_attention_replays": [
+        0,
+        0,
+        12,
+        24,
+        36
+      ]
     }
   },
-  "native_control_source_commit": "d1e383f5403fed5beea426843879d2d8f3a154f9"
+  "native_control_source_commit": "d1e383f5403fed5beea426843879d2d8f3a154f9",
+  "short_graph_source_commit": "1be1c989adbbec627fcc46a3a55697d8a2e939fd"
 }
