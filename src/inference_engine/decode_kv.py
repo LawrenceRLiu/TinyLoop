@@ -146,6 +146,11 @@ class DecodeKV(HalfKV):
         window = layer.sliding_window if layer.is_sliding else 0
         slot = self.slots.get(layer_idx)
         if slot is None or (not window and padded_keys(seen + 1) > slot.keys.shape[-2]):
+            if not window:
+                # The layer's current views retain the old KV while growing.
+                # Drop the slot so the old keys can be freed before growing values.
+                self.slots.pop(layer_idx, None)
+                slot = None
             capacity = (
                 2 * window
                 if window
@@ -157,9 +162,12 @@ class DecodeKV(HalfKV):
             keys = key_states.new_zeros(
                 (batch, heads, capacity, width), dtype=torch.float16
             )
-            values = torch.zeros_like(keys)
             if seen:
                 seed_ring(keys, layer.keys, seen, window)
+                if not window:
+                    layer.keys = keys[..., :seen, :]
+            values = torch.zeros_like(keys)
+            if seen:
                 seed_ring(values, layer.values, seen, window)
             slot = self.slots[layer_idx] = CacheSlot(keys, values)
 

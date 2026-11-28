@@ -35,9 +35,7 @@ class LoopGraph:
         )
         self.store = store
         self.stream = torch.cuda.Stream()
-        self.attention_pool = (
-            torch.cuda.graph_pool_handle() if outer_attention else None
-        )
+        self.pool = torch.cuda.graph_pool_handle()
         self.active_cache = None
         for offset, layer in enumerate(self.layers):
             layer.forward = partial(self.forward, offset)
@@ -60,13 +58,13 @@ class LoopGraph:
         return self.message_forward(*args, **kwargs)
 
     @contextmanager
-    def capture_kv(self, cache, position, *, pool=None):
+    def capture_kv(self, cache, position):
         graph = torch.cuda.CUDAGraph()
         self.stream.wait_stream(torch.cuda.current_stream())
         self.store.record_loop(True)
         cache.graph_position = position
         try:
-            with torch.cuda.graph(graph, stream=self.stream, pool=pool):
+            with torch.cuda.graph(graph, stream=self.stream, pool=self.pool):
                 yield graph
         finally:
             cache.graph_position = None
@@ -75,15 +73,18 @@ class LoopGraph:
     def capture(self, cache, hidden, blocks, position):
         static = tuple(tensor.clone() for tensor in (hidden, blocks, position))
         initial_hidden, initial_blocks, position = static
-        outputs = []
+        # A shape change may recapture graphs in a different order from their
+        # serial replays. Keep their inputs and outputs outside the shared pool.
+        outputs = initial_hidden.new_empty(
+            (len(self.offsets), len(self.layers), *initial_hidden.shape)
+        )
         for module in self.inner_graphs:
             module.inside_loop_capture = True
         try:
             with self.capture_kv(cache, position) as graph:
                 previous_blocks = previous_hidden = None
-                for cache_offset in self.offsets:
+                for pass_index, cache_offset in enumerate(self.offsets):
                     hidden, blocks = initial_hidden, initial_blocks
-                    pass_outputs = []
                     for i, (layer, forward) in enumerate(
                         zip(self.layers, self.forwards, strict=True)
                     ):
@@ -102,7 +103,7 @@ class LoopGraph:
                             cache_offset=cache_offset,
                             position_ids=position,
                         )
-                        pass_outputs.append(result)
+                        outputs[pass_index, i].copy_(result)
                         if layer.is_block_boundary:
                             blocks = torch.cat([blocks, hidden.unsqueeze(-2)], dim=-2)
                         hidden = result
@@ -110,7 +111,6 @@ class LoopGraph:
                     # and skip the first block appended by the previous pass.
                     previous_blocks = blocks[..., initial_blocks.shape[-2] + 1 :, :]
                     previous_hidden = hidden
-                    outputs.append(tuple(pass_outputs))
         finally:
             for module in self.inner_graphs:
                 module.inside_loop_capture = False
@@ -147,11 +147,7 @@ class LoopGraph:
             static = tuple(copies.get(id(t)) for t in inputs)
             query, static_keys, static_values, static_position = static
             output = torch.empty_like(hidden_states)
-            # Only intermediates use the shared pool. A shape change may
-            # recapture these graphs in a different order from their replays.
-            with self.capture_kv(
-                cache, static_position, pool=self.attention_pool
-            ) as graph:
+            with self.capture_kv(cache, static_position) as graph:
                 result, _ = ordinary(
                     query,
                     cache=cache,
@@ -187,7 +183,7 @@ class LoopGraph:
 
         if pass_index or offset:
             if cache.loop_outputs is not None:
-                output = cache.loop_outputs[pass_index][offset]
+                output = cache.loop_outputs[pass_index, offset]
                 if (
                     pass_index == len(self.offsets) - 1
                     and offset == len(self.layers) - 1
@@ -227,4 +223,4 @@ class LoopGraph:
         cache.loop_replays += 1
         # The upstream schedule collects block residuals from the layer outputs.
         cache.loop_outputs = outputs
-        return outputs[0][0]
+        return outputs[0, 0]
