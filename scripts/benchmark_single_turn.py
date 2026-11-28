@@ -65,12 +65,13 @@ class ChatEngine:
             "messages": [{"role": "user", "content": problem + PROMPT_SUFFIX}],
             "temperature": args.temperature,
             "top_p": args.top_p,
-            "seed": seed,
             "reasoning_effort": args.reasoning_effort,
             "max_tokens": max_tokens,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if seed is not None:
+            payload["seed"] = seed
         if args.model:
             payload["model"] = args.model
         if args.engine == "llama.cpp":
@@ -338,7 +339,7 @@ def parse_args():
     parser.add_argument("--top-k", default=0, type=int, help="llama.cpp only")
     parser.add_argument("--min-p", default=0.0, type=float, help="llama.cpp only")
     parser.add_argument(
-        "--seed", default=42, type=int, help="First rep seed; increments per rep"
+        "--seed", type=int, help="Optional first rep seed; increments per rep"
     )
     parser.add_argument(
         "--timeout", default=600, type=float, help="Stream read timeout in seconds"
@@ -411,7 +412,7 @@ def main():
         print(f"{identifier} · warm-up", flush=True)
         engine.generate("What is 2 + 2?", min(32, args.max_tokens), args.seed)
         for rep in range(1, args.reps + 1):
-            seed = args.seed + rep - 1
+            seed = args.seed + rep - 1 if args.seed is not None else None
             run = {"rep": rep, "seed": seed, "requests": []}
             result["reps"].append(run)
             start = time.perf_counter()

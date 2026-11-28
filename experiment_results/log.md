@@ -21,7 +21,7 @@ The fixed-loop loader requires at least two passes. Each extra pass adds 12 logi
 | 6 | CUDA out of memory reserving the compute buffer |
 | 7–41 | GGML allocation assertion while reserving the model graph |
 
-The initial greedy run was interrupted and saved as a pilot. Sampled runs use seeds 42, 43, and 44 per problem across both engines and report pass@1 and pass@3. The benchmark queue runs tuned at depth 3, stock at depth 3, and a tuned two-pass ablation. The shipped checkpoint is designed for three passes. The startup probes above characterize runtime limits. They do not establish valid inference settings for this checkpoint. Four- and five-pass full runs were dropped. The two-pass run changes the computation and may change accuracy and generation length. Compare engines at three passes when judging lossless speedups.
+The initial greedy and fixed-seed runs were interrupted and saved as pilots. The sampled comparison leaves seed selection to the server and reports pass@1 and pass@3. The benchmark queue runs tuned at depth 3, stock at depth 3, and a tuned two-pass ablation. The shipped checkpoint is designed for three passes. The startup probes above characterize runtime limits. They do not establish valid inference settings for this checkpoint. Four- and five-pass full runs were dropped. The two-pass run changes the computation and may change accuracy and generation length. Compare engines at three passes when judging lossless speedups.
 
 ## Placement fit and smoke summary
 

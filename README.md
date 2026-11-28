@@ -55,7 +55,7 @@ uv run --locked python scripts/benchmark_single_turn.py \
 
 Use `--limit 1 --reps 1 --max-tokens 32` for a smoke run and describe it in `--notes`. For another server, use `--engine openai-compatible --base-url URL --engine-revision REV --model MODEL_ID`. The endpoint must stream chat completions and report usage. Accurate TTFAT requires reasoning deltas in `reasoning_content` and answer deltas in `content`. Servers without structured reasoning cannot provide comparable TTFAT. Engine-specific settings, including prefix cache behavior, belong in `--server-config`.
 
-The default sampling settings are temperature 1.0, top-p 1.0, top-k 0, and min-p 0.0. Reps use seeds 42, 43, and 44, shared across the configurations. The OpenAI-compatible adapter sends temperature, top-p, and seed. Set top-k and min-p on that server when needed for parity. [Unsloth sampling settings](https://unsloth.ai/docs/models/inkling-2-mini#recommended-settings)
+The default sampling settings are temperature 1.0, top-p 1.0, top-k 0, and min-p 0.0. Each request uses a server-selected seed by default. The OpenAI-compatible adapter sends temperature and top-p, plus a seed if explicitly requested. Set top-k and min-p on that server when needed for parity. [Unsloth sampling settings](https://unsloth.ai/docs/models/inkling-2-mini#recommended-settings)
 
 ## Read and compare results
 
