@@ -264,3 +264,20 @@ At batch size one, three repetitions of eight identical warmed decode steps aver
 - [Detailed stats](20261128T015534Z-inkling-8b755e72/stats.json)
 - Mean throughput: 6.32 output tok/s
 - pass@1: 0.0% (1 problems)
+
+## Asynchronous packed projections and CUDA graph replay
+
+Source `5ffea3a` on the RTX 3080. The four runs used the same GGUF, three loop passes, CPU placement, FP16 KV and arithmetic token IDs. Each repetition prefills the prompt, feeds four warm-up tokens, then times the same eight decode steps. The table reports mean forward wall time across three repetitions. Sampling and first-use capture are outside this interval.
+
+| Execution | ms/token | Decode tok/s | Speedup over eager |
+| --- | ---: | ---: | ---: |
+| Eager | 179.43 | 5.57 | 1.00× |
+| Reused GPU projection workspaces and CUDA stream events | 161.05 | 6.21 | 1.11× |
+| PyTorch CUDA graph replay | 141.10 | 7.09 | 1.27× |
+| Both | 125.52 | 7.97 | 1.43× |
+
+The async path queues GPU packed projections with event dependencies between PyTorch and ggml. The graph path captures fixed-shape Torch submodules. Separate graph pools exhausted VRAM during development. A shared pool fit all 132 captured plans on this card, with each result copied out before the next replay. CPU experts, dynamic KV attention and multi-token prefill still execute outside these graphs. Across two prompts with a KV reset and alternating CUDA streams, all three modes reproduced all 200,058 eager logit values at each of 26 positions, including first use and replay. These checks compare each optimization to the custom eager engine.
+
+On the first AIME question, the combined path increased forward decode from 5.58 to 7.98 tok/s. E2E fell from 13.41 s to 10.12 s and TTFT was 2.46 s eager versus 2.47 s combined. Both used unseeded sampling and reached the 64-token cap during reasoning. The CPU expert split timer recorded 0.992 s across 63 optimized decode steps, about 15.7 ms per step. [AIME stats](20261128T015534Z-inkling-8b755e72/stats.json) · [Fixed-token timings, parity and CUDA trace](profiling/async-decode-graphs.json)
+
+Nsight counted 5,450 ordinary kernel launches and 689 CUDA graph launches per combined decode step. Of the ordinary kernels, 4,167 were elementwise. Device-wide synchronizations fell from 1,276 to one per token. The union of GPU kernels, complete graph replays and transfers occupied 26.4 ms of a 175.4 ms/token traced span. This leaves host dispatch of small operations as the main optimization target. The trace adds overhead, so use the uninstrumented table for throughput.
