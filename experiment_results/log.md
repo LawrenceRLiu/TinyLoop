@@ -179,3 +179,15 @@ All smoke runs used AIME 2026 problem 1, a 128-token cap, medium reasoning, gree
 - [Detailed stats](20261128T005520Z-llama.cpp-5c3bc375/stats.json)
 - Mean throughput: 6.23 output tok/s
 - pass@1: 50.0% (2 problems)
+- Tuned three-pass trace on AIME question 1, 128 generated tokens, after a 16-token warm-up. On pinned llama.cpp `f5e6915`, a temporary `LD_PRELOAD` wrapper measured the wall time of synchronous `ggml_graph_compute` calls and classified the graph nodes by operation. CPU splits containing routed matmuls took 1.115 s before the first token (71% of 1.579 s TTFT) and 1.987 s after it (45% of the 4.446 s remaining request time). Other CPU graph splits took under 1 ms. The second figure covers 1,500 expert-containing CPU splits. These splits can include work alongside the routed multiplications. The remaining decode time has yet to be attributed to GPU kernels, transfers, synchronization, or host overhead. [Trace summary](profiling/tuned-cpu-splits-aime1.json)
+- The tuned reference should use explicit CPU expert execution. Test the largest measured cost first by collecting expert IDs over representative tokens, estimating reuse under the available VRAM budget, and comparing a small expert cache against CPU execution. Keep the checkpoint and three-pass depth fixed and check logits on a shared token sequence.
+
+## Quick AIME comparison
+
+One unseeded sampled request per question and configuration at three passes, capped separately at 2,048 generated tokens. Decode rates are server-side. Question 2 hit the cap in both configurations. Questions 1 and 3 were answered correctly by both. The three-question pass@1 sanity check was 2/3 for each configuration.
+
+| Problem | Tuned tokens | Tuned decode tok/s | Tuned E2E | Stock tokens | Stock decode tok/s | Stock E2E |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,073 | 28.08 | 39.69 s | 1,106 | 6.34 | 176.87 s |
+| 2 | 2,048 | 27.71 | 74.79 s | 2,048 | 6.32 | 326.27 s |
+| 3 | 878 | 27.90 | 32.75 s | 1,774 | 6.23 | 286.79 s |

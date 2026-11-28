@@ -1,0 +1,31 @@
+{
+  "timings": {
+    "ttft_ms": 1579.0273669999806,
+    "ttfat_ms": null,
+    "e2e_ms": 6025.376122000125,
+    "prefill_ms": 1491.9,
+    "server_decode_ms": 4531.747,
+    "server_decode_tok_s": 28.0245124010674,
+    "decode_tok_s": 28.56385279505785,
+    "overall_tok_s": 21.243487113217817,
+    "input_tokens": 183,
+    "output_tokens": 128,
+    "finish_reason": "length",
+    "boxed_answer": null,
+    "output_sha256": "c9b029e85e51ad418f5e7bc63aa5a9c6f3cb70ac73448b0865b9ceed0eb94342",
+    "system_fingerprint": "b1-f5e6915"
+  },
+  "cpu_splits": {
+    "pre_first_token": {
+      "moe_split_ms": 1114.9139549999995,
+      "other_cpu_split_ms": 0.141617,
+      "moe_splits": 84
+    },
+    "decode": {
+      "moe_split_ms": 1986.567441,
+      "other_cpu_split_ms": 0.29135500000000003,
+      "moe_splits": 1500
+    }
+  },
+  "cpu_split_count": 1716
+}
