@@ -117,3 +117,17 @@ All smoke runs used AIME 2026 problem 1, a 128-token cap, medium reasoning, gree
 - Experiment notes: Placement smoke, loop-first-blocks, CPU block IDs [0, 1, 2, 3, 4, 18, 19, 20, 21, 22, 23]. Startup free VRAM 433 MiB (before launch 9519 MiB). With --no-op-offload, minimum 256 MiB headroom. Fit trials (CPU block count to free MiB): {12: 1007, 6: 'OOM', 9: 'OOM', 11: 433, 10: 'OOM'}. Buffers: 0.00.534.117 I load_tensors:   CPU_Mapped model buffer size =   469.31 MiB | 0.00.534.118 I load_tensors:   CPU_Mapped model buffer size =  2876.93 MiB | 0.00.534.118 I load_tensors:   CPU_Mapped model buffer size =  4424.64 MiB | 0.00.534.119 I load_tensors:        CUDA0 model buffer size =  8058.78 MiB | 0.01.320.087 I llama_kv_cache:      CUDA0 KV buffer size =   384.00 MiB | 0.01.320.520 I llama_kv_cache:      CUDA0 KV buffer size =   200.00 MiB | 0.01.454.880 I sched_reserve:      CUDA0 compute buffer size =   171.78 MiB | 0.01.454.884 I sched_reserve:  CUDA_Host compute buffer size =   215.38 MiB
 - [Detailed stats](20261128T003113Z-llama.cpp-937df199/stats.json)
 - Mean throughput: 16.07 output tok/s
+
+## 20261128T004847Z-llama.cpp-58cf0db5
+
+- Status: completed
+- Source commit: `dd9c8b8fb1768751b62af6251518cbd9e8414cb9`
+- Engine: llama.cpp · f5e6915c28f10330885fcb9243a93ae98d3115ab
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 1 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: baselines/llama.cpp/build/bin/llama-server -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 18081 --parallel 1 --ctx-size 12288 --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --no-ui --log-verbosity 4 --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off --no-op-offload --flash-attn on --threads 8 --threads-batch 8 --override-tensor '^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU'
+- Experiment notes: quick-tuned, 3 architectural passes, 663 MiB free VRAM at startup.
+- [Detailed stats](20261128T004847Z-llama.cpp-58cf0db5/stats.json)
+- Mean throughput: 27.04 output tok/s
+- pass@1: 100.0% (1 problems)
