@@ -1,0 +1,396 @@
+"""Measure sequential streamed requests against a local inference engine."""
+
+import argparse
+import hashlib
+import json
+import math
+import platform
+import statistics
+import subprocess
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+RESULTS = ROOT / "experiment_results"
+AIME = ROOT / "data/aime2026/data/train-00000-of-00001.parquet"
+PROMPT_SUFFIX = "\n\nSolve the problem and give your final integer answer in \\boxed{}."
+
+
+def load_dataset(dataset):
+    path = AIME if dataset == "aime2026" else Path(dataset).resolve()
+    if path.suffix == ".parquet":
+        from pyarrow import parquet
+
+        rows = parquet.read_table(path).to_pylist()
+    elif path.suffix == ".jsonl":
+        rows = [
+            json.loads(line) for line in path.read_text().splitlines() if line.strip()
+        ]
+    else:
+        raise ValueError("Dataset must be aime2026 or a .jsonl or .parquet file")
+    problems = [
+        (str(row.get("problem_idx", row.get("id", index))), row["problem"])
+        for index, row in enumerate(rows, 1)
+    ]
+    if not problems or len({key for key, _ in problems}) != len(problems):
+        raise ValueError("Dataset must contain problems with unique IDs")
+    if dataset == "aime2026" and len(problems) != 30:
+        raise ValueError("Expected all 30 AIME 2026 problems")
+    return path, problems
+
+
+def sha256_file(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+class ChatEngine:
+    """OpenAI-compatible streaming with optional llama.cpp server timings."""
+
+    def __init__(self, args):
+        self.args = args
+
+    def generate(self, problem, max_tokens):
+        args = self.args
+        payload = {
+            "messages": [{"role": "user", "content": problem + PROMPT_SUFFIX}],
+            "temperature": 0,
+            "seed": args.seed,
+            "reasoning_effort": args.reasoning_effort,
+            "max_tokens": max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        if args.model:
+            payload["model"] = args.model
+        if args.engine == "llama.cpp":
+            payload.update(cache_prompt=False, reasoning_format="deepseek")
+        request = Request(
+            args.base_url.rstrip("/") + "/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        )
+        first_token = first_answer = last_token = None
+        reasoning, answer = [], []
+        usage, timings = {}, {}
+        finish_reason = fingerprint = None
+        done = False
+        start = time.perf_counter()
+        with urlopen(request, timeout=args.timeout) as response:
+            for line in response:
+                received = time.perf_counter()
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    done = True
+                    break
+                event = json.loads(data)
+                if event.get("error"):
+                    raise RuntimeError(event["error"])
+                usage = event.get("usage") or usage
+                timings = event.get("timings") or timings
+                fingerprint = event.get("system_fingerprint") or fingerprint
+                for choice in event.get("choices", []):
+                    finish_reason = choice.get("finish_reason") or finish_reason
+                    delta = choice.get("delta", {})
+                    thought = delta.get("reasoning_content") or ""
+                    content = delta.get("content") or ""
+                    if thought or content:
+                        if first_token is None:
+                            first_token = received
+                        last_token = received
+                        reasoning.append(thought)
+                        answer.append(content)
+                    if content.strip() and first_answer is None:
+                        first_answer = received
+        elapsed = time.perf_counter() - start
+        if not done or finish_reason is None or "completion_tokens" not in usage:
+            raise RuntimeError("Incomplete stream or missing completion usage")
+        if args.engine == "llama.cpp" and "prompt_ms" not in timings:
+            raise RuntimeError("llama.cpp stream did not supply final prefill timings")
+
+        output_tokens = usage["completion_tokens"]
+        decode_seconds = last_token - first_token if first_token is not None else None
+        output = json.dumps(["".join(reasoning), "".join(answer)], ensure_ascii=False)
+        return {
+            "ttft_ms": (first_token - start) * 1000
+            if first_token is not None
+            else None,
+            "ttfat_ms": (first_answer - start) * 1000
+            if first_answer is not None
+            else None,
+            "e2e_ms": elapsed * 1000,
+            "prefill_ms": timings.get("prompt_ms"),
+            "server_decode_ms": timings.get("predicted_ms"),
+            "server_decode_tok_s": timings.get("predicted_per_second"),
+            "decode_tok_s": (output_tokens - 1) / decode_seconds
+            if decode_seconds and output_tokens > 1
+            else None,
+            "overall_tok_s": output_tokens / elapsed,
+            "input_tokens": usage["prompt_tokens"],
+            "output_tokens": output_tokens,
+            "finish_reason": finish_reason,
+            "output_sha256": hashlib.sha256(output.encode()).hexdigest(),
+            "system_fingerprint": fingerprint,
+        }
+
+
+def distribution(values):
+    ordered = sorted(value for value in values if value is not None)
+    if not ordered:
+        return dict.fromkeys(("mean", "p50", "p90", "p99")) | {"n": 0}
+
+    def percentile(q):
+        index = q * (len(ordered) - 1)
+        low, high = math.floor(index), math.ceil(index)
+        return ordered[low] + (index - low) * (ordered[high] - ordered[low])
+
+    return {
+        "mean": statistics.fmean(ordered),
+        "p50": percentile(0.50),
+        "p90": percentile(0.90),
+        "p99": percentile(0.99),
+        "n": len(ordered),
+    }
+
+
+def summarize(rows, elapsed):
+    metrics = {
+        key: distribution(row[key] for row in rows)
+        for key in rows[0]
+        if key.endswith(("_ms", "_tok_s", "_tokens"))
+    }
+    totals = {
+        "requests": len(rows),
+        "wall_s": elapsed,
+        "output_tokens": sum(row["output_tokens"] for row in rows),
+        "length_cap_hits": sum(row["finish_reason"] == "length" for row in rows),
+    }
+    totals["aggregate_output_tok_s"] = totals["output_tokens"] / elapsed
+    totals["requests_s"] = len(rows) / elapsed
+    return metrics, totals
+
+
+def mean_across_reps(reps):
+    averaged = {}
+    for metric, fields in reps[0]["metrics"].items():
+        averaged[metric] = {}
+        for stat in fields:
+            values = [rep["metrics"][metric][stat] for rep in reps]
+            available = [value for value in values if value is not None]
+            averaged[metric][stat] = statistics.fmean(available) if available else None
+    return averaged
+
+
+def print_summary(label, metrics, totals):
+    print(f"\n{label}", flush=True)
+    print(f"{'metric':<26} {'mean':>12} {'p50':>12} {'p90':>12} {'p99':>12} {'n':>6}")
+    for metric, stats in metrics.items():
+        columns = [
+            f"{stats[key]:>12.3f}" if stats[key] is not None else f"{'n/a':>12}"
+            for key in ("mean", "p50", "p90", "p99")
+        ]
+        print(f"{metric:<26} {' '.join(columns)} {stats['n']:>6g}")
+    print(json.dumps(totals, sort_keys=True), flush=True)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+
+def save(path, result):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    temporary.replace(path)
+
+
+def record(path, result, commit):
+    relpath = path.relative_to(ROOT)
+    settings = result["settings"]
+    with (RESULTS / "log.md").open("a") as log:
+        log.write(
+            f"\n## {result['id']}\n\n"
+            f"- Status: {result['status']}\n"
+            f"- Source commit: `{result['source_commit']}`\n"
+            f"- Engine: {settings['engine']} · {settings['engine_revision']}\n"
+            f"- Checkpoint: {settings['checkpoint']}\n"
+            f"- Dataset: {result['dataset']['path']} · {result['dataset']['requests']} requests per rep\n"
+            f"- Settings: {settings['reps']} reps, reasoning {settings['reasoning_effort']}, "
+            f"cap {settings['max_tokens']} tokens\n"
+            f"- Configuration: {settings['server_config']}\n"
+            f"- Experiment notes: {settings['notes']}\n"
+            f"- [Detailed stats]({path.parent.name}/stats.json)\n"
+        )
+        if result.get("mean_totals"):
+            totals = result["mean_totals"]
+            log.write(
+                f"- Mean throughput: {totals['aggregate_output_tok_s']:.2f} output tok/s\n"
+            )
+        if result.get("error"):
+            log.write(f"- Error: `{result['error']}`\n")
+    if commit:
+        git("add", "--", "experiment_results/log.md", str(relpath))
+        print(
+            git(
+                "commit",
+                "--only",
+                "-m",
+                f"Record benchmark {result['id']}",
+                "--",
+                "experiment_results/log.md",
+                str(relpath),
+            )
+        )
+        print(f"Result commit: {git('rev-parse', 'HEAD')}")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dataset", default="aime2026", help="aime2026 or a JSONL/Parquet path"
+    )
+    parser.add_argument(
+        "--engine", choices=("llama.cpp", "openai-compatible"), default="llama.cpp"
+    )
+    parser.add_argument("--base-url", default="http://127.0.0.1:8080/v1")
+    parser.add_argument("--model", help="Model ID as advertised by the server")
+    parser.add_argument(
+        "--checkpoint", required=True, help="Pinned checkpoint identity and revision"
+    )
+    parser.add_argument(
+        "--checkpoint-file", type=Path, help="Local artifact to hash before timing"
+    )
+    parser.add_argument(
+        "--engine-revision",
+        help="Server build revision; defaults to the local llama.cpp HEAD",
+    )
+    parser.add_argument(
+        "--server-config", required=True, help="Exact server command or configuration"
+    )
+    parser.add_argument(
+        "--notes",
+        default="Baseline",
+        help="Hypothesis or change from the comparison run",
+    )
+    parser.add_argument("--reasoning-effort", default="medium")
+    parser.add_argument("--max-tokens", default=8192, type=int)
+    parser.add_argument("--reps", default=3, type=int)
+    parser.add_argument(
+        "--limit", type=int, help="Use the first N problems for a smoke run"
+    )
+    parser.add_argument("--seed", default=42, type=int)
+    parser.add_argument(
+        "--timeout", default=600, type=float, help="Stream read timeout in seconds"
+    )
+    parser.add_argument(
+        "--no-commit", action="store_true", help="Save and log without committing"
+    )
+    args = parser.parse_args()
+    if min(args.reps, args.max_tokens, args.timeout) <= 0 or (
+        args.limit is not None and args.limit <= 0
+    ):
+        parser.error("Reps, max tokens, timeout, and any limit must be positive")
+    if args.engine_revision is None:
+        if args.engine != "llama.cpp":
+            parser.error("--engine-revision is required for other engines")
+        args.engine_revision = git(
+            "-C", str(ROOT / "baselines/llama.cpp"), "rev-parse", "HEAD"
+        )
+    return args
+
+
+def main():
+    args = parse_args()
+    source_commit = git("rev-parse", "HEAD")
+    dirty = git("status", "--porcelain")
+    if dirty and not args.no_commit:
+        raise SystemExit("Commit pending work before a recorded run or use --no-commit")
+    dataset_path, problems = load_dataset(args.dataset)
+    problems = problems[: args.limit]
+    started = datetime.now(UTC)
+    identifier = f"{started:%Y%m%dT%H%M%SZ}-{args.engine}-{uuid4().hex[:8]}"
+    path = RESULTS / identifier / "stats.json"
+    path.parent.mkdir(parents=True)
+    result = {
+        "schema_version": 1,
+        "id": identifier,
+        "started_utc": started.isoformat(),
+        "status": "running",
+        "source_commit": source_commit,
+        "source_worktree_status": dirty,
+        "platform": platform.platform(),
+        "settings": vars(args)
+        | {
+            "checkpoint_file": str(args.checkpoint_file)
+            if args.checkpoint_file
+            else None,
+            "checkpoint_sha256": sha256_file(args.checkpoint_file)
+            if args.checkpoint_file
+            else None,
+            "temperature": 0,
+            "concurrency": 1,
+            "prompt_suffix": PROMPT_SUFFIX,
+        },
+        "dataset": {
+            "path": str(
+                dataset_path.relative_to(ROOT)
+                if dataset_path.is_relative_to(ROOT)
+                else dataset_path
+            ),
+            "sha256": sha256_file(dataset_path),
+            "requests": len(problems),
+        },
+        "reps": [],
+    }
+
+    engine = ChatEngine(args)
+    save(path, result)
+    try:
+        print(f"{identifier} · warm-up", flush=True)
+        engine.generate("What is 2 + 2?", min(32, args.max_tokens))
+        for rep in range(1, args.reps + 1):
+            run = {"rep": rep, "requests": []}
+            result["reps"].append(run)
+            start = time.perf_counter()
+            for key, problem in problems:
+                row = engine.generate(problem, args.max_tokens)
+                run["requests"].append({"problem_id": key, **row})
+                print(
+                    f"Rep {rep}/{args.reps} · {key} · {row['output_tokens']} tokens · "
+                    f"{row['e2e_ms'] / 1000:.2f}s · {row['finish_reason']}",
+                    flush=True,
+                )
+            run["metrics"], run["totals"] = summarize(
+                run["requests"], time.perf_counter() - start
+            )
+            save(path, result)
+            print_summary(f"Rep {rep}", run["metrics"], run["totals"])
+
+        result["mean_metrics"] = mean_across_reps(result["reps"])
+        result["mean_totals"] = {
+            key: statistics.fmean(rep["totals"][key] for rep in result["reps"])
+            for key in result["reps"][0]["totals"]
+        }
+        print_summary(
+            "Mean across repetitions", result["mean_metrics"], result["mean_totals"]
+        )
+        result["status"] = "completed"
+    except (Exception, KeyboardInterrupt) as error:
+        result["status"] = (
+            "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+        )
+        result["error"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        result["finished_utc"] = datetime.now(UTC).isoformat()
+        save(path, result)
+        print(f"Results: {path}", flush=True)
+        record(path, result, not args.no_commit)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+# Inference Engine
+
+- Build a custom local inference engine for `thinkingmachines/Inkling-2-Mini`. Focus on inference runtime optimizations at batch size 1. Defer higher batch sizes.
+- Benchmark setup is authorized. Discuss custom engine implementation before starting it.
+- Use `uv` and the existing lockfile for Python development. The native scaffold uses C++17, CUDA, CMake, and Ninja. Run the existing CUDA smoke test with `ctest --test-dir build --output-on-failure` after configuring and building.
+- Local target is an RTX 3080 with 10 GiB VRAM (SM 8.6), a Ryzen 7 5800X, and 30 GiB of reported system RAM. Host CUDA toolkit is 13.1. PyTorch 2.15.0+cu132 uses CUDA 13.2. GPU device files may be hidden in the sandbox.
+- Use either the official Thinking Machines checkpoint or a published Unsloth checkpoint. Pin the exact artifact for each comparison. Preserve weight values, activation and KV precision, and generation semantics. Requantization is out of scope.
+- Establish a stock engine baseline first. Measure end-to-end latency, time to first token, prefill time, per-user decode tokens/s, and end-to-end throughput at concurrency 1.
+- Use three natural-stop repetitions of AIME 2026 for decode. Use recorded agentic trajectories for later KV prefix reuse experiments. Record each experiment's configuration, source commit, and results in `experiment_results/`.
+- Keep project and agent instructions concise. Add a dedicated agent or skill file when a recurring workflow needs one.
