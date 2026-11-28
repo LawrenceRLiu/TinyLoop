@@ -60,6 +60,8 @@ def compare(trace, path):
     layer0 = model.layers[0]
     q = layer0.self_attn.q_proj
     for name, module in (
+        ("bias", layer0.self_attn.relative_position_bias),
+        ("sink", layer0.self_attn.sink_proj),
         ("q_linear", q.linear),
         ("Qcur-0", q),
         ("Kcur-0", layer0.self_attn.k_proj),
@@ -158,9 +160,25 @@ def compare(trace, path):
         ]
         key = key.repeat_interleave(query.shape[1] // key.shape[1], dim=1)
         value = value.repeat_interleave(query.shape[1] // value.shape[1], dim=1)
-        scores = (query @ key.transpose(-2, -1)) * query.shape[-1] ** -0.5 + mask
-        probs = torch.nn.functional.pad(scores, (0, 1)).softmax(dim=-1)[..., :-1]
-        shared_attention = (probs @ value).transpose(1, 2).flatten().cpu().numpy()
+        dots = (query @ key.transpose(-2, -1)) * query.shape[-1] ** -0.5
+
+        def attend(additive_mask):
+            scores = dots + additive_mask
+            probs = torch.nn.functional.pad(scores, (0, 1)).softmax(dim=-1)[..., :-1]
+            return (probs @ value).transpose(1, 2).flatten().cpu().numpy()
+
+        shared_attention = attend(mask)
+        # Replay the learned relative bias and per-head sink from the HF step.
+        # All three calculations use the same reference Q, K, V and FP32 math.
+        bias = torch.tensor(activations["bias"].reshape(1, 24, 1, -1), device="cuda")
+        sink = torch.tensor(activations["sink"].reshape(1, 24, 1, 1), device="cuda")
+        hf_mask = mask.clone()
+        hf_mask[..., : bias.shape[-1]] = bias - sink
+        hf_mask_rounded = hf_mask.half().float()
+        valid = mask.isfinite()
+        mask_match = (mask[valid] == hf_mask_rounded[valid]).float().mean().item()
+        before_rounding = errors(attend(hf_mask), reference["flash"])
+        after_rounding = errors(attend(hf_mask_rounded), reference["flash"])
     print(
         json.dumps(
             {
@@ -168,6 +186,9 @@ def compare(trace, path):
                 "layer_slots": SLOTS,
                 "errors": diffs,
                 "missing_reference_experts_by_slot": missed,
+                "hf_mask_on_reference_qkv": before_rounding,
+                "hf_mask_rounded_on_reference_qkv": after_rounding,
+                "rounded_hf_mask_fraction_equal": mask_match,
                 "shared_input_attention_eager_vs_flash": errors(
                     shared_attention, reference["flash"]
                 ),

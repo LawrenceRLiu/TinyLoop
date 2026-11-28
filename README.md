@@ -118,3 +118,10 @@ Start a fresh server for each profile. Replace the placement argument in the lau
 Keep the checkpoint, loop depth, context, microbatch, and KV dtype fixed when comparing placement. Record the exact flags in `--server-config`. Check the allocation logs when tuning for another machine or a different context budget. The flags override weight buffers. The runtime schedules operations and KV buffers independently. See [the experiment log](experiment_results/log.md) for the measured fits and smoke timings.
 
 For CPU attribution, prefix the in-process benchmark command with `LD_PRELOAD="$PWD/build/libcpu_splits.so"`. The additional timing fields sum elapsed time inside synchronous ggml CPU graph calls during prefill and decode. Expert splits contain at least one routed matrix multiply and can contain neighboring operations. The timed benchmark uses the ordinary kernel scheduler with this optional probe.
+
+For a short, reproducible drift diagnosis use the recorded llama.cpp trace at `experiment_results/profiling/arithmetic-forward-reference.json`. Adding `--finish` to the forward check reports the decoded answer and a SHA-256 of the greedy token IDs when the first 12 choices match. The strict numerical check runs after reporting these measurements. To inspect step 11, run the following commands sequentially on the GPU host.
+
+```sh
+uv run --locked python scripts/diagnose_forward.py capture experiment_results/profiling/arithmetic-forward-reference.json /tmp/inkling-activations.npz
+uv run --locked python scripts/diagnose_forward.py compare experiment_results/profiling/arithmetic-forward-reference.json /tmp/inkling-activations.npz
+```
