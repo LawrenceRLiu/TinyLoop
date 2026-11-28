@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "id": "20261128T004338Z-llama.cpp-ddce5753",
+  "started_utc": "2026-11-28T00:43:38.208329+00:00",
+  "status": "interrupted",
+  "source_commit": "936728118ec5bbb26a9ca9419b6ea45504225489",
+  "source_worktree_status": "",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "settings": {
+    "dataset": "aime2026",
+    "engine": "llama.cpp",
+    "base_url": "http://127.0.0.1:18081/v1",
+    "model": null,
+    "checkpoint": "unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1",
+    "checkpoint_file": "baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "engine_revision": "f5e6915c28f10330885fcb9243a93ae98d3115ab",
+    "server_config": "baselines/llama.cpp/build/bin/llama-server -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 18081 --parallel 1 --ctx-size 12288 --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --no-ui --log-verbosity 4 --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off --no-op-offload --flash-attn on --threads 8 --threads-batch 8 --override-tensor '^blk\\.([0-5]|1[89]|2[0-3])\\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU'",
+    "notes": "tuned-experts-sampled, 3 architectural passes, 665 MiB free VRAM at startup.",
+    "reasoning_effort": "medium",
+    "loop_passes": 3,
+    "max_tokens": 8192,
+    "reps": 3,
+    "limit": null,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0,
+    "seed": 42,
+    "timeout": 600,
+    "no_commit": false,
+    "checkpoint_sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
+    "concurrency": 1,
+    "prompt_suffix": "\n\nSolve the problem and give your final integer answer in \\boxed{}."
+  },
+  "dataset": {
+    "path": "data/aime2026/data/train-00000-of-00001.parquet",
+    "sha256": "ae72853349a46c5f08666feb42db2d09fb4ac4fd4768c726b29702df21c7768e",
+    "requests": 30
+  },
+  "reps": [
+    {
+      "rep": 1,
+      "seed": 42,
+      "requests": [
+        {
+          "problem_id": "1",
+          "ttft_ms": 1571.5327919997435,
+          "ttfat_ms": 26878.199515999768,
+          "e2e_ms": 39828.879432000576,
+          "prefill_ms": 1485.082,
+          "server_decode_ms": 38342.133,
+          "server_decode_tok_s": 28.636904472685437,
+          "decode_tok_s": 28.763235098461912,
+          "overall_tok_s": 27.593043431621297,
+          "input_tokens": 183,
+          "output_tokens": 1099,
+          "finish_reason": "stop",
+          "boxed_answer": 277,
+          "output_sha256": "b22b18a29acfcb29dc244235fc23fc019c274ebbc126fb86b12627541350fe90",
+          "system_fingerprint": "b1-f5e6915",
+          "correct": true
+        }
+      ]
+    }
+  ],
+  "error": "KeyboardInterrupt: ",
+  "finished_utc": "2026-11-28T00:44:54.655937+00:00"
+}
