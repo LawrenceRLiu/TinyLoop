@@ -52,6 +52,7 @@ Both the CLI and the benchmark accept `--execution eager|async|graphs|async-grap
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy --execution async-graphs
 uv run --locked python scripts/profile_decode.py --execution async-graphs
+LD_PRELOAD=./build/libcpu_splits.so uv run --locked python scripts/profile_decode.py --trace experiment_results/profiling/aime1-decode-trace.json --warmup-steps 16 --execution async-graphs --attention flash --component-times
 uv run --locked python scripts/benchmark_single_turn.py --engine inkling --execution async-graphs --limit 1 --reps 1 --max-tokens 64
 ```
 

@@ -6,10 +6,12 @@ import json
 import sqlite3
 import statistics
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter_ns
 
 import torch
+from decode_scopes import DecodeScopes
 
 from inference_engine.checkpoint import ROOT
 from inference_engine.runtime import ATTENTION_MODES, EXECUTION_MODES, Runtime
@@ -41,6 +43,22 @@ def timeline(path, steps):
             row[0]
             for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
+        copies = {}
+        if {"CUPTI_ACTIVITY_KIND_MEMCPY", "ENUM_CUDA_MEMCPY_OPER"} <= tables:
+            rows = db.execute("""
+                SELECT k.label, count(*), sum(a.bytes), sum(a.end-a.start)
+                FROM CUPTI_ACTIVITY_KIND_MEMCPY a
+                JOIN ENUM_CUDA_MEMCPY_OPER k ON a.copyKind=k.id
+                GROUP BY k.label
+            """)
+            copies = {
+                kind: {
+                    "calls_per_token": calls / steps,
+                    "bytes_per_token": size / steps,
+                    "ms_per_token": duration / steps / 1e6,
+                }
+                for kind, calls, size, duration in rows
+            }
         groups = {}
         for table, column in (("KERNEL", "shortName"), ("RUNTIME", "nameId")):
             if "CUPTI_ACTIVITY_KIND_" + table not in tables:
@@ -72,6 +90,7 @@ def timeline(path, steps):
     db.close()
     return {
         "steps": steps,
+        "device_copy_activity": copies,
         "first_to_last_gpu_activity_ms_per_token": (end - start) / steps / 1e6,
         "gpu_active_ms_per_token": busy / steps / 1e6,
         "gpu_active_fraction_of_span": busy / (end - start),
@@ -129,6 +148,11 @@ def main():
         help="Collect host call-stack timings for one warmed interval",
     )
     parser.add_argument(
+        "--component-times",
+        action="store_true",
+        help="Time exclusive host-wall intervals in the custom model without adding device fences",
+    )
+    parser.add_argument(
         "--summarize-nsys",
         type=Path,
         help="Summarize a CUDA capture using the same trace and warm-up step count",
@@ -154,6 +178,10 @@ def main():
         help="Override the custom prefill chunk for a controlled ablation",
     )
     args = parser.parse_args()
+    if args.component_times and (
+        args.backend != "transformers" or args.nsys or args.python_profile
+    ):
+        parser.error("--component-times requires a separate custom forward run")
     trace = json.loads(args.trace.read_text())
     if not 0 <= args.warmup_steps < len(trace["output_ids"]):
         parser.error("Warm-up steps must leave at least one decode step to time")
@@ -197,7 +225,9 @@ def main():
     # outstanding Torch GPU work it waits for, as well as its own GPU work.
     for measure_calls in (
         [False, True]
-        if timer and args.execution == "eager" and not args.nsys and not profiler
+        if timer
+        and args.execution == "eager"
+        and not (args.nsys or profiler or args.component_times)
         else [False]
     ):
         for m in wrapped:
@@ -220,16 +250,20 @@ def main():
                 torch.cuda.cudart().cudaProfilerStart()
             if profiler:
                 profiler.enable()
-            start = perf_counter_ns()
-            for token in measured:
-                fwd.decode([token])
-            elapsed = perf_counter_ns() - start
+            scopes = DecodeScopes() if args.component_times else None
+            with scopes.instrument(fwd) if scopes else nullcontext():
+                start = perf_counter_ns()
+                for token in measured:
+                    fwd.decode([token])
+                elapsed = perf_counter_ns() - start
             if profiler:
                 profiler.disable()
             if args.nsys:
                 torch.cuda.cudart().cudaProfilerStop()
             count = len(measured)
             row = {"wall_ms_per_token": elapsed / count / 1e6, "prefill_ms": prefill_ms}
+            if scopes:
+                row["components"] = scopes.report(elapsed, count)
             for key, value in runtime.cpu_times().items():
                 row[key + "_ms_per_token"] = (value - cpu_start[key]) / count
                 row[key + "_prefill_ms"] = cpu_prefill_end[key] - cpu_prefill_start[key]
