@@ -185,10 +185,16 @@ def load_model(store):
 
 
 class TransformersForward:
-    def __init__(self, store):
+    def __init__(self, store, execution="eager"):
         self.store = store
         torch.set_num_threads(8)
         self.model = load_model(store)
+        if execution in ("async", "async-graphs"):
+            store.enable_async()
+        if execution in ("graphs", "async-graphs"):
+            from .decode_graphs import install_decode_graphs
+
+            install_decode_graphs(self.model)
         self.reset()
 
     def reset(self):

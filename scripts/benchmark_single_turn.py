@@ -169,7 +169,8 @@ class LocalEngine(ChatEngine):
 
         super().__init__(args)
         self.runtime = Runtime(
-            backend="transformers" if args.engine == "inkling" else "ggml"
+            backend="transformers" if args.engine == "inkling" else "ggml",
+            execution=args.execution,
         )
 
     def events(self, payload):
@@ -381,7 +382,14 @@ def parse_args():
     parser.add_argument(
         "--no-commit", action="store_true", help="Save and log without committing"
     )
+    parser.add_argument(
+        "--execution",
+        choices=("eager", "async", "graphs", "async-graphs"),
+        default="eager",
+    )
     args = parser.parse_args()
+    if args.engine != "inkling" and args.execution != "eager":
+        parser.error("--execution applies to the inkling engine")
     if min(args.reps, args.max_tokens, args.timeout, args.loop_passes) <= 0 or (
         args.limit is not None and args.limit <= 0
     ):
@@ -422,6 +430,7 @@ def parse_args():
 
             args.engine_revision += " / transformers " + __version__
             args.server_config = "Transformers eager Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8"
+            args.server_config += f", execution {args.execution}"
     elif not args.server_config:
         parser.error("--server-config is required for external engines")
     if args.engine_revision is None:

@@ -9,9 +9,15 @@ from transformers.utils.chat_template_utils import _compile_jinja_template
 
 from .checkpoint import CHECKPOINT, ROOT, verify
 
+EXECUTION_MODES = ("eager", "async", "graphs", "async-graphs")
+
 
 class Runtime:
-    def __init__(self, *, backend="transformers", diagnostic=False):
+    def __init__(self, *, backend="transformers", diagnostic=False, execution="eager"):
+        if execution not in EXECUTION_MODES or (
+            execution != "eager" and backend != "transformers"
+        ):
+            raise ValueError(f"Unsupported execution mode {execution} for {backend}")
         verify()
         library = ROOT / "build/_inkling.so"
         if not library.is_file():
@@ -23,7 +29,7 @@ class Runtime:
             from .transformers_forward import TransformersForward
 
             self.forward = TransformersForward(
-                module.Forward(str(CHECKPOINT), False, True)
+                module.Forward(str(CHECKPOINT), False, True), execution
             )
         elif backend == "ggml":
             self.forward = module.Forward(str(CHECKPOINT), diagnostic)

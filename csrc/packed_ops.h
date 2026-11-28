@@ -2,12 +2,14 @@
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 #include "llama.h"
 #include <cuda_runtime_api.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
@@ -21,6 +23,40 @@ class PackedOps {
     Backend cpu{ggml_backend_cpu_init(), ggml_backend_free};
     Backend gpu{ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr), ggml_backend_free};
     std::unordered_map<std::string, ggml_tensor *> tensors;
+
+    struct Workspace {
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> context{nullptr, ggml_free};
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
+        struct { ggml_tensor *input, *selected, *output; ggml_cgraph *graph; } nodes;
+
+        Workspace(ggml_tensor *w, const std::string &name, const std::vector<int64_t> &shape,
+                  bool routed, ggml_backend_t backend) {
+            context.reset(ggml_init({ggml_graph_overhead_custom(16, false) + 8 * ggml_tensor_overhead(), nullptr, true}));
+            if (!context) throw std::runtime_error("Cannot allocate packed graph");
+            auto g = context.get();
+            nodes.input = routed ? ggml_new_tensor_3d(g, GGML_TYPE_F32, shape[2], shape[1], shape[0])
+                                 : ggml_new_tensor_2d(g, GGML_TYPE_F32, shape[2], shape[0]);
+            nodes.selected = routed ? ggml_new_tensor_2d(g, GGML_TYPE_I32, 8, shape[0]) : nullptr;
+            nodes.output = routed ? ggml_mul_mat_id(g, w, nodes.input, nodes.selected) : ggml_mul_mat(g, w, nodes.input);
+            if (w->type == GGML_TYPE_NVFP4) ggml_prec_set_acc(nodes.output, GGML_PREC_BF16);
+            if (name == "output.weight") ggml_prec_set_acc(nodes.output, GGML_PREC_F32);
+            nodes.graph = ggml_new_graph_custom(g, 16, false);
+            ggml_build_forward_expand(nodes.graph, nodes.output);
+            buffer.reset(ggml_backend_alloc_ctx_tensors(g, backend));
+            if (!buffer) throw std::runtime_error("Packed projection workspace allocation failed");
+        }
+    };
+
+    using Event = std::unique_ptr<ggml_backend_event, decltype(&ggml_backend_event_free)>;
+    std::map<std::pair<std::string, int64_t>, std::unique_ptr<Workspace>> decode_plans;
+    Event ready{nullptr, ggml_backend_event_free}, done{nullptr, ggml_backend_event_free};
+    cudaEvent_t copied = nullptr;
+    pybind11::object current_stream;
+    bool async_decode = false;
+
+    static void check(cudaError_t status) {
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    }
 
     static void transfer(void * dst, const void * src, size_t bytes, bool device) {
         if (device) {
@@ -46,6 +82,24 @@ public:
         for (auto & [name, tensor] : llama_internal_get_tensor_map(model)) tensors[name] = tensor;
     }
 
+    ~PackedOps() {
+        if (copied) {
+            cudaEventSynchronize(copied);
+            cudaEventDestroy(copied);
+        }
+    }
+
+    void enable_async() {
+        if (async_decode) return;
+        auto device = ggml_backend_get_device(gpu.get());
+        ready.reset(ggml_backend_event_new(device));
+        done.reset(ggml_backend_event_new(device));
+        if (!ready || !done) throw std::runtime_error("CUDA event interop unavailable");
+        current_stream = pybind11::module_::import("torch.cuda").attr("current_stream");
+        check(cudaEventCreateWithFlags(&copied, cudaEventDisableTiming));
+        async_decode = true;
+    }
+
     // x is [tokens, slots, width]. Dense layers have one slot. Routed layers
     // broadcast one input per token or consume one input per selected expert.
     pybind11::object matmul(const std::string & name, pybind11::object x, pybind11::object ids) {
@@ -66,21 +120,39 @@ public:
             id_data = data(ids, device, "torch.int32");
         }
 
-        std::unique_ptr<ggml_context, decltype(&ggml_free)> context(
-            ggml_init({ggml_graph_overhead_custom(16, false) + 8 * ggml_tensor_overhead(), nullptr, true}), ggml_free);
-        auto g = context.get();
-        auto * input = routed ? ggml_new_tensor_3d(g, GGML_TYPE_F32, shape[2], shape[1], shape[0])
-                              : ggml_new_tensor_2d(g, GGML_TYPE_F32, shape[2], shape[0]);
-        auto * selected = routed ? ggml_new_tensor_2d(g, GGML_TYPE_I32, 8, shape[0]) : nullptr;
-        auto * y = routed ? ggml_mul_mat_id(g, w, input, selected) : ggml_mul_mat(g, w, input);
-        if (w->type == GGML_TYPE_NVFP4) ggml_prec_set_acc(y, GGML_PREC_BF16);
-        if (name == "output.weight") ggml_prec_set_acc(y, GGML_PREC_F32);
-        auto * graph = ggml_new_graph_custom(g, 16, false);
-        ggml_build_forward_expand(graph, y);
-        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
-            ggml_backend_alloc_ctx_tensors(g, backend), ggml_backend_buffer_free);
-        if (!buffer) throw std::runtime_error("Packed projection workspace allocation failed");
+        bool queued = device && async_decode && shape[0] == 1;
+        std::unique_ptr<Workspace> temporary;
+        Workspace * work;
+        if (queued) {
+            auto & entry = decode_plans[{name, shape[1]}];
+            if (!entry) entry = std::make_unique<Workspace>(w, name, shape, routed, backend);
+            work = entry.get();
+        } else {
+            temporary = std::make_unique<Workspace>(w, name, shape, routed, backend);
+            work = temporary.get();
+        }
+        auto [input, selected, y, graph] = work->nodes;
         auto output = x.attr("new_empty")(py::make_tuple(shape[0], routed ? 8 : 1, w->ne[1]));
+        if (queued) {
+            // Copies use the caller's Torch stream so its caching allocator
+            // owns the source/destination lifetime under ordinary stream rules.
+            auto stream = reinterpret_cast<cudaStream_t>(current_stream().attr("cuda_stream").cast<uintptr_t>());
+            auto ready_event = reinterpret_cast<cudaEvent_t>(ready->context);
+            auto done_event = reinterpret_cast<cudaEvent_t>(done->context);
+            // Protect reusable scratch even if the caller changed Torch streams.
+            check(cudaStreamWaitEvent(stream, copied, 0));
+            check(cudaMemcpyAsync(input->data, input_data, ggml_nbytes(input), cudaMemcpyDeviceToDevice, stream));
+            if (selected) check(cudaMemcpyAsync(selected->data, id_data, ggml_nbytes(selected), cudaMemcpyDeviceToDevice, stream));
+            check(cudaEventRecord(ready_event, stream));
+            ggml_backend_event_wait(backend, ready.get());
+            if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS)
+                throw std::runtime_error("Asynchronous packed projection failed: " + name);
+            ggml_backend_event_record(done.get(), backend);
+            check(cudaStreamWaitEvent(stream, done_event, 0));
+            check(cudaMemcpyAsync(data(output, true, "torch.float32"), y->data, ggml_nbytes(y), cudaMemcpyDeviceToDevice, stream));
+            check(cudaEventRecord(copied, stream));
+            return output;
+        }
         // The eager baseline explicitly synchronizes the PyTorch and ggml streams.
         if (device && cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("CUDA synchronization failed");
         transfer(input->data, input_data, ggml_nbytes(input), device);

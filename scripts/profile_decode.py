@@ -12,7 +12,7 @@ from time import perf_counter_ns
 import torch
 
 from inference_engine.checkpoint import ROOT
-from inference_engine.runtime import Runtime
+from inference_engine.runtime import EXECUTION_MODES, Runtime
 from inference_engine.transformers_forward import PackedExperts, PackedLinear
 
 
@@ -122,6 +122,7 @@ def main():
         type=Path,
         help="Summarize the eight-step CUDA capture exported to SQLite",
     )
+    parser.add_argument("--execution", choices=EXECUTION_MODES, default="eager")
     args = parser.parse_args()
     if args.summarize_nsys:
         print(json.dumps(timeline(args.summarize_nsys, 8), indent=2))
@@ -132,7 +133,7 @@ def main():
             ROOT / "experiment_results/profiling/arithmetic-forward-reference.json"
         ).read_text()
     )
-    runtime = Runtime(backend=args.backend)
+    runtime = Runtime(backend=args.backend, execution=args.execution)
     fwd = runtime.forward
     timer = None
     wrapped = []
@@ -148,7 +149,9 @@ def main():
     # Native matmul synchronizes before returning. Its wall time includes any
     # outstanding Torch GPU work it waits for, as well as its own GPU work.
     for measure_calls in (
-        [False, True] if timer and not args.nsys and not profiler else [False]
+        [False, True]
+        if timer and args.execution == "eager" and not args.nsys and not profiler
+        else [False]
     ):
         for m in wrapped:
             m.store = timer if measure_calls else fwd.store
@@ -199,6 +202,7 @@ def main():
         json.dumps(
             {
                 "backend": args.backend,
+                "execution": args.execution,
                 "steps_per_rep": count,
                 "nsys": args.nsys,
                 "results": results,

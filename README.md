@@ -44,6 +44,15 @@ The CLI and `--engine inkling` use the locked Transformers Inkling2LoopForCausal
 
 Use `--engine inkling-ggml` for the in-process libllama reference. Python owns prompt formatting, prefill chunking, KV reset, the single-token decode loop, stream parsing, and termination. The C++ binding calls the pinned libllama forward graph and categorical sampler directly. It uses three loop passes and the placement below. Each process verifies the entire GGUF against SHA-256 `78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae` before loading. The external benchmark adapter verifies the local artifact too. The external server operator must launch the recorded file.
 
+Both the CLI and the benchmark accept `--execution eager|async|graphs|async-graphs` for the Transformers engine. The default is the original eager baseline. For single-token GPU projections, `async` reuses packed workspaces and uses CUDA events between PyTorch and ggml streams. The `graphs` option replays fixed-shape GPU submodules, including loop message gates and routers, using a shared CUDA graph memory pool. The first single-token call captures the graphs, which survive request resets. CPU experts execute synchronously and the KV cache still grows dynamically. Use `async-graphs` to enable both optimizations.
+
+```sh
+uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy
+uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy --execution async-graphs
+uv run --locked python scripts/profile_decode.py --execution async-graphs
+uv run --locked python scripts/benchmark_single_turn.py --engine inkling --execution async-graphs --limit 1 --reps 1 --max-tokens 64
+```
+
 Run the following checks sequentially. Collect the trace while the tuned server below is running, then stop that server to release VRAM before running the two local checks.
 
 ```sh
