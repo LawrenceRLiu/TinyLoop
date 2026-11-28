@@ -205,3 +205,17 @@ One unseeded sampled request per question and configuration at three passes, cap
 - [Detailed stats](20261128T012330Z-inkling-ggml-d970385a/stats.json)
 - Mean throughput: 17.34 output tok/s
 - pass@1: 0.0% (1 problems)
+
+## 20261128T012747Z-inkling-160b926e
+
+- Status: completed
+- Source commit: `8b976151ff9885fbeb79ae741e8e7e6dcfc1f990`
+- Engine: inkling · 8b976151ff9885fbeb79ae741e8e7e6dcfc1f990 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 1 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 64 tokens
+- Configuration: Transformers eager Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8
+- Experiment notes: Instrumented Transformers eager baseline, short development run on AIME question 1, same cap and placement as the libllama reference.
+- [Detailed stats](20261128T012747Z-inkling-160b926e/stats.json)
+- Mean throughput: 4.77 output tok/s
+- pass@1: 0.0% (1 problems)
