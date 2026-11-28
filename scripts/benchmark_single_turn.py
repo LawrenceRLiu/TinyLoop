@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import platform
+import re
 import statistics
 import subprocess
 import time
@@ -32,10 +33,14 @@ def load_dataset(dataset):
     else:
         raise ValueError("Dataset must be aime2026 or a .jsonl or .parquet file")
     problems = [
-        (str(row.get("problem_idx", row.get("id", index))), row["problem"])
+        (
+            str(row.get("problem_idx", row.get("id", index))),
+            row["problem"],
+            row.get("answer"),
+        )
         for index, row in enumerate(rows, 1)
     ]
-    if not problems or len({key for key, _ in problems}) != len(problems):
+    if not problems or len({key for key, _, _ in problems}) != len(problems):
         raise ValueError("Dataset must contain problems with unique IDs")
     if dataset == "aime2026" and len(problems) != 30:
         raise ValueError("Expected all 30 AIME 2026 problems")
@@ -115,7 +120,9 @@ class ChatEngine:
 
         output_tokens = usage["completion_tokens"]
         decode_seconds = last_token - first_token if first_token is not None else None
-        output = json.dumps(["".join(reasoning), "".join(answer)], ensure_ascii=False)
+        answer_text = "".join(answer)
+        boxed = re.findall(r"\\boxed\s*\{\s*(\d{1,3})\s*\}", answer_text)
+        output = json.dumps(["".join(reasoning), answer_text], ensure_ascii=False)
         return {
             "ttft_ms": (first_token - start) * 1000
             if first_token is not None
@@ -134,6 +141,7 @@ class ChatEngine:
             "input_tokens": usage["prompt_tokens"],
             "output_tokens": output_tokens,
             "finish_reason": finish_reason,
+            "boxed_answer": int(boxed[-1]) if boxed else None,
             "output_sha256": hashlib.sha256(output.encode()).hexdigest(),
             "system_fingerprint": fingerprint,
         }
@@ -172,6 +180,8 @@ def summarize(rows, elapsed):
     }
     totals["aggregate_output_tok_s"] = totals["output_tokens"] / elapsed
     totals["requests_s"] = len(rows) / elapsed
+    scored = [row["correct"] for row in rows if row["correct"] is not None]
+    totals["accuracy"] = statistics.fmean(scored) if scored else None
     return metrics, totals
 
 
@@ -219,7 +229,8 @@ def record(path, result, commit):
             f"- Engine: {settings['engine']} · {settings['engine_revision']}\n"
             f"- Checkpoint: {settings['checkpoint']}\n"
             f"- Dataset: {result['dataset']['path']} · {result['dataset']['requests']} requests per rep\n"
-            f"- Settings: {settings['reps']} reps, reasoning {settings['reasoning_effort']}, "
+            f"- Settings: {settings['reps']} reps, {settings['loop_passes']} loop passes, "
+            f"reasoning {settings['reasoning_effort']}, "
             f"cap {settings['max_tokens']} tokens\n"
             f"- Configuration: {settings['server_config']}\n"
             f"- Experiment notes: {settings['notes']}\n"
@@ -277,6 +288,12 @@ def parse_args():
         help="Hypothesis or change from the comparison run",
     )
     parser.add_argument("--reasoning-effort", default="medium")
+    parser.add_argument(
+        "--loop-passes",
+        type=int,
+        default=3,
+        help="Architectural passes configured on the server (recorded as metadata)",
+    )
     parser.add_argument("--max-tokens", default=8192, type=int)
     parser.add_argument("--reps", default=3, type=int)
     parser.add_argument(
@@ -290,10 +307,12 @@ def parse_args():
         "--no-commit", action="store_true", help="Save and log without committing"
     )
     args = parser.parse_args()
-    if min(args.reps, args.max_tokens, args.timeout) <= 0 or (
+    if min(args.reps, args.max_tokens, args.timeout, args.loop_passes) <= 0 or (
         args.limit is not None and args.limit <= 0
     ):
-        parser.error("Reps, max tokens, timeout, and any limit must be positive")
+        parser.error(
+            "Reps, max tokens, timeout, loop passes, and any limit must be positive"
+        )
     if args.engine_revision is None:
         if args.engine != "llama.cpp":
             parser.error("--engine-revision is required for other engines")
@@ -356,8 +375,13 @@ def main():
             run = {"rep": rep, "requests": []}
             result["reps"].append(run)
             start = time.perf_counter()
-            for key, problem in problems:
+            for key, problem, expected in problems:
                 row = engine.generate(problem, args.max_tokens)
+                row["correct"] = (
+                    row["boxed_answer"] == int(expected)
+                    if expected is not None
+                    else None
+                )
                 run["requests"].append({"problem_id": key, **row})
                 print(
                     f"Rep {rep}/{args.reps} · {key} · {row['output_tokens']} tokens · "
@@ -372,8 +396,12 @@ def main():
 
         result["mean_metrics"] = mean_across_reps(result["reps"])
         result["mean_totals"] = {
-            key: statistics.fmean(rep["totals"][key] for rep in result["reps"])
-            for key in result["reps"][0]["totals"]
+            key: (
+                statistics.fmean(rep["totals"][key] for rep in result["reps"])
+                if value is not None
+                else None
+            )
+            for key, value in result["reps"][0]["totals"].items()
         }
         print_summary(
             "Mean across repetitions", result["mean_metrics"], result["mean_totals"]

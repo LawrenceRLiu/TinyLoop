@@ -60,3 +60,27 @@ Use `--limit 1 --reps 1 --max-tokens 32` for a smoke run and describe it in `--n
 - **Client decode tok/s** uses completion tokens after the first over the interval from first to last text delta. **Overall tok/s** divides completion tokens by request-to-stream-completion time. **Aggregate output tok/s** divides all output tokens by repetition wall time. Completion token counts include reasoning.
 - Each repetition reports mean, p50, p90, p99, and valid sample count. The final summary averages the corresponding statistics across repetitions. Per-request output hashes cover the reasoning and answer text and help identify divergent runs. Use token parity and logits for numerical validation.
 - A normal run writes `experiment_results/<run-id>/stats.json`, appends to `experiment_results/log.md`, and commits both. The JSON records the measured source commit, and the script prints the separate results commit. Use `git log -- experiment_results/<run-id>/stats.json` to recover it later. `--no-commit` saves the results and log for manual review.
+
+## Loop-depth ablations
+
+The shipped Inkling 2 Mini checkpoint runs three passes through its looped core. Benchmark that configuration first. For an architectural ablation, start a separate server with `--override-kv inkling2_loop.loop.count=int:2` appended to the same launch command, then pass `--loop-passes 2` and record the override in `--server-config`. The harness records the pass count. The server launch option sets it. Keep the reasoning effort and all other settings fixed. Report AIME accuracy (last boxed integer) and generated length alongside the timing metrics, since loop depth can change both the answer and how many tokens the model generates. Compare engine speedups at the same depth.
+
+llama.cpp rejects fewer than two passes on the fixed-loop model. For a native variable-depth sweep, Thinking Machines publishes a separate [variable-loop research checkpoint](https://huggingface.co/thinkingmachines/TML-d24-varloop-research). Treat results with that checkpoint as a separate experiment series.
+
+## CPU placement ablations
+
+Start a fresh server for each profile. In the launch command above, replace `--n-cpu-moe 16` with the selected placement flags. Keep `--n-gpu-layers 99 --fit off` and the rest of the configuration fixed.
+
+| Profile | Placement flags | Intended placement |
+| --- | --- | --- |
+| Last 16 blocks on CPU | Tensor override shown below | CPU for all weights in physical blocks 8–23, including attention and expert weights |
+| First 16 blocks' experts on CPU | `--n-cpu-moe 16` | CPU for routed expert weights in physical blocks 0–15, GPU for their attention weights |
+| All routed experts on CPU | `--cpu-moe` | CPU for routed expert weights across all blocks, GPU for attention weights |
+
+The regex uses alternation characters directly in the actual command:
+
+```sh
+--override-tensor '^blk\.([89]|1[0-9]|2[0-3])\.=CPU'
+```
+
+Record the exact placement flags in `--server-config`, set `--loop-passes 3` for the initial comparison, and note the profile and comparison run ID in `--notes`. The same number of CPU blocks can put different numbers of bytes on the CPU. Check the server's startup allocation and tensor placement logs before comparing. These profiles change weight placement. llama.cpp still schedules graph operations and KV buffers independently.
