@@ -7,7 +7,7 @@ import numpy as np
 from benchmark_single_turn import PROMPT_SUFFIX, load_dataset
 
 from inference_engine.checkpoint import ROOT, SHA256
-from inference_engine.runtime import Runtime
+from inference_engine.runtime import SHORT_CONV_MODES, Runtime
 
 
 def collect(runtime, prompt, count, *, chat, continuation=None):
@@ -32,10 +32,13 @@ def main():
     parser.add_argument("backend", choices=("ggml", "transformers"))
     parser.add_argument("out")
     parser.add_argument("--execution", default="eager")
+    parser.add_argument("--short-conv", choices=SHORT_CONV_MODES)
     parser.add_argument("--reference", help="NPZ produced by the ggml run")
     parser.add_argument("--aime-steps", type=int, default=32)
     args = parser.parse_args()
-    runtime = Runtime(backend=args.backend, execution=args.execution)
+    runtime = Runtime(
+        backend=args.backend, execution=args.execution, short_conv=args.short_conv
+    )
     golden = json.loads(
         (
             ROOT / "experiment_results/profiling/arithmetic-forward-reference.json"

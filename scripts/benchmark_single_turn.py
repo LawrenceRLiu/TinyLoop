@@ -185,6 +185,7 @@ class LocalEngine(ChatEngine):
             backend="transformers" if args.engine == "inkling" else "ggml",
             execution=args.execution,
             attention=args.attention,
+            short_conv=args.short_conv,
         )
 
     def events(self, payload):
@@ -444,6 +445,7 @@ def parse_args():
         choices=("flash", "eager", "eager-fp16-mask"),
         help="Self-attention implementation for the custom engine (default flash)",
     )
+    parser.add_argument("--short-conv", choices=("torch", "fused"))
     args = parser.parse_args()
     if args.warmup_requests < 0 or args.warmup_tokens < 1 or args.steady_after < 0:
         parser.error(
@@ -453,6 +455,8 @@ def parse_args():
         args.attention = "flash"
     if args.engine != "inkling" and args.attention is not None:
         parser.error("--attention applies to the inkling engine")
+    if args.engine != "inkling" and args.short_conv is not None:
+        parser.error("--short-conv applies to the inkling engine")
     if args.engine != "inkling" and args.execution != "eager":
         parser.error("--execution applies to the inkling engine")
     if min(args.reps, args.max_tokens, args.timeout, args.loop_passes) <= 0 or (
@@ -496,7 +500,8 @@ def parse_args():
             args.engine_revision += " / transformers " + __version__
             args.server_config = "Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8"
             args.server_config += (
-                f", execution {args.execution}, attention {args.attention}"
+                f", execution {args.execution}, attention {args.attention}, "
+                f"short convolution {args.short_conv or 'torch'}"
             )
     elif not args.server_config:
         parser.error("--server-config is required for external engines")

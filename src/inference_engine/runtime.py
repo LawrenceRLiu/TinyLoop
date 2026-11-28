@@ -11,6 +11,7 @@ from .checkpoint import CHECKPOINT, ROOT, verify
 
 ATTENTION_MODES = ("flash", "eager", "eager-fp16-mask")
 EXECUTION_MODES = ("eager", "async", "graphs", "async-graphs")
+SHORT_CONV_MODES = ("torch", "fused")
 
 
 class Runtime:
@@ -21,12 +22,21 @@ class Runtime:
         diagnostic=False,
         execution="eager",
         attention=None,
+        short_conv=None,
     ):
         if attention is not None and (
             attention not in ATTENTION_MODES or backend != "transformers"
         ):
             raise ValueError(f"Unsupported attention {attention} for {backend}")
         attention = attention or "flash"
+        if short_conv is not None and (
+            short_conv not in SHORT_CONV_MODES
+            or backend != "transformers"
+            or diagnostic
+        ):
+            raise ValueError(
+                f"Unsupported short convolution {short_conv} for {backend}"
+            )
         self.prefill_chunk = (
             64 if backend == "transformers" and attention == "flash" else 512
         )
@@ -47,6 +57,10 @@ class Runtime:
             self.forward = TransformersForward(
                 module.Forward(str(CHECKPOINT), False, True), execution, attention
             )
+            if short_conv == "fused":
+                from .short_convolution import install_short_convolution
+
+                install_short_convolution(self.forward.model, module._short_conv4)
         elif backend == "ggml":
             self.forward = module.Forward(str(CHECKPOINT), diagnostic)
         else:

@@ -48,6 +48,8 @@ Use `--engine inkling-ggml` for the in-process libllama reference. Python owns p
 
 Both the CLI and the benchmark accept `--execution eager|async|graphs|async-graphs` for the Transformers engine. The default execution mode uses eager dispatch. For single-token GPU projections, `async` reuses packed workspaces and uses CUDA events between PyTorch and ggml streams. The `graphs` option replays fixed-shape GPU submodules, including loop message gates and routers, using a shared CUDA graph memory pool. The first single-token call captures the graphs, which survive request resets. CPU experts execute synchronously and the KV cache still grows dynamically. Use `async-graphs` to enable both optimizations.
 
+Use `--short-conv fused` to run static FP32 four-tap convolutions with a single CUDA launch per call during cached single-token decode. The kernel updates the convolution history in place and applies the residual and output scale. The default `--short-conv torch` runs the Transformers implementation for comparison. Rebuild `_inkling` before using the fused option.
+
 ```sh
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy --execution async-graphs

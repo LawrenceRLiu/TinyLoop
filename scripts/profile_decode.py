@@ -14,7 +14,12 @@ import torch
 from decode_scopes import DecodeScopes
 
 from inference_engine.checkpoint import ROOT
-from inference_engine.runtime import ATTENTION_MODES, EXECUTION_MODES, Runtime
+from inference_engine.runtime import (
+    ATTENTION_MODES,
+    EXECUTION_MODES,
+    SHORT_CONV_MODES,
+    Runtime,
+)
 from inference_engine.transformers_forward import PackedExperts, PackedLinear
 
 
@@ -159,6 +164,7 @@ def main():
     )
     parser.add_argument("--execution", choices=EXECUTION_MODES, default="eager")
     parser.add_argument("--attention", choices=ATTENTION_MODES)
+    parser.add_argument("--short-conv", choices=SHORT_CONV_MODES)
     parser.add_argument(
         "--trace",
         type=Path,
@@ -194,7 +200,10 @@ def main():
         return
     profiler = cProfile.Profile() if args.python_profile else None
     runtime = Runtime(
-        backend=args.backend, execution=args.execution, attention=args.attention
+        backend=args.backend,
+        execution=args.execution,
+        attention=args.attention,
+        short_conv=args.short_conv,
     )
     if args.prefill_chunk is not None:
         runtime.prefill_chunk = args.prefill_chunk
@@ -295,6 +304,9 @@ def main():
                 "backend": args.backend,
                 "execution": args.execution,
                 "attention": args.attention or "flash",
+                "short_conv": (args.short_conv or "torch")
+                if args.backend == "transformers"
+                else None,
                 "steps_per_rep": count,
                 "discarded_prefix_decode_steps_per_rep": len(warmup),
                 "prefill_tokens": len(prompt_ids),
