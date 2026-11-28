@@ -637,3 +637,17 @@ The long-context microbenchmark pads AIME 2026 problem 1 to 1,273 prompt tokens 
 | All-loop and outer attention graphs | 38.35 | 26.08 | 15.50 |
 
 The extended graph reduced warmed latency by 52.2%. Each timed token used one loop replay and all 12 surrounding attention replays. The most recent capture step in each discarded warm-up took 125.73–126.28 ms, including the rest of that forward. [Per-repetition timings and parity counts](profiling/decode-context-buckets/stats.json)
+
+## 20261128T082308Z-inkling-1352ccde
+
+- Status: completed
+- Source commit: `dd1e3b756ed5e99676c85eeaa97839a3a9fad0a7`
+- Engine: inkling · dd1e3b756ed5e99676c85eeaa97839a3a9fad0a7 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 1 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 12 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention
+- Experiment notes: End-to-end smoke check of the default growing-context graph preset
+- [Detailed stats](20261128T082308Z-inkling-1352ccde/stats.json)
+- Mean throughput: 4.02 output tok/s
+- pass@1: 0.0% (1 problems)

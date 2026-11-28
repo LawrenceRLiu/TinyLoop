@@ -1,0 +1,306 @@
+{
+  "schema_version": 2,
+  "id": "20261128T082308Z-inkling-1352ccde",
+  "started_utc": "2026-11-28T08:23:08.161299+00:00",
+  "status": "completed",
+  "source_commit": "dd1e3b756ed5e99676c85eeaa97839a3a9fad0a7",
+  "source_worktree_status": "",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "settings": {
+    "dataset": "aime2026",
+    "engine": "inkling",
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model": null,
+    "checkpoint": "unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1",
+    "checkpoint_file": "/home/lawrence-liu/projects/inference-engine/baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf",
+    "engine_revision": "dd1e3b756ed5e99676c85eeaa97839a3a9fad0a7 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1",
+    "server_config": "Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention",
+    "notes": "End-to-end smoke check of the default growing-context graph preset",
+    "reasoning_effort": "medium",
+    "loop_passes": 3,
+    "max_tokens": 12,
+    "reps": 1,
+    "warmup_requests": 1,
+    "warmup_tokens": 6,
+    "steady_after": 4,
+    "limit": 1,
+    "offset": 0,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "min_p": 0.0,
+    "seed": null,
+    "timeout": 600,
+    "no_commit": false,
+    "execution": "async-graphs",
+    "attention": "flash",
+    "short_conv": "fused",
+    "rms_norm": "fused",
+    "graph_scope": "all-loops-attention",
+    "decode_path": "native-moe",
+    "checkpoint_sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae",
+    "concurrency": 1,
+    "prompt_suffix": "\n\nSolve the problem and give your final integer answer in \\boxed{}."
+  },
+  "dataset": {
+    "path": "data/aime2026/data/train-00000-of-00001.parquet",
+    "sha256": "ae72853349a46c5f08666feb42db2d09fb4ac4fd4768c726b29702df21c7768e",
+    "requests": 1
+  },
+  "warmup": [
+    {
+      "output_tokens": 6,
+      "prefill_ms": 1326.230619000853,
+      "e2e_ms": 1816.4349910002784,
+      "server_decode_tok_s": 10.772534539845266,
+      "finish_reason": "length"
+    }
+  ],
+  "reps": [
+    {
+      "rep": 1,
+      "seed": null,
+      "requests": [
+        {
+          "problem_id": "1",
+          "skipped_decode_steps": 4,
+          "steady_decode_tokens": 7,
+          "steady_decode_ms": 269.82251901063137,
+          "steady_decode_tok_s": 25.942979205987587,
+          "ttft_ms": 2540.847541000403,
+          "ttfat_ms": null,
+          "e2e_ms": 2982.3886200028937,
+          "prefill_ms": 2373.2735000012326,
+          "server_decode_ms": 600.3902040101821,
+          "server_decode_tok_s": 18.321418181921985,
+          "decode_tok_s": 24.913694601921353,
+          "overall_tok_s": 4.023620503215425,
+          "input_tokens": 183,
+          "output_tokens": 12,
+          "finish_reason": "length",
+          "boxed_answer": null,
+          "output_sha256": "55f654c4e181ec690bb2c321f8516dcbba68788e47ba1a4d84e29202739f35b0",
+          "system_fingerprint": null,
+          "correct": false
+        }
+      ],
+      "metrics": {
+        "steady_decode_tokens": {
+          "mean": 7.0,
+          "p50": 7.0,
+          "p90": 7.0,
+          "p99": 7.0,
+          "n": 1
+        },
+        "steady_decode_ms": {
+          "mean": 269.82251901063137,
+          "p50": 269.82251901063137,
+          "p90": 269.82251901063137,
+          "p99": 269.82251901063137,
+          "n": 1
+        },
+        "steady_decode_tok_s": {
+          "mean": 25.942979205987587,
+          "p50": 25.942979205987587,
+          "p90": 25.942979205987587,
+          "p99": 25.942979205987587,
+          "n": 1
+        },
+        "ttft_ms": {
+          "mean": 2540.847541000403,
+          "p50": 2540.847541000403,
+          "p90": 2540.847541000403,
+          "p99": 2540.847541000403,
+          "n": 1
+        },
+        "ttfat_ms": {
+          "mean": null,
+          "p50": null,
+          "p90": null,
+          "p99": null,
+          "n": 0
+        },
+        "e2e_ms": {
+          "mean": 2982.3886200028937,
+          "p50": 2982.3886200028937,
+          "p90": 2982.3886200028937,
+          "p99": 2982.3886200028937,
+          "n": 1
+        },
+        "prefill_ms": {
+          "mean": 2373.2735000012326,
+          "p50": 2373.2735000012326,
+          "p90": 2373.2735000012326,
+          "p99": 2373.2735000012326,
+          "n": 1
+        },
+        "server_decode_ms": {
+          "mean": 600.3902040101821,
+          "p50": 600.3902040101821,
+          "p90": 600.3902040101821,
+          "p99": 600.3902040101821,
+          "n": 1
+        },
+        "server_decode_tok_s": {
+          "mean": 18.321418181921985,
+          "p50": 18.321418181921985,
+          "p90": 18.321418181921985,
+          "p99": 18.321418181921985,
+          "n": 1
+        },
+        "decode_tok_s": {
+          "mean": 24.913694601921353,
+          "p50": 24.913694601921353,
+          "p90": 24.913694601921353,
+          "p99": 24.913694601921353,
+          "n": 1
+        },
+        "overall_tok_s": {
+          "mean": 4.023620503215425,
+          "p50": 4.023620503215425,
+          "p90": 4.023620503215425,
+          "p99": 4.023620503215425,
+          "n": 1
+        },
+        "input_tokens": {
+          "mean": 183.0,
+          "p50": 183.0,
+          "p90": 183.0,
+          "p99": 183.0,
+          "n": 1
+        },
+        "output_tokens": {
+          "mean": 12.0,
+          "p50": 12.0,
+          "p90": 12.0,
+          "p99": 12.0,
+          "n": 1
+        }
+      },
+      "totals": {
+        "requests": 1,
+        "wall_s": 2.9824735109941685,
+        "output_tokens": 12,
+        "length_cap_hits": 1,
+        "aggregate_output_tok_s": 4.023505977761378,
+        "requests_s": 0.3352921648134481,
+        "pooled_steady_decode_tok_s": 25.942979205987587,
+        "accuracy": 0.0
+      }
+    }
+  ],
+  "mean_metrics": {
+    "steady_decode_tokens": {
+      "mean": 7.0,
+      "p50": 7.0,
+      "p90": 7.0,
+      "p99": 7.0,
+      "n": 1.0
+    },
+    "steady_decode_ms": {
+      "mean": 269.82251901063137,
+      "p50": 269.82251901063137,
+      "p90": 269.82251901063137,
+      "p99": 269.82251901063137,
+      "n": 1.0
+    },
+    "steady_decode_tok_s": {
+      "mean": 25.942979205987587,
+      "p50": 25.942979205987587,
+      "p90": 25.942979205987587,
+      "p99": 25.942979205987587,
+      "n": 1.0
+    },
+    "ttft_ms": {
+      "mean": 2540.847541000403,
+      "p50": 2540.847541000403,
+      "p90": 2540.847541000403,
+      "p99": 2540.847541000403,
+      "n": 1.0
+    },
+    "ttfat_ms": {
+      "mean": null,
+      "p50": null,
+      "p90": null,
+      "p99": null,
+      "n": 0.0
+    },
+    "e2e_ms": {
+      "mean": 2982.3886200028937,
+      "p50": 2982.3886200028937,
+      "p90": 2982.3886200028937,
+      "p99": 2982.3886200028937,
+      "n": 1.0
+    },
+    "prefill_ms": {
+      "mean": 2373.2735000012326,
+      "p50": 2373.2735000012326,
+      "p90": 2373.2735000012326,
+      "p99": 2373.2735000012326,
+      "n": 1.0
+    },
+    "server_decode_ms": {
+      "mean": 600.3902040101821,
+      "p50": 600.3902040101821,
+      "p90": 600.3902040101821,
+      "p99": 600.3902040101821,
+      "n": 1.0
+    },
+    "server_decode_tok_s": {
+      "mean": 18.321418181921985,
+      "p50": 18.321418181921985,
+      "p90": 18.321418181921985,
+      "p99": 18.321418181921985,
+      "n": 1.0
+    },
+    "decode_tok_s": {
+      "mean": 24.913694601921353,
+      "p50": 24.913694601921353,
+      "p90": 24.913694601921353,
+      "p99": 24.913694601921353,
+      "n": 1.0
+    },
+    "overall_tok_s": {
+      "mean": 4.023620503215425,
+      "p50": 4.023620503215425,
+      "p90": 4.023620503215425,
+      "p99": 4.023620503215425,
+      "n": 1.0
+    },
+    "input_tokens": {
+      "mean": 183.0,
+      "p50": 183.0,
+      "p90": 183.0,
+      "p99": 183.0,
+      "n": 1.0
+    },
+    "output_tokens": {
+      "mean": 12.0,
+      "p50": 12.0,
+      "p90": 12.0,
+      "p99": 12.0,
+      "n": 1.0
+    }
+  },
+  "mean_totals": {
+    "requests": 1.0,
+    "wall_s": 2.9824735109941685,
+    "output_tokens": 12.0,
+    "length_cap_hits": 1.0,
+    "aggregate_output_tok_s": 4.023505977761378,
+    "requests_s": 0.3352921648134481,
+    "pooled_steady_decode_tok_s": 25.942979205987587,
+    "accuracy": 0.0
+  },
+  "pass_rates": {
+    "pass@1": {
+      "rate": 0.0,
+      "problems": 1
+    },
+    "pass@3": {
+      "rate": null,
+      "problems": 0
+    }
+  },
+  "finished_utc": "2026-11-28T08:23:12.964979+00:00"
+}
