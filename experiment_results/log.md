@@ -592,3 +592,29 @@ The GPU loop is within 1.83 ms of llama.cpp under Nsight. The surrounding layers
 The long CUDA API span overlapping the all-pass replay belongs to a 64-byte device-to-host copy in the first following CPU expert call. CUPTI correlates an average 12.44 ms host call with 1.24 µs of device copy activity. The CPU call is waiting for the queued GPU work.
 
 Both graph scopes matched the default bit for bit on 57 full-vocabulary logit rows. They also matched FP16 KV, FP32 convolution history, and cache lengths for all 36 loop visits at eight positions around the 256-token boundary.
+
+## CUDA graphs for attention in the CPU-expert layers
+
+Source `db38909`. `--graph-scope all-loops-attention` adds one CUDA graph per attention block in layers 0–5 and 18–23. The graphs include packed projections, key/value short convolution, positional bias, FP16 KV writes, Flash Attention and the gated output projection. Attention inputs and position are staged for replay. Residuals, routing and CPU expert computation follow the existing schedule. The 36 GPU loop visits continue to use one graph.
+
+Both custom modes used the pinned checkpoint and identical AIME problem 1 inputs and expert placement. Each of three windows prefills 183 tokens, discards 16 forced decode forwards and times eight more single-token forwards. The tuned llama.cpp wall time is reused from the earlier matched run.
+
+| Mode | Forward ms/token | Forwards/s | Routed CPU compute ms/token |
+| --- | ---: | ---: | ---: |
+| All-loop graph, repeated | 46.93 | 21.31 | 15.34 |
+| All-loop plus outer attention graphs | 38.11 | 26.24 | 15.55 |
+| Tuned llama.cpp | 33.44 | 29.90 | 15.48 |
+
+Outer attention capture cut warmed latency by 18.8%. All 12 attention graphs replayed on each measured forward. The forward containing capture took 139.61–161.97 ms, compared with 128.36–151.98 ms for the all-loop graph alone. Capture occurs per request after two ordinary forwards and falls back at query position 256.
+
+| Nsight submissions per forward | All-loop graph | With outer attention graphs | Tuned llama.cpp |
+| --- | ---: | ---: | ---: |
+| Direct kernel launches in attention scope | 460 | 0 | 0 |
+| Direct kernel launches, whole forward | 656 | 124 | 0 |
+| CUDA graph launches, whole forward | 54 | 50 | 32 |
+| Async copy calls, whole forward | 212 | 208 | 57 |
+| Traced wall time | 57.12 ms | 43.07 ms | 34.61 ms |
+
+The attention call now stages its inputs and submits the replay. The graph contains the previous dynamic convolution and KV-update launches as well. The remaining 124 direct kernel submissions are outside these attention blocks, including model setup, RMSNorm and the convolutions after attention and MoE. The separate untraced comparison is 4.66 ms per forward behind tuned llama.cpp. [Timeline PNG](profiling/outer-attention-graphs/decode-timeline.png) · [Perfetto trace](profiling/outer-attention-graphs/decode-perfetto.json.gz) · [Timings and launch counts](profiling/outer-attention-graphs/stats.json)
+
+Parity matched all 57 full-vocabulary logit rows bit for bit. FP16 KV, FP32 convolution history and cache lengths matched for all 48 cache entries at eight positions around the cutoff. The outer graphs replayed at positions 253–255 and regular attention handled positions 256–258.
