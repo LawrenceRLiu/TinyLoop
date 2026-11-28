@@ -2,6 +2,24 @@
 
 Each entry records the code revision measured, engine and checkpoint pins, run settings, and a link to the per-request results. Find the corresponding result commit with `git log -- experiment_results/<run-id>/stats.json`. Use the notes field to name the comparison run and state the hypothesis or ablation.
 
+
+## Placement fit and smoke summary
+
+All smoke runs used AIME 2026 problem 1, a 128-token cap, medium reasoning, greedy decoding, a 12,288-token context, and FP16 KV. All reached the cap before an answer, so TTFAT is absent. These are single-request measurements. Three full AIME repetitions per configuration are the baseline protocol.
+
+| Placement | Passes | Startup free VRAM | Server decode tok/s | E2E | Result commit |
+| --- | ---: | ---: | ---: | ---: | --- |
+| All physical blocks’ weights on CPU, default host op offload | 3 | 709 MiB | 6.51 | 25.33 s | `2dfc2d9` |
+| Last 12 full blocks on CPU | 3 | 727 MiB | 10.91 | 15.32 s | `f56166c` |
+| Loop-first expert placement, 13 CPU expert blocks | 3 | 901 MiB | 26.00 | 6.65 s | `c5f6bf0` |
+| Same 13 CPU expert blocks | 2 | 1,065 MiB | 31.68 | 5.57 s | `5a4b935` |
+| Loop-first expert placement, all 12 looped expert blocks on GPU | 3 | 337 MiB | 28.29 | 6.00 s | `10f0da7` |
+| Loop-first full-block placement, 13 full blocks on GPU | 3 | 433 MiB | 20.41 | 7.97 s | `9da3964` |
+
+- With the default 512-token physical prefill batch and host op offload enabled, probes with 12, 18, 21, 23, and 24 full CPU blocks failed CUDA scratch allocation. At a 64-token microbatch, expert-only probes with 18–24 CPU expert blocks peaked at a 329 MiB startup margin against the initial 384 MiB target.
+- Disabling host op offload with the 64-token microbatch reduced the measured CUDA scratch buffer to about 172 MiB for the selected placements. Moving one more full block to GPU in the contiguous profile left 142 MiB free at startup. Moving one more expert block to GPU in the tight-fit profile left 132 MiB, even with more VRAM already free before launch. The documented profiles leave additional operating headroom.
+- Same-depth full-block and expert-only runs produced different output hashes on this smoke prompt. Use the results to choose a baseline placement and verify numerical parity before attributing a lossless speedup to an engine change.
+
 ## 20261128T002803Z-llama.cpp-00537dc3
 
 - Status: completed

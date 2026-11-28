@@ -30,13 +30,15 @@ The default dataset path is `data/aime2026/data/train-00000-of-00001.parquet`. U
 
 ## Run the baseline
 
-Start the server in a separate terminal with access to the GPU. Use one inference slot and FP16 KV. The example offloads the first 16 layers' expert weights to CPU. Record any change to that configuration in the benchmark command.
+Start the server in a separate terminal with access to the GPU. Use one inference slot and FP16 KV. The example keeps the looped blocks’ experts and all attention weights on GPU. It moves the experts in non-looped blocks 0–5 and 18–23 to CPU. The 64-token prefill microbatch and `--no-op-offload` kept CUDA scratch space under control on the RTX 3080.
 
 ```sh
 baselines/llama.cpp/build/bin/llama-server \
   -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf \
   --host 127.0.0.1 --port 8080 --parallel 1 --ctx-size 12288 \
-  --n-gpu-layers 99 --n-cpu-moe 16 --fit off --flash-attn on \
+  --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off \
+  --no-op-offload --flash-attn on \
+  --override-tensor '^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU' \
   --cache-type-k f16 --cache-type-v f16 --cache-ram 0 \
   --no-cache-prompt --no-context-shift --threads 8 --threads-batch 8
 ```
@@ -47,7 +49,7 @@ Then run the benchmark from a clean commit. It defaults to three repetitions of 
 uv run --locked python scripts/benchmark_single_turn.py \
   --checkpoint 'unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1' \
   --checkpoint-file baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf \
-  --server-config 'llama-server --host 127.0.0.1 --port 8080 --parallel 1 --ctx-size 12288 --n-gpu-layers 99 --n-cpu-moe 16 --fit off --flash-attn on --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --threads 8 --threads-batch 8' \
+  --server-config "llama-server -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 8080 --parallel 1 --ctx-size 12288 --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off --no-op-offload --flash-attn on --override-tensor '^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU' --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --threads 8 --threads-batch 8" \
   --notes 'Stock upstream CUDA baseline'
 ```
 
@@ -69,18 +71,17 @@ llama.cpp rejects fewer than two passes on the fixed-loop model. For a native va
 
 ## CPU placement ablations
 
-Start a fresh server for each profile. In the launch command above, replace `--n-cpu-moe 16` with the selected placement flags. Keep `--n-gpu-layers 99 --fit off` and the rest of the configuration fixed.
-
-| Profile | Placement flags | Intended placement |
-| --- | --- | --- |
-| Last 16 blocks on CPU | Tensor override shown below | CPU for all weights in physical blocks 8–23, including attention and expert weights |
-| First 16 blocks' experts on CPU | `--n-cpu-moe 16` | CPU for routed expert weights in physical blocks 0–15, GPU for their attention weights |
-| All routed experts on CPU | `--cpu-moe` | CPU for routed expert weights across all blocks, GPU for attention weights |
-
-The regex uses alternation characters directly in the actual command:
+Start a fresh server for each profile. Replace the placement argument in the launch command with one of the following.
 
 ```sh
---override-tensor '^blk\.([89]|1[0-9]|2[0-3])\.=CPU'
+# Full blocks 12–23 on CPU
+--override-tensor '^blk\.(1[2-9]|2[0-3])\.=CPU'
+
+# Full blocks 0–4 and 18–23 on CPU. All looped blocks plus block 5 stay on GPU.
+--override-tensor '^blk\.([0-4]|1[89]|2[0-3])\.=CPU'
+
+# Extra VRAM headroom for expert-only placement. Also offload the experts of looped block 6.
+--override-tensor '^blk\.([0-6]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU'
 ```
 
-Record the exact placement flags in `--server-config`, set `--loop-passes 3` for the initial comparison, and note the profile and comparison run ID in `--notes`. The same number of CPU blocks can put different numbers of bytes on the CPU. Check the server's startup allocation and tensor placement logs before comparing. These profiles change weight placement. llama.cpp still schedules graph operations and KV buffers independently.
+Keep the checkpoint, loop depth, context, microbatch, and KV dtype fixed when comparing placement. Record the exact flags in `--server-config`. Check the allocation logs when tuning for another machine or a different context budget. The flags override weight buffers. The runtime schedules operations and KV buffers independently. See [the experiment log](experiment_results/log.md) for the measured fits and smoke timings.
