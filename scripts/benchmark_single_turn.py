@@ -186,6 +186,8 @@ class LocalEngine(ChatEngine):
             execution=args.execution,
             attention=args.attention,
             short_conv=args.short_conv,
+            rms_norm=args.rms_norm,
+            graph_scope=args.graph_scope,
         )
 
     def events(self, payload):
@@ -446,6 +448,8 @@ def parse_args():
         help="Self-attention implementation for the custom engine (default flash)",
     )
     parser.add_argument("--short-conv", choices=("torch", "fused"))
+    parser.add_argument("--rms-norm", choices=("torch", "fused"))
+    parser.add_argument("--graph-scope", choices=("module", "experts"))
     args = parser.parse_args()
     if args.warmup_requests < 0 or args.warmup_tokens < 1 or args.steady_after < 0:
         parser.error(
@@ -457,6 +461,12 @@ def parse_args():
         parser.error("--attention applies to the inkling engine")
     if args.engine != "inkling" and args.short_conv is not None:
         parser.error("--short-conv applies to the inkling engine")
+    if args.engine != "inkling" and args.rms_norm is not None:
+        parser.error("--rms-norm applies to the inkling engine")
+    if args.graph_scope is not None and (
+        args.engine != "inkling" or args.execution not in ("graphs", "async-graphs")
+    ):
+        parser.error("--graph-scope requires the inkling engine with graph execution")
     if args.engine != "inkling" and args.execution != "eager":
         parser.error("--execution applies to the inkling engine")
     if min(args.reps, args.max_tokens, args.timeout, args.loop_passes) <= 0 or (
@@ -501,8 +511,11 @@ def parse_args():
             args.server_config = "Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8"
             args.server_config += (
                 f", execution {args.execution}, attention {args.attention}, "
-                f"short convolution {args.short_conv or 'torch'}"
+                f"short convolution {args.short_conv or 'torch'}, "
+                f"RMSNorm {args.rms_norm or 'torch'}"
             )
+            if args.execution in ("graphs", "async-graphs"):
+                args.server_config += f", graph scope {args.graph_scope or 'module'}"
     elif not args.server_config:
         parser.error("--server-config is required for external engines")
     if args.engine_revision is None:

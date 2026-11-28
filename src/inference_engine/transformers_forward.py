@@ -42,36 +42,59 @@ class PackedExperts(nn.Module):
         self.store = store
         self.device = "cuda" if 6 <= layer < 18 else "cpu"
         self.prefix = f"blk.{layer}.ffn_"
-        self.activation = activation
-        for projection in ("gate_up", "down"):
-            scale = tensors.get(self.prefix + projection + "_exps.scale")
-            self.register_buffer(
-                projection + "_scale",
-                None
-                if scale is None
-                else torch.from_numpy(scale.data.copy()).reshape(-1).to(self.device),
-            )
-
-    def project(self, projection, x, ids):
-        y = self.store.matmul(
-            self.prefix + projection + "_exps.weight", x.contiguous(), ids
+        self.activate = ExpertActivation(
+            activation, self.load_scale(tensors, "gate_up")
         )
-        scale = getattr(self, projection + "_scale")
-        if scale is not None:
-            y = y * scale[ids.long()].unsqueeze(-1)
-        return y
+        self.combine = ExpertOutput(self.load_scale(tensors, "down"))
+
+    def load_scale(self, tensors, projection):
+        scale = tensors.get(self.prefix + projection + "_exps.scale")
+        return (
+            None
+            if scale is None
+            else torch.from_numpy(scale.data.copy()).reshape(-1).to(self.device)
+        )
 
     def forward(self, x, selected, weights):
         ids = selected.to(device=self.device, dtype=torch.int32).contiguous()
-        gate, up = self.project("gate_up", x.to(self.device).unsqueeze(1), ids).chunk(
-            2, dim=-1
+        gate_up = self.store.matmul(
+            self.prefix + "gate_up_exps.weight",
+            x.to(self.device).unsqueeze(1).contiguous(),
+            ids,
         )
-        y = self.project("down", self.activation(gate, up), ids)
-        y = y * weights.to(self.device).unsqueeze(-1)
+        down = self.store.matmul(
+            self.prefix + "down_exps.weight",
+            self.activate(gate_up, ids).contiguous(),
+            ids,
+        )
+        return self.combine(down, ids, weights.to(self.device)).to(x.device)
+
+
+class ExpertActivation(nn.Module):
+    def __init__(self, activation, scale):
+        super().__init__()
+        self.activation = activation
+        self.register_buffer("scale", scale)
+
+    def forward(self, gate_up, ids):
+        if self.scale is not None:
+            gate_up = gate_up * self.scale[ids.long()].unsqueeze(-1)
+        return self.activation(*gate_up.chunk(2, dim=-1))
+
+
+class ExpertOutput(nn.Module):
+    def __init__(self, scale):
+        super().__init__()
+        self.register_buffer("scale", scale)
+
+    def forward(self, down, ids, weights):
+        if self.scale is not None:
+            down = down * self.scale[ids.long()].unsqueeze(-1)
+        y = down * weights.unsqueeze(-1)
         result = y[:, 0]
         for expert in range(1, y.shape[1]):
             result = result + y[:, expert]
-        return result.to(x.device)
+        return result
 
 
 class RowEmbedding(nn.Module):
@@ -191,7 +214,9 @@ def load_model(store):
 
 
 class TransformersForward:
-    def __init__(self, store, execution="eager", attention="flash"):
+    def __init__(
+        self, store, execution="eager", attention="flash", graph_scope="module"
+    ):
         from .attention import install_attention
 
         self.attention = attention
@@ -204,7 +229,7 @@ class TransformersForward:
         if execution in ("graphs", "async-graphs"):
             from .decode_graphs import install_decode_graphs
 
-            install_decode_graphs(self.model)
+            install_decode_graphs(self.model, graph_scope)
         self.reset()
 
     def reset(self):

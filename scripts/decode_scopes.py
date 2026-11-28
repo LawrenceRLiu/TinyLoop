@@ -18,6 +18,8 @@ def module_scope(path, module):
     if kind == "Inkling2LoopRMSNorm":
         return "rms_norm"
     if kind == "DecodeGraph":
+        if name in ("activate", "combine"):
+            return None
         return "router" if name == "gate" else "residual_and_message_mixing"
     if ".self_attn." in path:
         if name in ("q_proj", "k_proj", "v_proj", "o_proj"):

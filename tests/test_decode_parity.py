@@ -46,7 +46,14 @@ def traces(pytestconfig, tmp_path_factory):
         pytest.skip("full-checkpoint test on RTX 3080, enable with --gpu-parity")
     folder = tmp_path_factory.mktemp("parity")
     results = {}
-    for name in ("reference", "eager", "optimized", "restart", "fused_short_conv"):
+    for name in (
+        "reference",
+        "eager",
+        "optimized",
+        "restart",
+        "fused_short_conv",
+        "expanded",
+    ):
         path = folder / f"{name}.npz"
         args = [
             sys.executable,
@@ -58,10 +65,12 @@ def traces(pytestconfig, tmp_path_factory):
         ]
         if name != "reference":
             args.extend(["--reference", str(folder / "reference.npz")])
-        if name in ("optimized", "restart", "fused_short_conv"):
+        if name in ("optimized", "restart", "fused_short_conv", "expanded"):
             args.extend(["--execution", "async-graphs"])
-        if name == "fused_short_conv":
+        if name in ("fused_short_conv", "expanded"):
             args.extend(["--short-conv", "fused"])
+        if name == "expanded":
+            args.extend(["--rms-norm", "fused", "--graph-scope", "experts"])
         subprocess.run(args, cwd=ROOT, check=True)
         results[name] = np.load(path)
     yield results
@@ -72,7 +81,7 @@ def traces(pytestconfig, tmp_path_factory):
 @pytest.mark.parametrize("case", ["arithmetic", "aime"])
 def test_greedy_repeats_and_execution_modes(traces, case):
     eager = traces["eager"]
-    for name in ("optimized", "restart", "fused_short_conv"):
+    for name in ("optimized", "restart", "fused_short_conv", "expanded"):
         np.testing.assert_array_equal(
             traces[name][case].view("u4"), eager[case].view("u4")
         )

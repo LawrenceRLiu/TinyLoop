@@ -17,6 +17,8 @@ from inference_engine.checkpoint import ROOT
 from inference_engine.runtime import (
     ATTENTION_MODES,
     EXECUTION_MODES,
+    GRAPH_SCOPES,
+    RMS_NORM_MODES,
     SHORT_CONV_MODES,
     Runtime,
 )
@@ -204,6 +206,8 @@ def main():
     parser.add_argument("--execution", choices=EXECUTION_MODES, default="eager")
     parser.add_argument("--attention", choices=ATTENTION_MODES)
     parser.add_argument("--short-conv", choices=SHORT_CONV_MODES)
+    parser.add_argument("--rms-norm", choices=RMS_NORM_MODES)
+    parser.add_argument("--graph-scope", choices=GRAPH_SCOPES)
     parser.add_argument(
         "--trace",
         type=Path,
@@ -247,6 +251,8 @@ def main():
         execution=args.execution,
         attention=args.attention,
         short_conv=args.short_conv,
+        rms_norm=args.rms_norm,
+        graph_scope=args.graph_scope,
     )
     if args.prefill_chunk is not None:
         runtime.prefill_chunk = args.prefill_chunk
@@ -354,6 +360,12 @@ def main():
                 "attention": args.attention or "flash",
                 "short_conv": (args.short_conv or "torch")
                 if args.backend == "transformers"
+                else None,
+                "rms_norm": (args.rms_norm or "torch")
+                if args.backend == "transformers"
+                else None,
+                "graph_scope": (args.graph_scope or "module")
+                if args.execution in ("graphs", "async-graphs")
                 else None,
                 "steps_per_rep": count,
                 "discarded_prefix_decode_steps_per_rep": len(warmup),

@@ -11,17 +11,18 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
 
 
 class DecodeGraph(nn.Module):
-    def __init__(self, module, capture_stream, pool):
+    def __init__(self, module, capture_stream, pool, *, tokens_first=False):
         super().__init__()
         self.inner = module
         self.stream = capture_stream
         self.pool = pool
+        self.tokens_first = tokens_first
         self.plans = {}
 
     def forward(self, *args):
         # A router sees [tokens, width]; the other modules start with [1, seq, ...].
         x = args[0]
-        if (x.shape[0] if x.ndim == 2 else x.shape[1]) != 1:
+        if x.shape[0 if self.tokens_first or x.ndim == 2 else 1] != 1:
             return self.inner(*args)
         key = tuple(
             (v.shape, v.stride(), v.dtype) if isinstance(v, torch.Tensor) else v
@@ -57,8 +58,8 @@ class DecodeGraph(nn.Module):
         return outputs.clone()
 
 
-def install_decode_graphs(model):
-    from .transformers_forward import PackedLinear
+def install_decode_graphs(model, graph_scope):
+    from .transformers_forward import PackedExperts, PackedLinear
 
     stream = torch.cuda.Stream()
     pool = torch.cuda.graph_pool_handle()
@@ -73,3 +74,14 @@ def install_decode_graphs(model):
             isinstance(m, PackedLinear) for m in module.modules()
         ):
             model.set_submodule(name, DecodeGraph(module, stream, pool))
+        if (
+            graph_scope == "experts"
+            and isinstance(module, PackedExperts)
+            and module.device == "cuda"
+        ):
+            module.activate = DecodeGraph(
+                module.activate, stream, pool, tokens_first=True
+            )
+            module.combine = DecodeGraph(
+                module.combine, stream, pool, tokens_first=True
+            )

@@ -17,6 +17,7 @@ namespace py = pybind11;
 using Tokens = std::vector<llama_token>;
 void short_conv4(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t output,
                  int channels, uintptr_t stream);
+void rms_norm_2304(uintptr_t input, uintptr_t weight, uintptr_t output, float eps, uintptr_t stream);
 template <typename T, void (*Free)(T *)>
 using Handle = std::unique_ptr<T, decltype(Free)>;
 
@@ -234,6 +235,7 @@ public:
 
 PYBIND11_MODULE(_inkling, m) {
     m.def("_short_conv4", &short_conv4);
+    m.def("_rms_norm_2304", &rms_norm_2304);
     py::class_<Forward>(m, "Forward").def(py::init<const std::string &, bool, bool>(), py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false)
         .def("attention", &Forward::attention)
         .def("enable_async", &Forward::enable_async).def("matmul", &Forward::matmul).def("tokenize", &Forward::tokenize).def("chat_template", &Forward::chat_template)

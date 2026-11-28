@@ -50,6 +50,8 @@ Both the CLI and the benchmark accept `--execution eager|async|graphs|async-grap
 
 Use `--short-conv fused` to run static FP32 four-tap convolutions with a single CUDA launch per call during cached single-token decode. The kernel updates the convolution history in place and applies the residual and output scale. The default `--short-conv torch` runs the Transformers implementation for comparison. Rebuild `_inkling` before using the fused option.
 
+Use `--rms-norm fused` to run one CUDA kernel per supported single-token FP32 weighted RMSNorm using the locked PyTorch reduction order. With graph execution enabled, `--graph-scope experts` also captures the GPU expert activation and output reduction between packed projections. Both flags are independent ablations. The defaults are `--rms-norm torch` and `--graph-scope module`.
+
 ```sh
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy
 uv run --locked python scripts/check_execution.py /tmp/inkling-eager.npy --execution async-graphs

@@ -12,6 +12,8 @@ from .checkpoint import CHECKPOINT, ROOT, verify
 ATTENTION_MODES = ("flash", "eager", "eager-fp16-mask")
 EXECUTION_MODES = ("eager", "async", "graphs", "async-graphs")
 SHORT_CONV_MODES = ("torch", "fused")
+RMS_NORM_MODES = ("torch", "fused")
+GRAPH_SCOPES = ("module", "experts")
 
 
 class Runtime:
@@ -23,6 +25,8 @@ class Runtime:
         execution="eager",
         attention=None,
         short_conv=None,
+        rms_norm=None,
+        graph_scope=None,
     ):
         if attention is not None and (
             attention not in ATTENTION_MODES or backend != "transformers"
@@ -44,6 +48,18 @@ class Runtime:
             execution != "eager" and backend != "transformers"
         ):
             raise ValueError(f"Unsupported execution mode {execution} for {backend}")
+        if rms_norm is not None and (
+            rms_norm not in RMS_NORM_MODES or backend != "transformers" or diagnostic
+        ):
+            raise ValueError(f"Unsupported RMSNorm {rms_norm} for {backend}")
+        if graph_scope is not None and (
+            graph_scope not in GRAPH_SCOPES
+            or backend != "transformers"
+            or execution not in ("graphs", "async-graphs")
+        ):
+            raise ValueError(
+                f"Unsupported graph scope {graph_scope} for {backend} {execution}"
+            )
         verify()
         library = ROOT / "build/_inkling.so"
         if not library.is_file():
@@ -55,12 +71,19 @@ class Runtime:
             from .transformers_forward import TransformersForward
 
             self.forward = TransformersForward(
-                module.Forward(str(CHECKPOINT), False, True), execution, attention
+                module.Forward(str(CHECKPOINT), False, True),
+                execution,
+                attention,
+                graph_scope=graph_scope or "module",
             )
             if short_conv == "fused":
                 from .short_convolution import install_short_convolution
 
                 install_short_convolution(self.forward.model, module._short_conv4)
+            if rms_norm == "fused":
+                from .rms_norm import install_rms_norm
+
+                install_rms_norm(self.forward.model, module._rms_norm_2304)
         elif backend == "ggml":
             self.forward = module.Forward(str(CHECKPOINT), diagnostic)
         else:

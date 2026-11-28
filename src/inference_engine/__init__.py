@@ -1,7 +1,14 @@
 def main():
     import argparse
 
-    from .runtime import ATTENTION_MODES, EXECUTION_MODES, SHORT_CONV_MODES, Runtime
+    from .runtime import (
+        ATTENTION_MODES,
+        EXECUTION_MODES,
+        GRAPH_SCOPES,
+        RMS_NORM_MODES,
+        SHORT_CONV_MODES,
+        Runtime,
+    )
 
     parser = argparse.ArgumentParser(
         description="Generate with the pinned Inkling Q4 baseline"
@@ -12,9 +19,15 @@ def main():
     parser.add_argument("--execution", choices=EXECUTION_MODES, default="eager")
     parser.add_argument("--attention", choices=ATTENTION_MODES, default="flash")
     parser.add_argument("--short-conv", choices=SHORT_CONV_MODES)
+    parser.add_argument("--rms-norm", choices=RMS_NORM_MODES)
+    parser.add_argument("--graph-scope", choices=GRAPH_SCOPES)
     args = parser.parse_args()
     runtime = Runtime(
-        execution=args.execution, attention=args.attention, short_conv=args.short_conv
+        execution=args.execution,
+        attention=args.attention,
+        short_conv=args.short_conv,
+        rms_norm=args.rms_norm,
+        graph_scope=args.graph_scope,
     )
     for event in runtime.stream(args.prompt, args.max_tokens, args.reasoning_effort):
         delta = event["choices"][0]["delta"]
