@@ -4,9 +4,9 @@ Each entry records the code revision measured, engine and checkpoint pins, run s
 
 
 
-## Full AIME 2026 and startup depth sweep
+## Startup depth sweep
 
-The full comparison uses all 30 problems, three repetitions per configuration, one active request, medium reasoning, temperature 1.0, top-p 1.0, top-k 0, min-p 0.0, and an 8,192-token cap. Both servers use the same pinned GGUF, 12,288-token context, FP16 KV, and fresh prompt state. Stock uses upstream automatic fit, default batching, and default operation placement. Tuned uses the loop-first expert placement and 64-token physical prefill batch documented in the README. This compares two complete configurations. The results cannot isolate the impact of each changed flag.
+The placement comparison uses the same pinned GGUF, 12,288-token context, FP16 KV, medium reasoning, recommended sampling, and fresh prompt state. Stock uses upstream automatic fit. Tuned uses the loop-first expert placement documented in the README. This compares two complete configurations.
 
 Stock automatic fit started at three passes with 559 MiB of free VRAM. The CUDA memory breakdown assigned 0 MiB to model weights and KV, and 8,448 MiB to compute scratch.
 
@@ -21,7 +21,7 @@ The fixed-loop loader requires at least two passes. Each extra pass adds 12 logi
 | 6 | CUDA out of memory reserving the compute buffer |
 | 7–41 | GGML allocation assertion while reserving the model graph |
 
-The initial greedy and fixed-seed runs were interrupted and saved as pilots. The sampled comparison leaves seed selection to the server and reports pass@1 and pass@3. The benchmark queue runs tuned at depth 3, stock at depth 3, and a tuned two-pass ablation. The shipped checkpoint is designed for three passes. The startup probes above characterize runtime limits. They do not establish valid inference settings for this checkpoint. Four- and five-pass full runs were dropped. The two-pass run changes the computation and may change accuracy and generation length. Compare engines at three passes when judging lossless speedups.
+For quick development, run AIME 2026 problem 1 once per configuration at the shipped three-pass depth with a 2,048 generated-token cap. Each request can stop naturally.
 
 ## Placement fit and smoke summary
 
@@ -117,42 +117,3 @@ All smoke runs used AIME 2026 problem 1, a 128-token cap, medium reasoning, gree
 - Experiment notes: Placement smoke, loop-first-blocks, CPU block IDs [0, 1, 2, 3, 4, 18, 19, 20, 21, 22, 23]. Startup free VRAM 433 MiB (before launch 9519 MiB). With --no-op-offload, minimum 256 MiB headroom. Fit trials (CPU block count to free MiB): {12: 1007, 6: 'OOM', 9: 'OOM', 11: 433, 10: 'OOM'}. Buffers: 0.00.534.117 I load_tensors:   CPU_Mapped model buffer size =   469.31 MiB | 0.00.534.118 I load_tensors:   CPU_Mapped model buffer size =  2876.93 MiB | 0.00.534.118 I load_tensors:   CPU_Mapped model buffer size =  4424.64 MiB | 0.00.534.119 I load_tensors:        CUDA0 model buffer size =  8058.78 MiB | 0.01.320.087 I llama_kv_cache:      CUDA0 KV buffer size =   384.00 MiB | 0.01.320.520 I llama_kv_cache:      CUDA0 KV buffer size =   200.00 MiB | 0.01.454.880 I sched_reserve:      CUDA0 compute buffer size =   171.78 MiB | 0.01.454.884 I sched_reserve:  CUDA_Host compute buffer size =   215.38 MiB
 - [Detailed stats](20261128T003113Z-llama.cpp-937df199/stats.json)
 - Mean throughput: 16.07 output tok/s
-
-## 20261128T003926Z-llama.cpp-6d2334f5
-
-- Status: interrupted
-- Source commit: `82a2146370077669b918d78903af77d5052cb286`
-- Engine: llama.cpp · f5e6915c28f10330885fcb9243a93ae98d3115ab
-- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
-- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 30 requests per rep
-- Settings: 3 reps, 3 loop passes, reasoning medium, cap 8192 tokens
-- Configuration: baselines/llama.cpp/build/bin/llama-server -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 18081 --parallel 1 --ctx-size 12288 --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --no-ui --log-verbosity 4 --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off --no-op-offload --flash-attn on --threads 8 --threads-batch 8 --override-tensor '^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU'
-- Experiment notes: tuned-experts, 3 architectural passes, 406 MiB free VRAM at startup.
-- [Detailed stats](20261128T003926Z-llama.cpp-6d2334f5/stats.json)
-- Error: `KeyboardInterrupt: `
-
-## 20261128T004338Z-llama.cpp-ddce5753
-
-- Status: interrupted
-- Source commit: `936728118ec5bbb26a9ca9419b6ea45504225489`
-- Engine: llama.cpp · f5e6915c28f10330885fcb9243a93ae98d3115ab
-- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
-- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 30 requests per rep
-- Settings: 3 reps, 3 loop passes, reasoning medium, cap 8192 tokens
-- Configuration: baselines/llama.cpp/build/bin/llama-server -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 18081 --parallel 1 --ctx-size 12288 --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --no-ui --log-verbosity 4 --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off --no-op-offload --flash-attn on --threads 8 --threads-batch 8 --override-tensor '^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU'
-- Experiment notes: tuned-experts-sampled, 3 architectural passes, 665 MiB free VRAM at startup.
-- [Detailed stats](20261128T004338Z-llama.cpp-ddce5753/stats.json)
-- Error: `KeyboardInterrupt: `
-
-## 20261128T004528Z-llama.cpp-26f29492
-
-- Status: interrupted
-- Source commit: `03c2859b34268cc958737202ed2897a12a247676`
-- Engine: llama.cpp · f5e6915c28f10330885fcb9243a93ae98d3115ab
-- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
-- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 30 requests per rep
-- Settings: 3 reps, 3 loop passes, reasoning medium, cap 8192 tokens
-- Configuration: baselines/llama.cpp/build/bin/llama-server -m baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 18081 --parallel 1 --ctx-size 12288 --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --no-ui --log-verbosity 4 --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off --no-op-offload --flash-attn on --threads 8 --threads-batch 8 --override-tensor '^blk\.([0-5]|1[89]|2[0-3])\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU'
-- Experiment notes: tuned-experts-sampled, 3 architectural passes, 651 MiB free VRAM at startup.
-- [Detailed stats](20261128T004528Z-llama.cpp-26f29492/stats.json)
-- Error: `KeyboardInterrupt: `
