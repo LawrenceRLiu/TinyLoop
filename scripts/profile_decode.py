@@ -120,23 +120,56 @@ def main():
     parser.add_argument(
         "--summarize-nsys",
         type=Path,
-        help="Summarize the eight-step CUDA capture exported to SQLite",
+        help="Summarize a CUDA capture using the same trace and warm-up step count",
     )
     parser.add_argument("--execution", choices=EXECUTION_MODES, default="eager")
     parser.add_argument("--attention", choices=ATTENTION_MODES)
+    parser.add_argument(
+        "--trace",
+        type=Path,
+        default=ROOT / "experiment_results/profiling/arithmetic-forward-reference.json",
+    )
+    parser.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=4,
+        help="Discard this many leading reference decode steps before timing the rest",
+    )
+    parser.add_argument(
+        "--prefill-chunk",
+        type=int,
+        choices=range(1, 513),
+        metavar="1..512",
+        help="Override the custom prefill chunk for a controlled ablation",
+    )
     args = parser.parse_args()
+    trace = json.loads(args.trace.read_text())
+    if not 0 <= args.warmup_steps < len(trace["output_ids"]):
+        parser.error("Warm-up steps must leave at least one decode step to time")
+    if args.prefill_chunk is not None and args.backend != "transformers":
+        parser.error("--prefill-chunk applies to the custom forward only")
+    warmup = trace["output_ids"][: args.warmup_steps]
+    measured = trace["output_ids"][args.warmup_steps :]
     if args.summarize_nsys:
-        print(json.dumps(timeline(args.summarize_nsys, 8), indent=2))
+        print(json.dumps(timeline(args.summarize_nsys, len(measured)), indent=2))
         return
     profiler = cProfile.Profile() if args.python_profile else None
-    trace = json.loads(
-        (
-            ROOT / "experiment_results/profiling/arithmetic-forward-reference.json"
-        ).read_text()
-    )
     runtime = Runtime(
         backend=args.backend, execution=args.execution, attention=args.attention
     )
+    if args.prefill_chunk is not None:
+        runtime.prefill_chunk = args.prefill_chunk
+    chat = "aime_problem_id" in trace
+    if chat:
+        from benchmark_single_turn import PROMPT_SUFFIX, load_dataset
+
+        problems = load_dataset("aime2026")[1]
+        problem = next(
+            text for key, text, _ in problems if key == trace["aime_problem_id"]
+        )
+        prompt_ids = runtime.prompt_tokens(problem + PROMPT_SUFFIX)
+    else:
+        prompt_ids = trace["input_ids"]
     fwd = runtime.forward
     timer = None
     wrapped = []
@@ -161,26 +194,34 @@ def main():
         times = []
         for _ in range(1 if args.nsys or profiler else 3):
             fwd.reset()
-            runtime.prefill(trace["input_ids"], chat=False)
-            for token in trace["output_ids"][:4]:
+            cpu_prefill_start = runtime.cpu_times()
+            start_prefill = perf_counter_ns()
+            runtime.prefill(prompt_ids, chat=chat)
+            prefill_ms = (perf_counter_ns() - start_prefill) / 1e6
+            cpu_prefill_end = runtime.cpu_times()
+            for token in warmup:
                 fwd.decode([token])
             if measure_calls:
                 timer.elapsed_ns.clear()
                 timer.calls.clear()
+            cpu_start = runtime.cpu_times()
             if args.nsys:
                 torch.cuda.cudart().cudaProfilerStart()
             if profiler:
                 profiler.enable()
             start = perf_counter_ns()
-            for token in trace["output_ids"][4:]:
+            for token in measured:
                 fwd.decode([token])
             elapsed = perf_counter_ns() - start
             if profiler:
                 profiler.disable()
             if args.nsys:
                 torch.cuda.cudart().cudaProfilerStop()
-            count = len(trace["output_ids"]) - 4
-            row = {"wall_ms_per_token": elapsed / count / 1e6}
+            count = len(measured)
+            row = {"wall_ms_per_token": elapsed / count / 1e6, "prefill_ms": prefill_ms}
+            for key, value in runtime.cpu_times().items():
+                row[key + "_ms_per_token"] = (value - cpu_start[key]) / count
+                row[key + "_prefill_ms"] = cpu_prefill_end[key] - cpu_prefill_start[key]
             if profiler:
                 row["python_calls"] = python_times(profiler, count)
             if measure_calls:
@@ -208,7 +249,10 @@ def main():
                 "execution": args.execution,
                 "attention": args.attention or "flash",
                 "steps_per_rep": count,
-                "discarded_prefix_decode_steps_per_rep": 4,
+                "discarded_prefix_decode_steps_per_rep": len(warmup),
+                "prefill_tokens": len(prompt_ids),
+                "max_prefill_chunk": runtime.prefill_chunk,
+                "trace": args.trace.name,
                 "nsys": args.nsys,
                 "results": results,
             },
