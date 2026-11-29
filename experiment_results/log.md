@@ -839,3 +839,19 @@ Prefill dropped **2.2–2.3×** (`4.56–4.64s` → `2.05–2.08s`), lifting agg
 - [Detailed stats](20261129T080823Z-inkling-e0334a6e/stats.json)
 - Mean throughput: 44.77 output tok/s
 - pass@1: 100.0% (3 problems)
+
+## Phase 2: Trained expert predictor, zero-copy CUDA_Host DMA, and ping-pong staging
+
+Added a trained non-AIME lookahead-2 + mid-loop tail expert predictor (`scripts/train_expert_predictor.py`, `src/inference_engine/expert_predictor.py`, `baselines/models/expert_predictor_v1.safetensors` FP16 29.83 MiB) wired directly into `pre_moe` CUDA graphs (`src/inference_engine/loop_graph.py`), and replaced `ExpertCache`'s `std::memcpy` bounce ring with zero-copy pinned `CUDA_Host` PCIe DMA (`mp.load_mode = LLAMA_LOAD_MODE_NONE` + compact 159 MiB 3-bank ping-pong + tail staging + zero-PCIe D2D stage-to-hot promotion in `csrc/expert_cache.h`). Controlled via `--prefetch-k` (default `0`).
+
+- **Predictor training & held-out evaluation** ([expert-predictor-v1.json](profiling/expert-predictor-v1.json)):
+  - Collected 24 diverse non-AIME sequences (`12,427` tokens: 20 train = `10,359`, 4 held-out val = `2,068`). Linear probes (`2304 -> 128`) beat bottleneck MLPs (`2304 -> 256 -> 128`) on held-out recall (`R@8: 73.76% vs 73.58%`, `R@16: 89.84% vs 89.63%`, `R@24: 94.52% vs 94.33%`).
+  - Held-out cache+staging simulations cut CPU misses by **-66.1%** (`8.21% -> 2.78%` at `6.2 GiB`, `N=4, K=8`) and **-60.2%** (`14.85% -> 5.92%` at `4.5 GiB`, `N=4, K=8`).
+- **Controlled A/B hardware findings** (`200–250` greedy tokens, AIME-style math prompt, `spec_draft=3` & `7`):
+  - **6.5 GiB (`spec_draft=3`, `logit_threshold=0.0`)**: `pk=4` raised decode from `51.32` → **51.86 tok/s**, cut CPU misses by **-25%** (`6,131 -> 4,596`), and raised hit rate `95.89% -> 96.75%` (`zero_miss_layers`: `60.0% -> 65.0%`).
+  - **4.5 GiB long-context budget (`spec_draft=3`, threshold sweep)**:
+    - Pure in-graph predictor overhead (`pk=4, t=+99.0`, 0 DMAs) = `+1.51 ms/step` in `router_sync_ms`; GPU DMA waits (`stage_wait_events`) were negligible (`1–5` across `4,500` layers).
+    - Confidence gating at `logit_threshold = +2.0` (now default) was the clear sweet spot: cut `cpu_miss_ms` from `28.15 -> 23.58 ms/step` (`-4.57 ms/step`), raised hit rate `88.61% -> 91.69%` (`+2.70%` stage hits) with `29.7` high-precision prefetches/step, and lowered step time from `65.27 -> 63.29 ms/step` (**-1.98 ms/step**, ~+2–3% steady speedup).
+    - Lower thresholds (`t <= +1.0`) issued `42–55` prefetches/step whose DDR4 contention and un-hidden GPU overlap offset most CPU savings.
+  - **4.5 GiB (`spec_draft=7`)**: warm step time at `t=+1.5..+2.0` (`87.47–88.05 ms/step`, `cpu_miss_ms` `-4.0 ms/step`) is roughly break-even to slightly faster vs warm `pk=0` (`~87.4 ms/step`).
+  - **Trade-off noted**: `LLAMA_LOAD_MODE_NONE` places all 15 GiB of experts into pinned `CUDA_Host` RAM (~25 GB/s zero-copy DMA), increasing cold startup to ~45s vs ~4s with `mmap`. Full 3-prompt AIME 2026 benchmarks at `6.5 GiB` and `4.5 GiB` with `t=+2.0` remain to be run next session.
