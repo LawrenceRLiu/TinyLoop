@@ -672,3 +672,44 @@ Prefill on the same prompt averaged 2.47 s for custom and 1.53 s for tuned llama
 - [Detailed stats](20261128T082308Z-inkling-1352ccde/stats.json)
 - Mean throughput: 4.02 output tok/s
 - pass@1: 0.0% (1 problems)
+
+## Feasibility study: dynamic expert caching, DSpark speculative decoding, and long-context KV
+
+Source `444d0ae` on the RTX 3080 (PCIe 4.0 x16 measured at 19.14 GB/s for 4 MiB, 23.89 GB/s for 32 MiB, and 25.26 GB/s for 256 MiB pinned H2D). Non-expert GPU weights total 1,266 MiB (`797` MiB block weights + `469` MiB `output.weight`); individual experts are 4.272 MiB in NVFP4 (`blk.0–19`) and 6.169 MiB in Q5_K/Q8_0 (`blk.20–23`).
+
+### Multi-token verification scaling and `Q8_0` KV cache
+
+On pinned in-process `libllama` (`f5e6915`, 12 looped blocks on GPU, 12 outer blocks on CPU, FP16 KV) with `libcpu_splits.so`, single verification forwards of $N$ consecutive AIME problem 1 tokens scale sublinearly on CPU experts due to token-to-token routing overlap, while CPU experts grow from 45% to 64% of step latency:
+
+| Verification batch $N$ | Ctx ~153 total (CPU / non-CPU) | Ctx ~8,200 total (CPU / non-CPU) | Raw tok/s (8K) |
+| ---: | ---: | ---: | ---: |
+| 1 | 33.01 ms (15.25 / 17.76) | 33.78 ms (15.18 / 18.60) | 29.61 |
+| 4 | 70.84 ms (42.13 / 28.71) | 72.25 ms (39.70 / 32.56) | 55.36 |
+| 6 | 90.23 ms (56.93 / 33.30) | 95.65 ms (57.10 / 38.55) | 62.73 |
+| 8 | 108.15 ms (69.32 / 38.83) | 110.94 ms (66.09 / 44.86) | 72.11 |
+| 16 | 160.28 ms (110.97 / 49.30) | 169.05 ms (108.40 / 60.65) | 94.65 |
+
+In `llama-server` (`12loop`, `ctx=12288`, greedy 200 tokens), switching KV from `f16` (584.0 MiB) to `q8_0` (310.3 MiB, 17.0 MiB per 1K full-attention tokens + 106.25 MiB fixed SWA) changed decode speed from 29.78 to 29.76 tok/s at 168 prompt tokens (-0.07%) and from 29.29 to 28.90 tok/s at 4,988 prompt tokens (-1.3%). Long-context `llama-server` probes also exposed compute scratch growth from 172 MiB at 12K to 816 MiB at 64K, 1,608 MiB at 128K, and 3,192 MiB at 256K from materializing full-context attention masks despite `rel_extent = 1024`.
+
+### DSpark speculative decoding in `llama.cpp` PR `#32218`
+
+Pinned `b12651` lacks Inkling-2-Mini's DSpark variant (`markov_ctx_mix` / `5120×768` `joint_proj.weight`). Building PR `#32218` (`9f57b44`) in `/tmp/llama-dspark` with `Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file` (`480.55 MiB`, trained block size 8, no confidence head) on AIME problem 1 (`q8_0` KV) exceeded 12-loop VRAM by ~300 MiB and ran on `11loop`, `8loop@64K`, and `allcpu@64K`:
+
+| Configuration (`--spec-draft-p-min 0`) | Decode tok/s | Accept rate | Mean tok/step |
+| --- | ---: | ---: | ---: |
+| `nodraft_12loop` (`12K`, greedy) | 28.96 | — | 1.00 |
+| `dspark_11loop_n3` (`12K`, greedy) | 35.39 | 61.3% | 2.80 |
+| `dspark_11loop_n5` (`12K`, greedy / `temp=1.0`) | 31.92 / 29.95 | 47.8% / 47.2% | 3.33 / 3.33 |
+| `dspark_11loop_n7` (`12K`, greedy / `temp=1.0`) | 29.48 / 28.45 | 38.5% / 41.0% | 3.61 / 3.75 |
+| `nodraft_8loop_64k` → `dspark_8loop_64k_n5` | 21.07 → 24.95 | 47.5% | 3.33 |
+| `nodraft_allcpu_64k` → `dspark_allcpu_64k_n5` / `n7` | 13.77 → 16.40 / 15.73 | 54.0% / 48.5% | 3.57 / 4.29 |
+
+Longer draft blocks (`n_max=5, 7`) land more tokens per step but lose wall-clock speed in `llama.cpp` because static CPU outer-expert compute grows faster than accepted tokens.
+
+### Non-AIME expert routing skew, dynamic caches, and linear predictors
+
+Collected 2,692 tokens across four non-AIME prompts (math, C++, algebra, held-out Raft debugging) and evaluated on the held-out fourth sequence (675 tokens):
+
+- **Skew and locality**: The top 50% of experts carry 87.9% (`blk.0–5`), 93.8% (`blk.6–17`), and 96.7% (`blk.18–23`) of activations. Previous-token top-8 overlap is 40.1% (outer) and 45.5% (looped); same-token loop overlap is 62.3% (`Pass1→Pass2`) and 52.6% (`Pass2→Pass3`). At $N=8$, consecutive windows touch only 31.0/128 unique outer experts (vs 51.6 uniform) and 41.1/128 looped experts across all three passes.
+- **Global dynamic expert cache**: At $N=1$, a global LRU across all 24 layers reached 86.9% hit rate at 4.0 GiB (est. 7.47 ms/tok CPU misses), 90.8% at 5.0 GiB (5.26 ms/tok), and 94.8% at 6.41 GiB (2.98 ms/tok vs 15.52 ms/tok layer-level). At $N=8$, plain LRU thrashed below 5 GiB, whereas an anti-thrash decaying-LFU weighted by visits/MiB (decay 0.92, 1.15× hysteresis) achieved 76.2% unique hits at 4.0 GiB (49.9 ms CPU / 140 MiB PCIe), 83.5% at 5.0 GiB (34.7 ms / 160 MiB), and 90.5% at 6.41 GiB (20.1 ms / 186 MiB — 7.8 ms at 25 GB/s).
+- **Linear probes (`2304 → 128`, trained on 2,017 tokens)**: Adjacent probes reached R@8 / R@16 of 66.8% / 82.7% on `blk.4→5` and 74.2% / 89.9% on `blk.22→23`. Tapping `Pass2_end` to prefetch only the top 4 or 8 uncached `blk.18–23` experts during the idle GPU loop window lifted 4.0 GiB cache coverage on `blk.18–23` from 81.5% to 88.3% (133 MiB / 5.6 ms DMA) and 91.0% (266 MiB / 11.1 ms DMA). [Full measurements and simulation tables](profiling/expert-cache-dspark-feasibility.json)
