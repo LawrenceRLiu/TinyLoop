@@ -855,3 +855,49 @@ Added a trained non-AIME lookahead-2 + mid-loop tail expert predictor (`scripts/
     - Lower thresholds (`t <= +1.0`) issued `42–55` prefetches/step whose DDR4 contention and un-hidden GPU overlap offset most CPU savings.
   - **4.5 GiB (`spec_draft=7`)**: warm step time at `t=+1.5..+2.0` (`87.47–88.05 ms/step`, `cpu_miss_ms` `-4.0 ms/step`) is roughly break-even to slightly faster vs warm `pk=0` (`~87.4 ms/step`).
   - **Trade-off noted**: `LLAMA_LOAD_MODE_NONE` places all 15 GiB of experts into pinned `CUDA_Host` RAM (~25 GB/s zero-copy DMA), increasing cold startup to ~45s vs ~4s with `mmap`. Full 3-prompt AIME 2026 benchmarks at `6.5 GiB` and `4.5 GiB` with `t=+2.0` remain to be run next session.
+
+## Expert-grouped CUDA MoE kernels (NVFP4/Q5_K/Q8_0) and DDR4-idle async promoter
+
+Replaced `ggml_cuda_mul_mat_vec_q` inside `ExpertCache::forward` (`csrc/moe_decode.cu`, `csrc/moe_grouped.h`, `csrc/expert_cache.h`, commit `1bce498`) with custom expert-grouped CUDA `dp4a` kernels (`NVFP4`, `Q5_K`, `Q8_0`) that run directly on PyTorch's CUDA stream:
+- Coalesces all speculative tokens sharing a GPU slab slot so every unique expert weight matrix is loaded from GDDR6X **once** instead of up to `N` times (**1.92×** fewer weight reads at `N=4`, **2.72×** fewer at `N=8`).
+- Skips all CPU-missed slots completely (no dummy `any_hit_slot` compute or activation/quantization) and eliminates 96 `ggml_init` allocations + 192 cross-stream CUDA event handoffs per step.
+- Restored fast `mmap` startup for `--prefetch-k 0` paired with a non-blocking, DDR4-idle-gated background `AsyncPromoter` (yielding while CPU miss threads execute, cutting main-thread promotion stall from `10.5 ms` → `0.15 ms/step`).
+- Verified `19/19` on `uv run --locked pytest -q --gpu-parity`, `1/1` on `ctest`, and `prefill_tv = 0.000000` / `mean_tv = 0.005052` / `13/13` greedy match vs `libllama`.
+- **Autoregressive (`N=1`, no DSpark)** on 250-token math prompt (`6.5 GiB` dynamic cache): jumped `38.10` → **42.19 tok/s** (`23.90 ms/tok`, **+51.5%** over tuned `llama.cpp` AR `27.85 tok/s` without speculation).
+- **3-prompt AIME 2026 (`temp=1.0`, `FP16` KV, 2,048-token cap, `6.5 GiB` dynamic cache)**:
+
+| Configuration | Tokens | Prefill mean | Pooled steady decode | Mean steady (P1 / P2 / P3) | Full decode | Aggregate E2E | Wall time | Correct |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| Tuned `llama.cpp` 12-loop (AR) | 3,999 | ~1.5s | — | — | 27.85 tok/s | 27.20 tok/s | 2m 27s | 2/3 |
+| Prior dynamic cache + segment graphs, `spec_draft=3` | 5,152 | 2.08s | 50.74 tok/s | 51.25 (54.1 / 51.1 / 48.5) | 50.31 tok/s | 47.26 tok/s | 1m 49s | 2/3 |
+| Prior dynamic cache + segment graphs, `spec_draft=7` | 4,840 | 2.05s | 48.04 tok/s | 49.38 (55.9 / 48.2 / 44.1) | 47.65 tok/s | 44.77 tok/s | 1m 48s | 3/3 |
+| **Expert-grouped MoE + async promoter, `spec_draft=3`** | **5,075** | **2.04s** | **59.75 tok/s** | **60.20 (63.3 / 61.2 / 56.2)** | **59.69 tok/s** | **54.89 tok/s** | **1m 32s** | **2/3** |
+| **Expert-grouped MoE + async promoter, `spec_draft=7`** | **5,260** | **2.03s** | **56.34 tok/s** | **57.16 (61.9 / 59.0 / 50.6)** | **57.04 tok/s** | **52.20 tok/s** | **1m 41s** | **2/3** |
+
+## 20261129T203420Z-inkling-e62a0ee6
+
+- Status: completed
+- Source commit: `1bce49860685a1370c8573a398417c18f8608494`
+- Engine: inkling · 1bce49860685a1370c8573a398417c18f8608494 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 3, dynamic expert cache 6500 MiB
+- Experiment notes: Expert-grouped CUDA MoE (NVFP4/Q5_K/Q8_0) + DDR4-idle async promoter + 6.5 GiB dynamic cache + DSpark spec_draft=3 on 3-prompt AIME 2026
+- [Detailed stats](20261129T203420Z-inkling-e62a0ee6/stats.json)
+- Mean throughput: 54.89 output tok/s
+- pass@1: 66.7% (3 problems)
+
+## 20261129T203629Z-inkling-d836bfc3
+
+- Status: completed
+- Source commit: `1bce49860685a1370c8573a398417c18f8608494`
+- Engine: inkling · 1bce49860685a1370c8573a398417c18f8608494 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 7, dynamic expert cache 6500 MiB
+- Experiment notes: Expert-grouped CUDA MoE (NVFP4/Q5_K/Q8_0) + DDR4-idle async promoter + 6.5 GiB dynamic cache + DSpark spec_draft=7 on 3-prompt AIME 2026
+- [Detailed stats](20261129T203629Z-inkling-d836bfc3/stats.json)
+- Mean throughput: 52.20 output tok/s
+- pass@1: 66.7% (3 problems)
