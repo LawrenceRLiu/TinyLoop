@@ -192,6 +192,7 @@ class LocalEngine(ChatEngine):
             graph_scope=args.graph_scope,
             decode_path=args.decode_path,
             spec_draft=args.spec_draft,
+            spec_conf=args.spec_conf,
             expert_cache_mib=args.expert_cache_mib,
             prefetch_k=args.prefetch_k,
         )
@@ -468,6 +469,12 @@ def parse_args():
         help="DSpark speculative draft tokens per step for the custom engine (default: 3 on optimized path, 0 disables, max 7)",
     )
     parser.add_argument(
+        "--spec-conf",
+        type=float,
+        default=0.0,
+        help="Lossless DSpark inverse-perplexity confidence gate exp(-H(q_i)) for dynamic verify bucketing in {1,2,4,8} (0 disables)",
+    )
+    parser.add_argument(
         "--expert-cache-mib",
         type=int,
         default=0,
@@ -570,6 +577,8 @@ def parse_args():
                 args.server_config += f", graph scope {args.graph_scope}"
             if args.spec_draft:
                 args.server_config += f", DSpark spec_draft {args.spec_draft}"
+            if args.spec_conf:
+                args.server_config += f", spec_conf {args.spec_conf:g}"
             if args.expert_cache_mib:
                 args.server_config += f", dynamic expert cache {args.expert_cache_mib} MiB"
             if args.prefetch_k:

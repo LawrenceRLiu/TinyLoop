@@ -384,7 +384,7 @@ class TransformersForward:
         if self.cache.enabled and self.store.has_expert_cache():
             self.store.expert_cache_step()
         if hasattr(self.cache, "recording_conv_snapshots"):
-            self.cache.recording_conv_snapshots = True
+            self.cache.recording_conv_snapshots = len(tokens) > 1
         if self.loop_graph is not None and self.cache.enabled and 1 <= len(tokens) <= 8:
             self.loop_graph.begin(self.cache)
         try:

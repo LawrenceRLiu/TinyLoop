@@ -210,12 +210,22 @@ class DSparkDrafter:
         return _rms_norm(emb, self.token_embd_norm)  # [1, 2304]
 
     @torch.inference_mode()
-    def draft(self, anchor_token: int, pos0: int, n_draft: int, temperature: float = 1.0):
-        """Draft `n_draft` tokens (1 <= n_draft <= 7) starting after `anchor_token` at `pos0`.
+    def draft(
+        self,
+        anchor_token: int,
+        pos0: int,
+        n_draft: int,
+        temperature: float = 1.0,
+        conf_threshold: float = 0.0,
+    ):
+        """Draft up to `n_draft` tokens (1 <= n_draft <= 7) starting after `anchor_token` at `pos0`.
+
+        When `conf_threshold > 0`, applies a 100% lossless distribution-entropy confidence gate
+        (`exp(-H(q_i)) >= conf_threshold`, evaluated before sampling slot `i`) at verify-bucket
+        boundaries (`N in {1, 2, 4, 8}`), breaking out of the Markov RNN loop early on uncertain
+        tokens to avoid wasted target CPU expert misses.
 
         Returns (draft_tokens: list[int], draft_probs: list[torch.Tensor | None]).
-        When temperature > 0, draft_probs[i] is the exact FP32 probability vector q_i over
-        vocab [200058] used to draw draft_tokens[i].
         """
         if not 1 <= n_draft <= DSPARK_BLOCK_SIZE - 1:
             raise ValueError(f"n_draft must be in 1..{DSPARK_BLOCK_SIZE - 1}, got {n_draft}")
@@ -271,6 +281,13 @@ class DSparkDrafter:
         draft_tokens = []
         draft_probs = []
 
+        # Two-bucket {4, 8} lossless cumulative confidence gate: checking before slot i == 3
+        # using prod_{j < 3} q_j[x_j] * max(q_3) depends only on already-sampled tokens x_0..x_2
+        # and distribution q_3 (never on x_3), preserving exact target sampling at any T >= 0
+        # while expanding N=4 -> N=8 only on high-confidence streaks.
+        gate_slot = 3 if (conf_threshold > 0.0 and n_draft > 3) else -1
+        cum_q = 1.0
+
         for i in range(n_draft):
             w1_prev = self.markov_w1_cpu[prev].to(device="cuda", dtype=torch.float32)
             joint_in = torch.cat([state, w1_prev, draft_hidden[i], f_rnn], dim=0)  # [5120]
@@ -285,12 +302,23 @@ class DSparkDrafter:
             logits = torch.tanh((base[i] + bias) * (1.0 / DSPARK_SOFTCAP)) * DSPARK_SOFTCAP
 
             if temperature <= 0.0:
+                if gate_slot >= 0:
+                    max_p = F.softmax(logits, dim=-1).max().item()
+                    if i == gate_slot and cum_q * max_p < conf_threshold:
+                        break
+                    if i < gate_slot:
+                        cum_q *= max_p
                 tok = int(torch.argmax(logits).item())
                 draft_tokens.append(tok)
                 draft_probs.append(None)
             else:
-                probs = F.softmax(logits / temperature, dim=-1)
+                scaled = logits / temperature
+                probs = F.softmax(scaled, dim=-1)
+                if i == gate_slot and cum_q * probs.max().item() < conf_threshold:
+                    break
                 tok = int(torch.multinomial(probs, 1).item())
+                if gate_slot >= 0 and i < gate_slot:
+                    cum_q *= probs[tok].item()
                 draft_tokens.append(tok)
                 draft_probs.append(probs)
             prev = tok

@@ -132,7 +132,20 @@ def decode_attention(
     slot = cache.slots.get(cache_layer) if hasattr(cache, "slots") else None
     output = None
     if slot is not None:
-        if tokens == 1 and attn.prepare_decode_mask is not None:
+        if (
+            tokens > 1 or getattr(cache, "spec_ring_pad", 0) > 0
+        ) and attn.prepare_decode_mask_batch is not None:
+            output = prepared_attention_batch(
+                attn,
+                q,
+                k,
+                v,
+                logits,
+                sinks,
+                position,
+                cache.graph_position,
+            )
+        elif tokens == 1 and attn.prepare_decode_mask is not None:
             output = prepared_attention(
                 attn,
                 q,
@@ -143,17 +156,6 @@ def decode_attention(
                 sinks,
                 relative_distance,
                 attention_mask,
-                cache.graph_position,
-            )
-        elif tokens > 1 and attn.prepare_decode_mask_batch is not None:
-            output = prepared_attention_batch(
-                attn,
-                q,
-                k,
-                v,
-                logits,
-                sinks,
-                position,
                 cache.graph_position,
             )
     if output is None:

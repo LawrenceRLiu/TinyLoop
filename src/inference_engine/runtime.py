@@ -108,11 +108,14 @@ class Runtime:
         graph_scope=None,
         decode_path=None,
         spec_draft=0,
+        spec_conf=0.0,
         expert_cache_mib=0,
         prefetch_k=0,
     ):
         if spec_draft < 0 or spec_draft > 7:
             raise ValueError(f"spec_draft must be in 0..7, got {spec_draft}")
+        if spec_conf < 0.0 or spec_conf > 1.0:
+            raise ValueError(f"spec_conf must be in [0, 1], got {spec_conf}")
         if spec_draft and (backend != "transformers" or diagnostic):
             raise ValueError("DSpark speculative decoding requires the custom transformers backend")
         if expert_cache_mib < 0:
@@ -124,6 +127,7 @@ class Runtime:
         if prefetch_k and expert_cache_mib <= 0:
             raise ValueError("Predictor prefetching requires dynamic expert cache (--expert-cache-mib > 0)")
         self.spec_draft = spec_draft
+        self.spec_conf = spec_conf
         self.expert_cache_mib = expert_cache_mib
         self.prefetch_k = prefetch_k
         self.drafter = None
@@ -161,7 +165,7 @@ class Runtime:
                     decode_path != "torch",
                     decode_path in ("shared", "attention", "native-moe"),
                     expert_cache_mib,
-                    1280 if spec_draft > 0 else 1024,
+                    1408 if spec_conf > 0.0 else (1280 if spec_draft > 0 else 1024),
                     prefetch_k > 0,
                 ),
                 self.decode_settings["execution"],
@@ -335,21 +339,26 @@ class Runtime:
                 yield ev
 
             pos0 = len(tokens)
-            n_draft = self.spec_draft
-            block_len = 1 + n_draft
+            max_draft = self.spec_draft
             while count < max_tokens:
-                if pos0 + block_len > 12288:
+                if pos0 + 1 + max_draft > 12288:
                     break
                 before = perf_counter()
                 draft_tokens, draft_probs = self.drafter.draft(
-                    anchor, pos0, n_draft, temperature=temperature
+                    anchor,
+                    pos0,
+                    max_draft,
+                    temperature=temperature,
+                    conf_threshold=self.spec_conf,
                 )
+                cur_draft = len(draft_tokens)
+                block_len = 1 + cur_draft
                 verify_logits, verify_feats = self.forward.decode_verify(
                     [anchor, *draft_tokens]
                 )
                 accepted = 0
                 bonus = None
-                for i in range(n_draft):
+                for i in range(cur_draft):
                     tgt_logits = verify_logits[i]
                     if temperature <= 0.0:
                         tgt_tok = int(tgt_logits.argmax(-1).item())
@@ -373,7 +382,7 @@ class Runtime:
                             bonus = int(torch.multinomial(dist, 1).item())
                             break
                 if bonus is None:
-                    last_logits = verify_logits[n_draft]
+                    last_logits = verify_logits[cur_draft]
                     if temperature <= 0.0:
                         bonus = int(last_logits.argmax(-1).item())
                     else:
@@ -390,7 +399,7 @@ class Runtime:
                 decode_s += perf_counter() - before
 
                 pos0 += n_keep
-                draft_n_total += n_draft
+                draft_n_total += cur_draft
                 draft_acc_total += accepted
                 spec_steps += 1
 

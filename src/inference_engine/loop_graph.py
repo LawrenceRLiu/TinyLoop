@@ -342,25 +342,29 @@ class LoopGraph:
             block_states.shape[-2],
             messages is not None,
         )
+        plan_key = (cache_layer, tokens)
+        kv_layer = cache.layers[cache_layer]
+        window = kv_layer.sliding_window if kv_layer.is_sliding else 0
+        existing = cache.attention_plans.get(plan_key)
         if tokens == 1:
-            if cache.graph_shape(cache_layer, seen, 1) != cache.graph_shape(
-                cache_layer, seen - 1, 1
+            if (
+                (not window and cur_shape[1] > slot.keys.shape[-2])
+                or cache.graph_shape(cache_layer, seen, 1)
+                != cache.graph_shape(cache_layer, seen - 1, 1)
+                or (existing is not None and existing[0] != cur_shape)
             ):
-                cache.attention_plans.pop(cache_layer, None)
+                cache.attention_plans.pop(plan_key, None)
                 return ordinary(hidden_states, block_states, *args, **kwargs)
         else:
-            kv_layer = cache.layers[cache_layer]
-            window = kv_layer.sliding_window if kv_layer.is_sliding else 0
-            existing = cache.attention_plans.get(cache_layer)
             if (not window and cur_shape[1] > slot.keys.shape[-2]) or (
                 existing is not None and existing[0] != cur_shape
             ):
-                cache.attention_plans.pop(cache_layer, None)
+                cache.attention_plans.pop(plan_key, None)
                 return ordinary(hidden_states, block_states, *args, **kwargs)
 
         position = kwargs["position_ids"]
         visit_idx = to_visit(index, cache_offset)
-        plan = cache.attention_plans.get(cache_layer)
+        plan = cache.attention_plans.get(plan_key)
         if plan is None:
             if not cache.attention_plans and cache.loop_plan is None:
                 self.pool = torch.cuda.graph_pool_handle()
@@ -434,7 +438,7 @@ class LoopGraph:
                 post_moe_in,
                 post_out,
             )
-            cache.attention_plans[cache_layer] = plan
+            cache.attention_plans[plan_key] = plan
 
         _, pre_graph, pre_static, pre_out, post_graph, post_moe_in, post_out = plan
         sh, sb, sm, sp = pre_static

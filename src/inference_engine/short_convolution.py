@@ -24,8 +24,9 @@ def short_conv4(launch, x, state, weight):
 
 def _conv_snapshot_buffer(cache, key, tokens, channels, device):
     buf = cache.conv_snapshots.get(key)
-    if buf is None or buf.shape != (tokens, channels, 4):
-        buf = torch.empty((tokens, channels, 4), dtype=torch.float32, device=device)
+    cap = max(8, tokens)
+    if buf is None or buf.shape[0] < cap or buf.shape[1:] != (channels, 4):
+        buf = torch.empty((cap, channels, 4), dtype=torch.float32, device=device)
         cache.conv_snapshots[key] = buf
     return buf
 
@@ -102,7 +103,7 @@ def dynamic_forward(module, fallback, hidden_states, dynamic_input, *args, **kwa
             )
             full = torch.cat([state, hidden_states.float().transpose(1, 2)], dim=-1)
             # full[0]: [C, 4 + tokens]; sliding windows starting at offset 1..tokens give per-step 4-tap states.
-            snap.copy_(full[0].unfold(-1, 4, 1)[:, 1:, :].permute(1, 0, 2))
+            snap[:tokens].copy_(full[0].unfold(-1, 4, 1)[:, 1:, :].permute(1, 0, 2))
     return fallback(hidden_states, dynamic_input, *args, **kwargs)
 
 

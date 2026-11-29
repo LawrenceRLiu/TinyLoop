@@ -30,6 +30,12 @@ def main():
         help="DSpark speculative draft tokens per step (default: 3 on optimized path, 0 disables)",
     )
     parser.add_argument(
+        "--spec-conf",
+        type=float,
+        default=0.0,
+        help="Lossless DSpark cumulative confidence gate for dynamic {4,8} verify bucketing (0 disables)",
+    )
+    parser.add_argument(
         "--expert-cache-mib",
         type=int,
         default=0,
@@ -53,6 +59,7 @@ def main():
         graph_scope=args.graph_scope,
         decode_path=args.decode_path,
         spec_draft=spec_draft,
+        spec_conf=args.spec_conf,
         expert_cache_mib=args.expert_cache_mib,
         prefetch_k=args.prefetch_k,
     )

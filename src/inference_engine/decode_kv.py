@@ -218,7 +218,7 @@ class DecodeKV(HalfKV):
             slot = self.slots[layer_idx]
             window = layer.sliding_window if layer.is_sliding else 0
             mirror = self._mirror(window)
-            if tokens == 1:
+            if tokens == 1 and self.spec_ring_pad == 0:
                 self.write_slot(key_states, value_states, slot, 0, mirror)
             else:
                 self.write_slot_batch(key_states, value_states, slot, 0, mirror, tokens)
@@ -287,7 +287,7 @@ class DecodeKV(HalfKV):
                 seed_ring(values, layer.values, seen, mirror, mirrored=mirrored)
             slot = self.slots[layer_idx] = CacheSlot(keys, values)
 
-        if tokens == 1:
+        if tokens == 1 and self.spec_ring_pad == 0:
             self.write_slot(
                 key_states, value_states, slot, seen % mirror if window else seen, mirror
             )
