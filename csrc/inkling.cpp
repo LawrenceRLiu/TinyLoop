@@ -133,9 +133,9 @@ public:
             throw std::invalid_argument("Dynamic expert cache requires packed custom forward");
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = 99;
-        if (expert_cache_mib > 0) {
-            // Load experts into writable host RAM so ExpertCache can cudaHostRegister
-            // them for zero-copy ~25 GB/s PCIe DMA (llama_mmap uses MAP_SHARED PROT_READ).
+        if (expert_cache_mib > 0 && expert_cache_staging) {
+            // Load experts into pinned CUDA_Host RAM when prefetch staging is active for
+            // ~25 GB/s zero-copy PCIe DMA; keep fast mmap loading when staging is disabled.
             mp.load_mode = LLAMA_LOAD_MODE_NONE;
         }
         mp.tensor_buft_overrides = expert_cache_mib > 0 ? dynamic_packed_placement

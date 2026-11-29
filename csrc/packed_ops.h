@@ -155,6 +155,7 @@ public:
         auto s = expert_cache->get_stats();
         d["total_assignments"] = s.total_assignments;
         d["gpu_hits"] = s.gpu_hits;
+        d["unique_gpu_groups"] = s.unique_gpu_groups;
         d["stage_hits"] = s.stage_hits;
         d["cpu_misses"] = s.cpu_misses;
         d["hit_rate"] = s.total_assignments ? static_cast<double>(s.gpu_hits) / s.total_assignments : 0.0;
@@ -169,6 +170,8 @@ public:
         d["promotions_skipped_queue"] = s.promotions_skipped_queue;
         d["cpu_miss_ms"] = s.cpu_miss_ms;
         d["router_sync_ms"] = s.router_sync_ms;
+        d["gpu_launch_ms"] = s.gpu_launch_ms;
+        d["promote_ms"] = s.promote_ms;
         d["slab0_slots"] = s.slab0_slots;
         d["slab1_slots"] = s.slab1_slots;
         d["slab0_stage_slots"] = s.slab0_stage_slots;

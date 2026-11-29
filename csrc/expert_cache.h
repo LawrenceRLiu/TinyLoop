@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime.h>
+#include "moe_grouped.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
@@ -9,14 +10,19 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -51,6 +57,7 @@ public:
     struct Stats {
         uint64_t total_assignments = 0;
         uint64_t gpu_hits = 0;
+        uint64_t unique_gpu_groups = 0;
         uint64_t stage_hits = 0;
         uint64_t cpu_misses = 0;
         uint64_t total_layers = 0;
@@ -63,6 +70,8 @@ public:
         uint64_t promotions_skipped_queue = 0;
         double cpu_miss_ms = 0.0;
         double router_sync_ms = 0.0;
+        double gpu_launch_ms = 0.0;
+        double promote_ms = 0.0;
         int slab0_slots = 0;
         int slab1_slots = 0;
         int slab0_stage_slots = 0;
@@ -94,6 +103,7 @@ private:
         ggml_tensor * w1 = nullptr;
         ggml_tensor * w2 = nullptr;
         std::vector<Slot> slots;
+        std::unique_ptr<std::atomic<bool>[]> promoting;
 
         uint8_t * w1_ptr(int slot) const {
             return static_cast<uint8_t *>(w1->data) + static_cast<size_t>(slot) * w1_stride;
@@ -166,6 +176,9 @@ private:
     float * d_miss_out = nullptr;
     float * d_gpu_routing = nullptr;
     int32_t * d_gpu_ids = nullptr;
+    GroupedMoePlan * d_plan = nullptr;
+    void * d_q8_x = nullptr;
+    void * d_q8_act = nullptr;
 
     // Pinned host scratch for low-latency D2H/H2D.
     int32_t * h_ids = nullptr;
@@ -176,6 +189,7 @@ private:
     float * h_miss_out = nullptr;
     int32_t * h_pred_ids = nullptr;
     int32_t * h_tail_pred_ids = nullptr;
+    GroupedMoePlan * h_plan = nullptr;
 
     cudaStream_t d2h_stream = nullptr;
     cudaStream_t copy_stream = nullptr;
@@ -184,6 +198,23 @@ private:
         nullptr, ggml_backend_event_free};
     std::unique_ptr<ggml_backend_event, decltype(&ggml_backend_event_free)> ggml_done{
         nullptr, ggml_backend_event_free};
+
+    // Background promoter for mmap mode (non-blocking main thread + DDR4-idle gated).
+    struct PromoJob {
+        int slab_idx;
+        int slot_idx;
+        int layer_idx;
+        int expert_idx;
+    };
+    static constexpr int MAX_PROMO_QUEUE = 12;
+    uint8_t * h_promo_buf = nullptr;
+    size_t h_promo_buf_bytes = 0;
+    std::mutex promo_mu;
+    std::condition_variable promo_cv;
+    std::deque<PromoJob> promo_queue;
+    std::atomic<bool> promo_stop{false};
+    std::atomic<bool> cpu_miss_active{false};
+    std::thread promo_thread;
 
     uint64_t step_id = 1;
     Stats stats;
@@ -275,9 +306,11 @@ private:
         if (!slab.buf) throw std::runtime_error("Cannot allocate ExpertCache GPU slab");
         ggml_backend_buffer_set_usage(slab.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         slab.slots.resize(slab.num_slots);
-        for (auto & s : slab.slots) {
-            check(cudaEventCreateWithFlags(&s.use_done, cudaEventDisableTiming));
-            check(cudaEventCreateWithFlags(&s.copy_done, cudaEventDisableTiming));
+        slab.promoting = std::make_unique<std::atomic<bool>[]>(slab.num_slots);
+        for (int i = 0; i < slab.num_slots; ++i) {
+            slab.promoting[i].store(false, std::memory_order_relaxed);
+            check(cudaEventCreateWithFlags(&slab.slots[i].use_done, cudaEventDisableTiming));
+            check(cudaEventCreateWithFlags(&slab.slots[i].copy_done, cudaEventDisableTiming));
         }
     }
 
@@ -355,6 +388,7 @@ private:
         int victim = -1;
         float victim_score = std::numeric_limits<float>::infinity();
         for (int s = 0; s < slab.hot_slots; ++s) {
+            if (slab.promoting[s].load(std::memory_order_acquire)) continue;
             const auto & sl = slab.slots[s];
             if (!force_seed && sl.last_step >= step_id) continue;
             float sc = (sl.layer < 0) ? -1.0f : layers[sl.layer].score[sl.expert];
@@ -369,6 +403,31 @@ private:
         const float cand_score = layer.score[expert_idx];
         if (!force_seed && victim_score >= 0.0f && cand_score <= 1.15f * victim_score) {
             stats.promotions_skipped_hysteresis++;
+            return;
+        }
+
+        if (!enable_staging && src_stage_slot < 0) {
+            // Non-blocking background promotion for mmap mode.
+            {
+                std::lock_guard<std::mutex> lk(promo_mu);
+                if (static_cast<int>(promo_queue.size()) >= MAX_PROMO_QUEUE) {
+                    stats.promotions_skipped_queue++;
+                    return;
+                }
+                auto & vslot = slab.slots[victim];
+                if (vslot.layer >= 0) {
+                    layers[vslot.layer].slot_of[vslot.expert] = -1;
+                }
+                vslot.layer = layer_idx;
+                vslot.expert = expert_idx;
+                vslot.last_step = step_id;
+                vslot.copy_pending = false;
+                slab.promoting[victim].store(true, std::memory_order_release);
+                layer.slot_of[expert_idx] = victim;
+                promo_queue.push_back({layer.slab_idx, victim, layer_idx, expert_idx});
+            }
+            promo_cv.notify_one();
+            stats.promotions_enqueued++;
             return;
         }
 
@@ -471,8 +530,11 @@ public:
             load_scale("down_exps.scale", info.down_scale_host);
         }
 
-        // Pin GGUF expert spans directly for 25 GB/s zero-copy async DMA.
-        register_host_experts();
+        // Pin host expert spans when staging is enabled for ~25 GB/s zero-copy async DMA.
+        // Without staging, keep fast mmap loading (4s vs 45s); rare LFU promotions still use copy_stream.
+        if (enable_staging) {
+            register_host_experts();
+        }
 
         check(cudaMalloc(&d_scales, NUM_LAYERS * 2 * NUM_EXPERTS * sizeof(float)));
         for (int l = 0; l < NUM_LAYERS; ++l) {
@@ -517,6 +579,9 @@ public:
         check(cudaMalloc(&d_miss_out, MAX_TOKENS * WIDTH * sizeof(float)));
         check(cudaMalloc(&d_gpu_routing, MAX_TOKENS * TOP_K * sizeof(float)));
         check(cudaMalloc(&d_gpu_ids, MAX_TOKENS * TOP_K * sizeof(int32_t)));
+        check(cudaMalloc(&d_plan, sizeof(GroupedMoePlan)));
+        check(cudaMalloc(&d_q8_x, MAX_TOKENS * (WIDTH / 32) * 36));
+        check(cudaMalloc(&d_q8_act, MAX_TOKENS * TOP_K * (INTER / 32) * 36));
 
         check(cudaMallocHost(&h_ids, MAX_TOKENS * TOP_K * sizeof(int32_t)));
         check(cudaMallocHost(&h_routing, MAX_TOKENS * TOP_K * sizeof(float)));
@@ -526,6 +591,7 @@ public:
         check(cudaMallocHost(&h_miss_out, MAX_TOKENS * WIDTH * sizeof(float)));
         check(cudaMallocHost(&h_pred_ids, MAX_PRED_CANDS * sizeof(int32_t)));
         check(cudaMallocHost(&h_tail_pred_ids, 6 * MAX_PRED_CANDS * sizeof(int32_t)));
+        check(cudaMallocHost(&h_plan, sizeof(GroupedMoePlan)));
 
         check(cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking));
         check(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
@@ -536,9 +602,61 @@ public:
         if (!ggml_ready || !ggml_done) throw std::runtime_error("ExpertCache CUDA event interop unavailable");
 
         prefill_initial_slots();
+
+        if (!enable_staging) {
+            h_promo_buf_bytes = std::max(slabs[0].w1_stride + slabs[0].w2_stride,
+                                         slabs[1].w1_stride + slabs[1].w2_stride);
+            check(cudaMallocHost(&h_promo_buf, h_promo_buf_bytes));
+            promo_thread = std::thread([this]() {
+                cudaSetDevice(0);
+                while (true) {
+                    PromoJob job{};
+                    {
+                        std::unique_lock<std::mutex> lk(promo_mu);
+                        promo_cv.wait(lk, [this]() {
+                            return promo_stop.load(std::memory_order_acquire) || !promo_queue.empty();
+                        });
+                        if (promo_stop.load(std::memory_order_acquire) && promo_queue.empty()) break;
+                        job = promo_queue.front();
+                        promo_queue.pop_front();
+                    }
+                    // Yield briefly while main CPU threads are running DDR4-bound misses.
+                    while (cpu_miss_active.load(std::memory_order_relaxed) &&
+                           !promo_stop.load(std::memory_order_relaxed)) {
+                        std::this_thread::yield();
+                    }
+                    auto & slab = slabs[job.slab_idx];
+                    auto & slot = slab.slots[job.slot_idx];
+                    const auto & layer = layers[job.layer_idx];
+                    const uint8_t * src_w1 = static_cast<const uint8_t *>(layer.w1_cpu->data) +
+                                             static_cast<size_t>(job.expert_idx) * layer.w1_stride;
+                    const uint8_t * src_w2 = static_cast<const uint8_t *>(layer.w2_cpu->data) +
+                                             static_cast<size_t>(job.expert_idx) * layer.w2_stride;
+                    std::memcpy(h_promo_buf, src_w1, slab.w1_stride);
+                    std::memcpy(h_promo_buf + slab.w1_stride, src_w2, slab.w2_stride);
+                    cudaStreamWaitEvent(copy_stream, slot.use_done, 0);
+                    cudaMemcpyAsync(slab.w1_ptr(job.slot_idx), h_promo_buf, slab.w1_stride,
+                                    cudaMemcpyHostToDevice, copy_stream);
+                    cudaMemcpyAsync(slab.w2_ptr(job.slot_idx), h_promo_buf + slab.w1_stride,
+                                    slab.w2_stride, cudaMemcpyHostToDevice, copy_stream);
+                    cudaEventRecord(slot.copy_done, copy_stream);
+                    cudaEventSynchronize(slot.copy_done);
+                    slab.promoting[job.slot_idx].store(false, std::memory_order_release);
+                }
+            });
+        }
     }
 
     ~ExpertCache() {
+        if (promo_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(promo_mu);
+                promo_stop.store(true, std::memory_order_release);
+            }
+            promo_cv.notify_all();
+            promo_thread.join();
+        }
+        if (h_promo_buf) cudaFreeHost(h_promo_buf);
         if (copy_stream) cudaStreamSynchronize(copy_stream);
         if (d2h_stream) cudaStreamSynchronize(d2h_stream);
         for (void * ptr : pinned_host_spans) {
@@ -561,6 +679,7 @@ public:
         if (h_miss_out) cudaFreeHost(h_miss_out);
         if (h_pred_ids) cudaFreeHost(h_pred_ids);
         if (h_tail_pred_ids) cudaFreeHost(h_tail_pred_ids);
+        if (h_plan) cudaFreeHost(h_plan);
         if (d_scales) cudaFree(d_scales);
         if (d_gate_up) cudaFree(d_gate_up);
         if (d_activated) cudaFree(d_activated);
@@ -568,6 +687,9 @@ public:
         if (d_miss_out) cudaFree(d_miss_out);
         if (d_gpu_routing) cudaFree(d_gpu_routing);
         if (d_gpu_ids) cudaFree(d_gpu_ids);
+        if (d_plan) cudaFree(d_plan);
+        if (d_q8_x) cudaFree(d_q8_x);
+        if (d_q8_act) cudaFree(d_q8_act);
     }
 
     void begin_step() {
@@ -671,26 +793,28 @@ public:
             }
         }
 
-        // 3. Lookup hot cache + staging bank, partition GPU hits vs CPU misses.
+        // 3. Lookup hot cache + staging bank, group GPU hits by unique slab slot vs CPU misses.
         int hit_count = 0;
         int stage_hit_count = 0;
         int miss_count = 0;
         int32_t cpu_ids_local[MAX_TOKENS * TOP_K];
-        std::array<int, MAX_TOKENS * TOP_K> hit_slots_used{};
-        int num_hit_slots_used = 0;
         std::array<cudaEvent_t, MAX_TOKENS * TOP_K> pending_copy_events{};
         int num_pending_events = 0;
         std::array<std::pair<int, int>, MAX_TOKENS * TOP_K> miss_experts{};
         int num_miss_experts = 0;
         auto [st_beg, st_end] = stage_range(layer.slab_idx, visit_idx, layer_idx);
 
-        int any_hit_slot = -1;
+        int num_groups = 0;
+        int max_group_count = 0;
         for (int t = 0; t < tokens; ++t) {
             for (int k = 0; k < TOP_K; ++k) {
                 const int idx = t * TOP_K + k;
                 const int e = h_ids[idx];
                 layer.score[e] += layer.weight_per_hit;
                 int sl = layer.slot_of[e];
+                if (sl >= 0 && slab.promoting[sl].load(std::memory_order_acquire)) {
+                    sl = -1;
+                }
                 bool is_stage = false;
                 if (sl < 0 && st_beg < st_end) {
                     for (int s = st_beg; s < st_end; ++s) {
@@ -713,18 +837,30 @@ public:
                             if (is_stage) stats.stage_wait_events++;
                         }
                     }
-                    h_gpu_ids[idx] = sl;
+                    // Coalesce all tokens sharing this slab slot into one unique expert group.
+                    int g = -1;
+                    for (int gi = 0; gi < num_groups; ++gi) {
+                        if (h_plan->slot[gi] == sl) { g = gi; break; }
+                    }
+                    if (g < 0) {
+                        g = num_groups++;
+                        h_plan->slot[g] = sl;
+                        h_plan->count[g] = 0;
+                    }
+                    const int pos = h_plan->count[g]++;
+                    h_plan->tok_idx[g][pos] = static_cast<uint8_t>(t);
+                    h_plan->dst_slot[g][pos] = static_cast<uint8_t>(idx);
+                    if (pos + 1 > max_group_count) max_group_count = pos + 1;
+                    h_plan->active_slots[hit_count] = static_cast<uint8_t>(idx);
+
                     h_gpu_routing[idx] = h_routing[idx];
                     cpu_ids_local[idx] = -1;
-                    hit_slots_used[num_hit_slots_used++] = sl;
-                    if (any_hit_slot < 0) any_hit_slot = sl;
                     ++hit_count;
                     if (is_stage) {
                         ++stage_hit_count;
                         miss_experts[num_miss_experts++] = {e, sl};
                     }
                 } else {
-                    h_gpu_ids[idx] = -1;
                     h_gpu_routing[idx] = 0.0f;
                     cpu_ids_local[idx] = e;
                     miss_experts[num_miss_experts++] = {e, -1};
@@ -732,25 +868,24 @@ public:
                 }
             }
         }
-        if (hit_count > 0 && miss_count > 0) {
-            for (int idx = 0; idx < total_slots; ++idx) {
-                if (h_gpu_ids[idx] < 0) h_gpu_ids[idx] = any_hit_slot;
-            }
-        }
+        h_plan->num_groups = num_groups;
+        h_plan->num_active = hit_count;
 
         stats.total_assignments += total_slots;
         stats.gpu_hits += hit_count;
+        stats.unique_gpu_groups += num_groups;
         stats.stage_hits += stage_hit_count;
         stats.cpu_misses += miss_count;
         stats.total_layers += 1;
         if (miss_count == 0) stats.zero_miss_layers += 1;
 
-        // 4. Launch GPU hits asynchronously on `stream` (hardware-ordered after DMA).
+        // 4. Launch expert-grouped GPU hits directly on `stream` (zero ggml interop, 1 weight load/expert).
         if (hit_count > 0) {
+            const auto t_gl0 = std::chrono::steady_clock::now();
             for (int i = 0; i < num_pending_events; ++i) {
                 check(cudaStreamWaitEvent(stream, pending_copy_events[i], 0));
             }
-            check(cudaMemcpyAsync(d_gpu_ids, h_gpu_ids, total_slots * sizeof(int32_t),
+            check(cudaMemcpyAsync(d_plan, h_plan, sizeof(GroupedMoePlan),
                                   cudaMemcpyHostToDevice, stream));
             const float * routing_ptr = d_orig_routing;
             if (miss_count > 0) {
@@ -759,50 +894,48 @@ public:
                 routing_ptr = d_gpu_routing;
             }
 
-            std::unique_ptr<ggml_context, decltype(&ggml_free)> gctx{
-                ggml_init({6 * ggml_tensor_overhead(), nullptr, true}), ggml_free};
-            auto * input = ggml_new_tensor_3d(gctx.get(), GGML_TYPE_F32, WIDTH, 1, tokens);
-            auto * selected = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_I32, TOP_K, tokens);
-            auto * first = ggml_mul_mat_id(gctx.get(), slab.w1, input, selected);
-            auto * hidden = ggml_new_tensor_3d(gctx.get(), GGML_TYPE_F32, INTER, TOP_K, tokens);
-            auto * second = ggml_mul_mat_id(gctx.get(), slab.w2, hidden, selected);
-            input->data = const_cast<float *>(d_x);
-            selected->data = d_gpu_ids;
-            first->data = d_gate_up;
-            hidden->data = d_activated;
-            second->data = d_down;
-
-            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(gpu->context);
-            auto run_matvec = [&](ggml_tensor * w, ggml_tensor * src, ggml_tensor * sel, ggml_tensor * dst) {
-                check(cudaEventRecord(reinterpret_cast<cudaEvent_t>(ggml_ready->context), stream));
-                ggml_backend_event_wait(gpu, ggml_ready.get());
-                ggml_cuda_mul_mat_vec_q(*cuda_ctx, w, src, sel, dst, nullptr);
-                ggml_backend_event_record(ggml_done.get(), gpu);
-                check(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(ggml_done->context), 0));
+            auto launch_grouped = [&](ggml_type wtype, const void * w_data, const void * y_q8,
+                                      float * dst, int nrows, int ncols, size_t stride_bytes,
+                                      bool broadcast_tok) {
+                if (wtype == GGML_TYPE_NVFP4) {
+                    check(inkling_grouped_moe_nvfp4(
+                        w_data, y_q8, dst, d_plan, num_groups, max_group_count,
+                        nrows, ncols, stride_bytes, broadcast_tok, stream));
+                } else if (wtype == GGML_TYPE_Q5_K) {
+                    check(inkling_grouped_moe_q5_k(
+                        w_data, y_q8, dst, d_plan, num_groups, max_group_count,
+                        nrows, ncols, stride_bytes, broadcast_tok, stream));
+                } else if (wtype == GGML_TYPE_Q8_0) {
+                    check(inkling_grouped_moe_q8_0(
+                        w_data, y_q8, dst, d_plan, num_groups, max_group_count,
+                        nrows, ncols, stride_bytes, broadcast_tok, stream));
+                } else {
+                    throw std::runtime_error("Unsupported slab weight type for grouped MoE");
+                }
             };
 
-            run_matvec(slab.w1, input, selected, first);
-            check(inkling_activate_experts(
-                d_gate_up, d_orig_ids, layer.up_scale_gpu,
-                d_activated, INTER, tokens, gate_cap, up_cap, stream));
-            run_matvec(slab.w2, hidden, selected, second);
+            check(inkling_quantize_q8_1_rows(d_x, d_q8_x, WIDTH, tokens, stream));
+            launch_grouped(slab.w1_type, slab.w1->data, d_q8_x, d_gate_up,
+                           2 * INTER, WIDTH, slab.w1_stride, true);
+            check(inkling_activate_experts_active(
+                d_gate_up, d_orig_ids, layer.up_scale_gpu, d_plan, hit_count,
+                d_activated, INTER, gate_cap, up_cap, stream));
+            check(inkling_quantize_q8_1_active(d_activated, d_plan, hit_count, d_q8_act, INTER, stream));
+            launch_grouped(slab.w2_type, slab.w2->data, d_q8_act, d_down,
+                           WIDTH, INTER, slab.w2_stride, false);
             check(inkling_combine_experts(
                 d_down, d_orig_ids, layer.down_scale_gpu,
                 routing_ptr, d_output, WIDTH, tokens, stream));
 
-            for (int i = 0; i < num_hit_slots_used; ++i) {
-                int sl = hit_slots_used[i];
-                bool dup = false;
-                for (int j = 0; j < i; ++j) {
-                    if (hit_slots_used[j] == sl) { dup = true; break; }
-                }
-                if (!dup) {
-                    check(cudaEventRecord(slab.slots[sl].use_done, stream));
-                }
+            for (int g = 0; g < num_groups; ++g) {
+                check(cudaEventRecord(slab.slots[h_plan->slot[g]].use_done, stream));
             }
+            stats.gpu_launch_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_gl0).count();
         }
 
         // 5. Enqueue hot-cache LFU promotions (D2D for stage hits, zero-copy DMA for misses).
+        const auto t_pr0 = std::chrono::steady_clock::now();
         int promoted = 0;
         for (int i = 0; i < num_miss_experts && promoted < 4; ++i) {
             const int e = miss_experts[i].first;
@@ -815,9 +948,12 @@ public:
             try_promote(layer_idx, e, false, st_sl, st_sl >= 0 ? stream : nullptr);
             ++promoted;
         }
+        stats.promote_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_pr0).count();
 
         // 6. Compute ONLY the remaining uncached & unstaged misses on CPU while GPU runs!
         if (miss_count > 0) {
+            cpu_miss_active.store(true, std::memory_order_relaxed);
             const auto t_cpu0 = std::chrono::steady_clock::now();
             check(cudaMemcpyAsync(h_x, d_x, tokens * WIDTH * sizeof(float),
                                   cudaMemcpyDeviceToHost, d2h_stream));
@@ -912,6 +1048,7 @@ public:
             }
             stats.cpu_miss_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_cpu0).count();
+            cpu_miss_active.store(false, std::memory_order_relaxed);
         }
     }
 };
