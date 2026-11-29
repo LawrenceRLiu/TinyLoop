@@ -32,6 +32,11 @@ __global__ void combine_experts(const float * down, const int * ids, const float
     }
     output[idx] = result;
 }
+
+__global__ void add_f32_kernel(float * dst, const float * src, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) dst[i] = __fadd_rn(dst[i], src[i]);
+}
 }
 
 cudaError_t inkling_activate_experts(const float * gate_up, const int * ids, const float * scales,
@@ -50,5 +55,11 @@ cudaError_t inkling_combine_experts(const float * down, const int * ids, const f
     constexpr int threads = 128;
     combine_experts<<<(tokens * width + threads - 1) / threads, threads, 0, stream>>>(
         down, ids, scales, weights, output, width, tokens);
+    return cudaGetLastError();
+}
+
+cudaError_t inkling_add_f32(float * dst, const float * src, int count, cudaStream_t stream) {
+    constexpr int threads = 256;
+    add_f32_kernel<<<(count + threads - 1) / threads, threads, 0, stream>>>(dst, src, count);
     return cudaGetLastError();
 }

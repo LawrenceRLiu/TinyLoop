@@ -42,7 +42,7 @@ class DecodeGraph(nn.Module):
                 graph = torch.cuda.CUDAGraph()
                 # BS=1 serializes replay, and every returned output is cloned before
                 # the next replay. Capture temporaries can share one allocator pool.
-                graph.capture_begin(pool=self.pool)
+                graph.capture_begin(pool=self.pool, capture_error_mode="thread_local")
                 try:
                     outputs = self.inner(*static)
                 finally:

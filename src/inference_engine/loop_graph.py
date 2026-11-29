@@ -11,9 +11,12 @@ from .decode_kv import DecodeKV, padded_keys
 
 
 class LoopGraph:
-    def __init__(self, model, store, *, all_passes, outer_attention=False):
+    def __init__(
+        self, model, store, *, all_passes, outer_attention=False, attention_only=False
+    ):
         config = model.config
         self.sliding_window = config.sliding_window_size
+        self.attention_only = attention_only
         self.indices = range(config.loop_layer_index_start, config.loop_layer_index_end)
         self.layers = tuple(model.layers[i] for i in self.indices)
         self.forwards = tuple(layer.forward for layer in self.layers)
@@ -38,19 +41,29 @@ class LoopGraph:
         self.stream = torch.cuda.Stream()
         self.pool = torch.cuda.graph_pool_handle()
         self.active_cache = None
-        for offset, layer in enumerate(self.layers):
-            layer.forward = partial(self.forward, offset)
-        if all_passes:
-            model.message_input.forward = self.message
-        if outer_attention:
+        if attention_only:
             for i, layer in enumerate(model.layers):
-                if i not in self.indices:
-                    attn = layer.self_attn
-                    attn.forward = partial(self.attention, i, attn.forward)
+                attn = layer.self_attn
+                attn.forward = partial(self.attention, i, attn.forward)
+        else:
+            for offset, layer in enumerate(self.layers):
+                layer.forward = partial(self.forward, offset)
+            if all_passes:
+                model.message_input.forward = self.message
+            if outer_attention:
+                for i, layer in enumerate(model.layers):
+                    if i not in self.indices:
+                        attn = layer.self_attn
+                        attn.forward = partial(self.attention, i, attn.forward)
 
     def begin(self, cache):
         self.active_cache = cache
-        self.attention_ready = cache.loop_warmup >= 2
+        if self.attention_only:
+            self.attention_ready = cache.loop_warmup >= 2
+            if cache.loop_warmup < 2:
+                cache.loop_warmup += 1
+        else:
+            self.attention_ready = cache.loop_warmup >= 2
 
     def message(self, *args, **kwargs):
         if self.active_cache is not None and self.active_cache.loop_outputs is not None:
@@ -65,7 +78,12 @@ class LoopGraph:
         self.store.record_loop(True)
         cache.graph_position = position
         try:
-            with torch.cuda.graph(graph, stream=self.stream, pool=self.pool):
+            with torch.cuda.graph(
+                graph,
+                stream=self.stream,
+                pool=self.pool,
+                capture_error_mode="thread_local",
+            ):
                 yield graph
         finally:
             cache.graph_position = None
@@ -147,30 +165,34 @@ class LoopGraph:
         ):
             return ordinary(hidden_states, *args, **kwargs)
 
-        slot = cache.slots.get(index)
+        cache_offset = kwargs.get("cache_offset", 0)
+        cache_layer = index + cache_offset
+        slot = cache.slots.get(cache_layer)
         if slot is None:
             return ordinary(hidden_states, **kwargs)
-        seen = cache.layers[index].get_seq_length()
-        cur_shape = (tokens, *cache.graph_shape(index, seen, tokens))
+        seen = cache.layers[cache_layer].get_seq_length()
+        cur_shape = (tokens, *cache.graph_shape(cache_layer, seen, tokens))
         if tokens == 1:
-            if cache.graph_shape(index, seen, 1) != cache.graph_shape(index, seen - 1, 1):
-                cache.attention_plans.pop(index, None)
+            if cache.graph_shape(cache_layer, seen, 1) != cache.graph_shape(
+                cache_layer, seen - 1, 1
+            ):
+                cache.attention_plans.pop(cache_layer, None)
                 return ordinary(hidden_states, **kwargs)
         else:
-            layer = cache.layers[index]
+            layer = cache.layers[cache_layer]
             window = layer.sliding_window if layer.is_sliding else 0
-            existing = cache.attention_plans.get(index)
+            existing = cache.attention_plans.get(cache_layer)
             if (not window and cur_shape[1] > slot.keys.shape[-2]) or (
                 existing is not None and existing[0] != cur_shape
             ):
-                cache.attention_plans.pop(index, None)
+                cache.attention_plans.pop(cache_layer, None)
                 return ordinary(hidden_states, **kwargs)
 
         keys = kwargs.get("key_hidden_states")
         values = kwargs.get("value_hidden_states")
         position = kwargs["position_ids"]
         inputs = (hidden_states, keys, values, position)
-        if index not in cache.attention_plans:
+        if cache_layer not in cache.attention_plans:
             copies = {id(t): t.clone() for t in inputs if t is not None}
             static = tuple(copies.get(id(t)) for t in inputs)
             query, static_keys, static_values, static_position = static
@@ -179,6 +201,7 @@ class LoopGraph:
                 result, _ = ordinary(
                     query,
                     cache=cache,
+                    cache_offset=cache_offset,
                     attention_mask=None,
                     relative_distance=None,
                     key_hidden_states=static_keys,
@@ -186,13 +209,13 @@ class LoopGraph:
                     position_ids=static_position,
                 )
                 output.copy_(result)
-            cache.attention_plans[index] = cur_shape, graph, static, output
-        _, graph, static, output = cache.attention_plans[index]
+            cache.attention_plans[cache_layer] = cur_shape, graph, static, output
+        _, graph, static, output = cache.attention_plans[cache_layer]
         for dst, src in zip(static, inputs, strict=True):
             if dst is not None:
                 dst.copy_(src)
         graph.replay()
-        cache.advance_slot(index, seen, tokens)
+        cache.advance_slot(cache_layer, seen, tokens)
         cache.attention_replays += 1
         return output, None
 

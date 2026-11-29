@@ -138,7 +138,7 @@ class ChatEngine:
                 k: v
                 for k, v in timings.items()
                 if k.startswith(("cpu_expert_split_", "cpu_other_split_"))
-                or k in ("draft_n", "draft_n_accepted", "spec_steps")
+                or k in ("draft_n", "draft_n_accepted", "spec_steps", "expert_cache")
             },
             "ttft_ms": (first_token - start) * 1000
             if first_token is not None
@@ -192,6 +192,7 @@ class LocalEngine(ChatEngine):
             graph_scope=args.graph_scope,
             decode_path=args.decode_path,
             spec_draft=args.spec_draft,
+            expert_cache_mib=args.expert_cache_mib,
         )
 
     def events(self, payload):
@@ -465,6 +466,12 @@ def parse_args():
         default=None,
         help="DSpark speculative draft tokens per step for the custom engine (default: 3 on optimized path, 0 disables, max 7)",
     )
+    parser.add_argument(
+        "--expert-cache-mib",
+        type=int,
+        default=0,
+        help="Dynamic 2-slab GPU expert cache budget in MiB across all 24 layers (0 uses static 12-loop placement)",
+    )
     args = parser.parse_args()
     if args.warmup_requests < 0 or args.warmup_tokens < 1 or args.steady_after < 0:
         parser.error(
@@ -556,6 +563,8 @@ def parse_args():
                 args.server_config += f", graph scope {args.graph_scope}"
             if args.spec_draft:
                 args.server_config += f", DSpark spec_draft {args.spec_draft}"
+            if args.expert_cache_mib:
+                args.server_config += f", dynamic expert cache {args.expert_cache_mib} MiB"
     elif not args.server_config:
         parser.error("--server-config is required for external engines")
     if args.engine_revision is None:

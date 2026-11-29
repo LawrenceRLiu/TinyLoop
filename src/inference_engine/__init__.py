@@ -29,6 +29,12 @@ def main():
         default=None,
         help="DSpark speculative draft tokens per step (default: 3 on optimized path, 0 disables)",
     )
+    parser.add_argument(
+        "--expert-cache-mib",
+        type=int,
+        default=0,
+        help="Dynamic 2-slab GPU expert cache budget in MiB across all 24 layers (0 uses static 12-loop placement)",
+    )
     args = parser.parse_args()
     spec_draft = args.spec_draft
     if spec_draft is None:
@@ -41,6 +47,7 @@ def main():
         graph_scope=args.graph_scope,
         decode_path=args.decode_path,
         spec_draft=spec_draft,
+        expert_cache_mib=args.expert_cache_mib,
     )
     for event in runtime.stream(args.prompt, args.max_tokens, args.reasoning_effort):
         delta = event["choices"][0]["delta"]

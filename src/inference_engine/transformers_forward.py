@@ -41,15 +41,21 @@ class PackedExperts(nn.Module):
     def __init__(self, store, layer, tensors, activation):
         super().__init__()
         self.store = store
-        self.device = "cuda" if 6 <= layer < 18 else "cpu"
+        self.layer = layer
+        self.has_cache = store.has_expert_cache()
+        self.device = "cpu" if self.has_cache else ("cuda" if 6 <= layer < 18 else "cpu")
         self.prefix = f"blk.{layer}.ffn_"
         self.activate = ExpertActivation(
             activation, self.load_scale(tensors, "gate_up")
         )
         self.combine = ExpertOutput(self.load_scale(tensors, "down"))
+        self.gate_cap = activation.gate_softcap.softcap
+        self.up_cap = activation.up_softcap.softcap
         self.native = None
 
     def enable_native(self):
+        if self.has_cache:
+            return
         activate = getattr(self.activate, "inner", self.activate)
         combine = getattr(self.combine, "inner", self.combine)
         if (
@@ -73,7 +79,19 @@ class PackedExperts(nn.Module):
         )
 
     def forward(self, x, selected, weights):
+        if self.has_cache and 1 <= x.shape[0] <= 8 and x.dtype == torch.float32 and x.is_cuda:
+            ids = selected.to(dtype=torch.int32).contiguous()
+            return self.store.cached_experts(
+                self.layer,
+                x.contiguous(),
+                ids,
+                weights.contiguous(),
+                self.gate_cap,
+                self.up_cap,
+            )
         ids = selected.to(device=self.device, dtype=torch.int32).contiguous()
+        if self.has_cache and self.device == "cpu":
+            self.store.expert_cache_touch(self.layer, ids)
         if self.native is not None and 1 <= x.shape[0] <= 8 and x.dtype == torch.float32:
             return self.store.experts(
                 self.prefix, x.contiguous(), ids, weights.contiguous(), *self.native
@@ -335,6 +353,8 @@ class TransformersForward:
         ids = torch.tensor([tokens], device="cuda")
         if self.dspark_taps is not None:
             self.dspark_taps.clear()
+        if self.cache.enabled and self.store.has_expert_cache():
+            self.store.expert_cache_step()
         if self.loop_graph is not None and self.cache.enabled and 1 <= len(tokens) <= 8:
             self.loop_graph.begin(self.cache)
         try:
@@ -357,6 +377,8 @@ class TransformersForward:
         ids = torch.tensor([tokens], device="cuda")
         if self.dspark_taps is not None:
             self.dspark_taps.clear()
+        if self.cache.enabled and self.store.has_expert_cache():
+            self.store.expert_cache_step()
         if hasattr(self.cache, "recording_conv_snapshots"):
             self.cache.recording_conv_snapshots = True
         if self.loop_graph is not None and self.cache.enabled and 1 <= len(tokens) <= 8:

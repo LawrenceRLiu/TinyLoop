@@ -15,6 +15,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include "expert_cache.h"
 
 // Internal accessor in the pinned llama.cpp revision, also used by its quantization tests.
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model *);
@@ -43,6 +44,7 @@ class PackedOps {
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{nullptr, ggml_backend_buffer_free};
     };
     std::vector<PackedWeights> attention_weights;
+    std::unique_ptr<ExpertCache> expert_cache;
     bool shared_q8 = false;
 
     struct Workspace {
@@ -131,6 +133,62 @@ class PackedOps {
     }
 
 public:
+    void init_expert_cache(int budget_mib, int reserve_mib = 1536) {
+        expert_cache = std::make_unique<ExpertCache>(tensors, gpu.get(), cpu.get(), budget_mib, reserve_mib);
+    }
+    bool has_expert_cache() const { return expert_cache != nullptr; }
+    void expert_cache_step() {
+        if (expert_cache) expert_cache->begin_step();
+    }
+    void expert_cache_reset_stats() {
+        if (expert_cache) expert_cache->reset_stats();
+    }
+    void expert_cache_touch(int layer_idx, pybind11::object ids_cpu) {
+        if (!expert_cache) return;
+        auto count = ids_cpu.attr("numel")().cast<int>();
+        const auto * ptr = static_cast<const int32_t *>(data(ids_cpu, false, "torch.int32"));
+        expert_cache->touch_experts(layer_idx, ptr, count);
+    }
+    pybind11::dict expert_cache_stats() {
+        pybind11::dict d;
+        if (!expert_cache) return d;
+        auto s = expert_cache->get_stats();
+        d["total_assignments"] = s.total_assignments;
+        d["gpu_hits"] = s.gpu_hits;
+        d["cpu_misses"] = s.cpu_misses;
+        d["hit_rate"] = s.total_assignments ? static_cast<double>(s.gpu_hits) / s.total_assignments : 0.0;
+        d["total_layers"] = s.total_layers;
+        d["zero_miss_layers"] = s.zero_miss_layers;
+        d["promotions_enqueued"] = s.promotions_enqueued;
+        d["promotions_skipped_hysteresis"] = s.promotions_skipped_hysteresis;
+        d["promotions_skipped_queue"] = s.promotions_skipped_queue;
+        d["slab0_slots"] = s.slab0_slots;
+        d["slab1_slots"] = s.slab1_slots;
+        d["vram_mib"] = s.vram_mib;
+        return d;
+    }
+    pybind11::object cached_experts(int layer_idx, pybind11::object x, pybind11::object ids,
+                                    pybind11::object routing, float gate_cap, float up_cap) {
+        namespace py = pybind11;
+        if (!expert_cache) throw std::runtime_error("Dynamic expert cache not initialized");
+        auto x_shape = x.attr("shape").cast<std::vector<int64_t>>();
+        const int tokens = x_shape.size() == 2 ? static_cast<int>(x_shape[0]) : 0;
+        if (tokens < 1 || tokens > ExpertCache::MAX_TOKENS || x_shape[1] != ExpertCache::WIDTH ||
+            ids.attr("numel")().cast<int64_t>() != 8 * tokens ||
+            routing.attr("numel")().cast<int64_t>() != 8 * tokens)
+            throw std::invalid_argument("Incompatible cached_experts shapes");
+        auto output = x.attr("new_empty")(py::make_tuple(tokens, ExpertCache::WIDTH));
+        auto stream = torch_stream();
+        expert_cache->forward(
+            layer_idx, tokens,
+            static_cast<const float *>(data(x, true, "torch.float32")),
+            static_cast<const int32_t *>(data(ids, true, "torch.int32")),
+            static_cast<const float *>(data(routing, true, "torch.float32")),
+            static_cast<float *>(data(output, true, "torch.float32")),
+            gate_cap, up_cap, stream);
+        return output;
+    }
+
     void add_q8_weight(const std::string & name, const std::string & raw, int64_t ne0, int64_t ne1) {
         PackedWeights packed;
         packed.context.reset(ggml_init({2 * ggml_tensor_overhead(), nullptr, true}));

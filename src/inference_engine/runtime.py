@@ -108,12 +108,18 @@ class Runtime:
         graph_scope=None,
         decode_path=None,
         spec_draft=0,
+        expert_cache_mib=0,
     ):
         if spec_draft < 0 or spec_draft > 7:
             raise ValueError(f"spec_draft must be in 0..7, got {spec_draft}")
         if spec_draft and (backend != "transformers" or diagnostic):
             raise ValueError("DSpark speculative decoding requires the custom transformers backend")
+        if expert_cache_mib < 0:
+            raise ValueError(f"expert_cache_mib must be nonnegative, got {expert_cache_mib}")
+        if expert_cache_mib and (backend != "transformers" or diagnostic):
+            raise ValueError("Dynamic expert cache requires the custom transformers backend")
         self.spec_draft = spec_draft
+        self.expert_cache_mib = expert_cache_mib
         self.drafter = None
         self.decode_settings = resolve_decode_settings(
             backend=backend,
@@ -147,6 +153,8 @@ class Runtime:
                     True,
                     decode_path != "torch",
                     decode_path in ("shared", "attention", "native-moe"),
+                    expert_cache_mib,
+                    1280 if spec_draft > 0 else 1024,
                 ),
                 self.decode_settings["execution"],
                 attention,
@@ -202,6 +210,7 @@ class Runtime:
                     all_passes=self.decode_settings["graph_scope"] != "first-loop",
                     outer_attention=self.decode_settings["graph_scope"]
                     == "all-loops-attention",
+                    attention_only=expert_cache_mib > 0,
                 )
             if spec_draft > 0:
                 from .dspark import DSparkDrafter
@@ -288,6 +297,8 @@ class Runtime:
         self.prefill(tokens)
         prefilled = perf_counter()
         after_prefill = self.cpu_times()
+        if hasattr(self.forward, "store") and self.forward.store.has_expert_cache():
+            self.forward.store.expert_cache_reset_stats()
 
         channel = None
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -404,11 +415,15 @@ class Runtime:
         if skipped_steps is None:
             skipped_steps = steps
             skipped_s = decode_s
+        cache_stats = {}
+        if hasattr(self.forward, "store") and self.forward.store.has_expert_cache():
+            cache_stats["expert_cache"] = self.forward.store.expert_cache_stats()
         yield {
             "choices": [{"delta": {}, "finish_reason": finish}],
             "usage": {"prompt_tokens": len(tokens), "completion_tokens": count},
             "timings": {
                 **split_ms,
+                **cache_stats,
                 "prompt_ms": (prefilled - start) * 1000,
                 "predicted_ms": decode_s * 1000,
                 "predicted_n": steps + 1,
@@ -438,6 +453,8 @@ class Runtime:
         self.prefill(tokens)
         prefilled = perf_counter()
         after_prefill = self.cpu_times()
+        if hasattr(self.forward, "store") and self.forward.store.has_expert_cache():
+            self.forward.store.expert_cache_reset_stats()
         channel = None
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         finish = "length"
@@ -474,11 +491,15 @@ class Runtime:
         for name in initial:
             split_ms[f"{name}_prefill_ms"] = after_prefill[name] - initial[name]
             split_ms[f"{name}_decode_ms"] = after_decode[name] - after_prefill[name]
+        cache_stats = {}
+        if hasattr(self.forward, "store") and self.forward.store.has_expert_cache():
+            cache_stats["expert_cache"] = self.forward.store.expert_cache_stats()
         yield {
             "choices": [{"delta": {}, "finish_reason": finish}],
             "usage": {"prompt_tokens": len(tokens), "completion_tokens": count},
             "timings": {
                 **split_ms,
+                **cache_stats,
                 "prompt_ms": (prefilled - start) * 1000,
                 "predicted_ms": decode_s * 1000,
                 "predicted_n": steps + 1,

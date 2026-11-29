@@ -104,7 +104,8 @@ class Forward {
 
 public:
     Forward(const std::string & path, bool diagnostic, bool weights_only,
-            bool pack_attention, bool shared_q8) {
+            bool pack_attention, bool shared_q8, int expert_cache_mib = 0,
+            int expert_cache_reserve_mib = 1536) {
         llama_log_set([](ggml_log_level level, const char * msg, void *) {
             if (level != GGML_LOG_LEVEL_DEBUG) std::fputs(msg, stderr);
         }, nullptr);
@@ -121,17 +122,26 @@ public:
             {R"(^blk\.[0-9]+\.attn_(q|k|v|rel|gate)\.weight$)", ggml_backend_cpu_buffer_type()},
             {nullptr, nullptr}
         };
+        static const llama_model_tensor_buft_override dynamic_packed_placement[] = {
+            {R"(^blk\.[0-9]+\.ffn_(up|down|gate|gate_up)_(ch|)exps)", ggml_backend_cpu_buffer_type()},
+            {R"(^blk\.[0-9]+\.attn_(q|k|v|rel|gate)\.weight$)", ggml_backend_cpu_buffer_type()},
+            {nullptr, nullptr}
+        };
         if (pack_attention && !weights_only)
             throw std::invalid_argument("Packed attention requires the custom forward");
+        if (expert_cache_mib > 0 && (!weights_only || !pack_attention))
+            throw std::invalid_argument("Dynamic expert cache requires packed custom forward");
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = 99;
-        mp.tensor_buft_overrides = pack_attention ? packed_placement : placement;
+        mp.tensor_buft_overrides = expert_cache_mib > 0 ? dynamic_packed_placement
+                                 : pack_attention ? packed_placement : placement;
         model.reset(llama_model_load_from_file(path.c_str(), mp));
         if (!model) throw std::runtime_error("Failed to load the pinned GGUF");
         vocab = llama_model_get_vocab(model.get());
         if (weights_only) {
             ops = std::make_unique<PackedOps>(model.get());
             if (pack_attention) ops->pack_attention(shared_q8);
+            if (expert_cache_mib > 0) ops->init_expert_cache(expert_cache_mib, expert_cache_reserve_mib);
             return;
         }
         auto cp = llama_context_default_params();
@@ -176,6 +186,16 @@ public:
         if (!ops) throw std::runtime_error("Native experts require a weights-only model");
         return ops->experts(prefix, x, ids, routing, up_scale, down_scale, gate_cap, up_cap);
     }
+    py::object cached_experts(int layer_idx, py::object x, py::object ids, py::object routing,
+                              float gate_cap, float up_cap) {
+        if (!ops) throw std::runtime_error("Cached experts require a weights-only model");
+        return ops->cached_experts(layer_idx, x, ids, routing, gate_cap, up_cap);
+    }
+    bool has_expert_cache() const { return ops && ops->has_expert_cache(); }
+    void expert_cache_step() { if (ops) ops->expert_cache_step(); }
+    void expert_cache_touch(int layer_idx, py::object ids_cpu) { if (ops) ops->expert_cache_touch(layer_idx, ids_cpu); }
+    py::dict expert_cache_stats() { return ops ? ops->expert_cache_stats() : py::dict(); }
+    void expert_cache_reset_stats() { if (ops) ops->expert_cache_reset_stats(); }
     void reset() {
         if (!ctx) throw std::runtime_error("No libllama context in weights-only mode");
         llama_memory_clear(llama_get_memory(ctx.get()), true);
@@ -303,9 +323,19 @@ PYBIND11_MODULE(_inkling, m) {
         auto status = inkling_prepare_mask_batch(logits, sinks, output, extent, padded, heads, tokens, base_pos, stream, position, window);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
-    py::class_<Forward>(m, "Forward").def(py::init<const std::string &, bool, bool, bool, bool>(), py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false, py::arg("pack_attention") = false, py::arg("shared_q8") = false)
+    py::class_<Forward>(m, "Forward")
+        .def(py::init<const std::string &, bool, bool, bool, bool, int, int>(),
+             py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false,
+             py::arg("pack_attention") = false, py::arg("shared_q8") = false,
+             py::arg("expert_cache_mib") = 0, py::arg("expert_cache_reserve_mib") = 1536)
         .def("add_q8_weight", &Forward::add_q8_weight)
         .def("experts", &Forward::experts)
+        .def("cached_experts", &Forward::cached_experts)
+        .def("has_expert_cache", &Forward::has_expert_cache)
+        .def("expert_cache_step", &Forward::expert_cache_step)
+        .def("expert_cache_touch", &Forward::expert_cache_touch)
+        .def("expert_cache_stats", &Forward::expert_cache_stats)
+        .def("expert_cache_reset_stats", &Forward::expert_cache_reset_stats)
         .def("attention", &Forward::attention)
         .def("record_loop", &Forward::record_loop)
         .def("enable_async", &Forward::enable_async).def("matmul", &Forward::matmul).def("tokenize", &Forward::tokenize).def("chat_template", &Forward::chat_template)
