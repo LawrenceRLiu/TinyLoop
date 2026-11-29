@@ -962,3 +962,23 @@ Implemented 100% mathematically lossless two-bucket `{4, 8}` dynamic speculative
 
 - At **4.5 GiB** (tighter VRAM / long-context KV regime), `--spec-draft 7 --spec-conf 0.65` beats fixed `sd=3` by **+4.3% pooled steady** (**+4.7% mean steady**, **+4.5% agg E2E**) on 3-repetition AIME 2026 (and **+17.9% / +38.9%** vs fixed `sd=3` / `sd=7` on non-AIME math/code prompts).
 - At **6.5 GiB**, `{4, 8}` beats fixed `sd=7` by **+2.9% pooled** (`58.00` vs `56.34`), while fixed `sd=3` (`59.75` pooled / `60.20` mean) remains the fastest default because grouped CUDA MoE makes `N=4` cheap enough that `sd=7`'s `+1.2 ms` extra DSpark draft overhead and `+128 MiB` multi-bucket reserve offset the `N=8` bursts on AIME. Kept `--spec-conf 0.0` (fixed `sd=3`) as default and `--spec-conf` as opt-in. [Feasibility study](profiling/spec-pruning-feasibility.json)
+
+
+## Step 2: Distilled Forward-KL Tuned Lens for Mid-Depth Speculative Early-Rejection
+
+Evaluated whether trained mid-depth Tuned Lens adapters (`h_hat = final_norm(h_d + adapter(h_d))`) can losslessly trim speculative draft blocks mid-forward (Rule A: keep through rejected slot $x_k$, drop $x_{k+1}\dots x_N$) on top of Step 1's Depth-0 `{4, 8} cum_q >= 0.65` gate.
+
+- **Training data:** 30,000 on-policy completion tokens (train) + 3,000 (val) collected via 64-token prefill from `schneewolflabs/Inkling2-compact-thinking-SFT` (strictly filtering out any AIME mentions).
+- **Architecture & supervision:** Tapped true AttnRes-aggregated end-of-block states via frozen `model.model.final_input(block_states, out)` at `v5` (pre-loop end, 12.5%), `v17` (Pass 1 end, 37.5%), `v29` (Pass 2 end, 62.5%), `v41` (Pass 3 end, 87.5%), and `v44` (mid post-loop, 93.7%). Trained both Affine residual (`2304×2304`) and Rank-512 SiLU MLP residual adapters for 6 epochs with exact 200,058-vocab Forward KL $\mathrm{KL}(p_{\text{final}} \| p_{\text{mid}}) + 0.25\,\mathrm{MSE}(h_{\text{hat}}, h_{48})$.
+- **Held-out evaluation:** 384 `N=8` (`temp=1.0`) speculative steps across 12 unseen non-AIME math/code/prose prompts (`1,158` reachable slots, `791` high-confidence `q >= 0.70` slots). Depth-0 DSpark `q_tok` alone achieved **0.8490 ROC-AUC** (`inv_ppl = 0.8467`), lifting calibrated throughput from `48.68 / 46.45 → 52.66 tok/s` at 6.5 GiB and `37.43 / 32.37 → 39.37 tok/s` at 4.5 GiB.
+
+| Depth | Stage (Rem. Compute) | Zero-Shot → Tuned KL (nats) | Zero-Shot → Tuned Top-1 | Rej. ROC-AUC | Conf. Mistake AUC (`q≥0.7`) | Oracle Ceiling vs Step 1 (6.5 / 4.5 GiB) | Real Tuned Lens Delta vs Step 1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Depth 0 | DSpark `q_tok` (100%) | — | — | **0.8490** | — | baseline (`52.66` / `39.37`) | — |
+| `v05` | Pre-loop end (88%) | 13.07 → **3.44** | 2.6% → **37.5%** | 0.6010 | 0.6063 | +5.0% / +7.8% | +0.00 tok/s |
+| `v17` | Pass 1 end (65%) | 6.09 → **2.57** | 16.1% → **50.3%** | 0.6482 | 0.6370 | +3.7% / +5.7% | +0.005 tok/s (`thr=1e-6`) |
+| `v29` | Pass 2 end (40%) | 5.92 → **2.26** | 19.5% → **55.9%** | 0.6862 | 0.6703 | +2.2% / +3.4% | +0.00 tok/s |
+| `v41` | Pass 3 end (18%) | 8.75 → **1.27** | 28.1% → **71.8%** | **0.7891** | **0.7729** | +1.0% / +1.5% | +0.00 tok/s |
+| `v44` | Mid post-loop (9%) | 2.39 → **0.62** | 58.7% → **83.8%** | **0.8862** | **0.8650** | +0.5% / +0.7% | +0.00 tok/s |
+
+**Conclusion (negative result — do not ship mid-depth trimming):** Forward-KL Tuned Lenses cleanly learn Inkling-2-Mini's looped AttnRes representation (cutting validation KL 4–7× and lifting `v44` to `0.8862` AUC / `83.8%` top-1), **but hit a fundamental "scissors trap" against Depth-0 DSpark**: at early/mid depths where substantial compute remains (`v17`/`v29`), the looped target has not converged (`0.65–0.69` AUC vs DSpark's `0.849`), so false rejections hurt APF more than saved layers recover; by the time the target surpasses DSpark (`v41`/`v44`), 82–91% of the forward pass is already complete and even a zero-latency 100%-recall Oracle caps at `+0.5–1.5%`. Skipping mid-depth trimming keeps the runtime simple and VRAM dedicated to the expert cache. [Full Tuned Lens report](profiling/tuned-lens-feasibility.json)
