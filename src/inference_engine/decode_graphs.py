@@ -23,10 +23,8 @@ class DecodeGraph(nn.Module):
     def forward(self, *args):
         # A router sees [tokens, width]; the other modules start with [1, seq, ...].
         x = args[0]
-        if (
-            self.inside_loop_capture
-            or x.shape[0 if self.tokens_first or x.ndim == 2 else 1] != 1
-        ):
+        seq = x.shape[0 if self.tokens_first or x.ndim == 2 else 1]
+        if self.inside_loop_capture or not (1 <= seq <= 8):
             return self.inner(*args)
         key = tuple(
             (v.shape, v.stride(), v.dtype) if isinstance(v, torch.Tensor) else v

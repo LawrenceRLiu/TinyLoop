@@ -713,3 +713,40 @@ Collected 2,692 tokens across four non-AIME prompts (math, C++, algebra, held-ou
 - **Skew and locality**: The top 50% of experts carry 87.9% (`blk.0–5`), 93.8% (`blk.6–17`), and 96.7% (`blk.18–23`) of activations. Previous-token top-8 overlap is 40.1% (outer) and 45.5% (looped); same-token loop overlap is 62.3% (`Pass1→Pass2`) and 52.6% (`Pass2→Pass3`). At $N=8$, consecutive windows touch only 31.0/128 unique outer experts (vs 51.6 uniform) and 41.1/128 looped experts across all three passes.
 - **Global dynamic expert cache**: At $N=1$, a global LRU across all 24 layers reached 86.9% hit rate at 4.0 GiB (est. 7.47 ms/tok CPU misses), 90.8% at 5.0 GiB (5.26 ms/tok), and 94.8% at 6.41 GiB (2.98 ms/tok vs 15.52 ms/tok layer-level). At $N=8$, plain LRU thrashed below 5 GiB, whereas an anti-thrash decaying-LFU weighted by visits/MiB (decay 0.92, 1.15× hysteresis) achieved 76.2% unique hits at 4.0 GiB (49.9 ms CPU / 140 MiB PCIe), 83.5% at 5.0 GiB (34.7 ms / 160 MiB), and 90.5% at 6.41 GiB (20.1 ms / 186 MiB — 7.8 ms at 25 GB/s).
 - **Linear probes (`2304 → 128`, trained on 2,017 tokens)**: Adjacent probes reached R@8 / R@16 of 66.8% / 82.7% on `blk.4→5` and 74.2% / 89.9% on `blk.22→23`. Tapping `Pass2_end` to prefetch only the top 4 or 8 uncached `blk.18–23` experts during the idle GPU loop window lifted 4.0 GiB cache coverage on `blk.18–23` from 81.5% to 88.3% (133 MiB / 5.6 ms DMA) and 91.0% (266 MiB / 11.1 ms DMA). [Full measurements and simulation tables](profiling/expert-cache-dspark-feasibility.json)
+
+## DSpark speculative decoding in the custom engine
+
+Implemented Inkling-2-Mini's 3-layer DSpark (DFlash + rank-256 Markov RNN head) speculative drafter (`dspark-Inkling-2-Mini-Q8_0-mainline.gguf`, SHA-256 `3da00cf7...`) with batched `N=1..8` CUDA verification kernels, CUDA graph capture/replay, non-mirrored SWA ring buffers, exact KV + 192 short-conv state rollback, and lossless rejection sampling. Packing `markov_w2` to ggml `Q8_0` at load time reduced VRAM by 45.8 MiB (582.7 MiB free after init on all 12 looped blocks + FP16 KV) and lowered `markov_w2` GEMV latency to `0.096 ms`.
+
+Single-step profiling on AIME 2026 problem 1 (20 warmed steps after 5 warm-ups):
+
+| Mode (`N` verify tokens) | Total step (greedy / `temp=1.0`) | Drafter (Markov head) | Target verify (CPU experts / GPU+host) | Effective tok/s (greedy / `temp=1.0`) |
+| --- | ---: | ---: | ---: | ---: |
+| AR (`N=1`) | 36.57 ms | — | 36.57 ms (15.25 / 21.32) | 27.34 |
+| `spec_draft=2` (`N=3`) | 73.12 / 75.28 ms | 4.27 ms (0.83) | 66.39 ms (34.49 / 31.90) | 33.34 / 30.72 |
+| `spec_draft=3` (`N=4`) | 82.08 / 82.38 ms | 4.50 ms (1.16) | 74.97 ms (41.46 / 33.50) | 32.74 / 31.10 |
+| `spec_draft=5` (`N=6`) | 103.91 / 107.33 ms | 5.21 ms (1.84) | 95.88 ms (57.34 / 38.54) | 30.08 / 23.88 |
+| `spec_draft=7` (`N=8`) | 120.64 / 119.73 ms | 6.07 ms (2.59) | 111.52 ms (68.90 / 42.62) | 24.87 / 19.84 |
+
+Three-prompt AIME 2026 comparison (1 unseeded rep, `temp=1.0`, FP16 KV, 2,048-token cap, 12 looped blocks on GPU):
+
+| Runtime | Generated tokens | Pooled full decode | Pooled steady decode | Wall time | Correct |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tuned `llama.cpp` 12-loop (AR) | 3,999 | 27.85 tok/s | — | 2m 27s | 2/3 |
+| **Custom + DSpark (`spec_draft=3`, 12-loop)** | **4,469** | **32.54 tok/s** | **32.78 tok/s** | **2m 23s** | **2/3** |
+
+Across the three problems (`1,650` speculative steps), acceptance averaged 56.9% (`2.71` tok/step; Problem 1 reached `36.83 tok/s` steady decode at 68.7% accept / `3.06` tok/step), with `46.6%` of decode time (`38.8 ms`/step) spent in CPU outer experts. Full GPU parity verified (`19 passed` on `pytest --gpu-parity`, `1/1` on `ctest`).
+
+## 20261129T062823Z-inkling-e548d10f
+
+- Status: completed
+- Source commit: `48d0eda103bebefe31117f8f6603c657f43e663f`
+- Engine: inkling · 48d0eda103bebefe31117f8f6603c657f43e663f / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 3
+- Experiment notes: DSpark spec_draft=3 (N=4) custom engine on 3-prompt AIME 2026
+- [Detailed stats](20261129T062823Z-inkling-e548d10f/stats.json)
+- Mean throughput: 31.24 output tok/s
+- pass@1: 66.7% (3 problems)

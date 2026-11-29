@@ -1,5 +1,6 @@
 """Capture the GPU-resident parts of single-token, unpadded decode."""
 
+import gc
 from contextlib import contextmanager
 from functools import partial
 
@@ -78,6 +79,14 @@ class LoopGraph:
         outputs = initial_hidden.new_empty(
             (len(self.offsets), len(self.layers), *initial_hidden.shape)
         )
+        # Capture mid-loop DSpark feature taps (visits 23 and 41) inside the graph
+        # when all passes are captured: visit 23 = pass 1, layer i=5 (blk.11);
+        # visit 41 = pass 2, layer i=11 (blk.17).
+        taps = (
+            initial_hidden.new_empty((2, *initial_hidden.shape))
+            if len(self.offsets) >= 3
+            else None
+        )
         for module in self.inner_graphs:
             module.inside_loop_capture = True
         try:
@@ -88,6 +97,11 @@ class LoopGraph:
                     for i, (layer, forward) in enumerate(
                         zip(self.layers, self.forwards, strict=True)
                     ):
+                        if taps is not None:
+                            if pass_index == 1 and i == 5:
+                                taps[0].copy_(hidden)
+                            elif pass_index == 2 and i == 11:
+                                taps[1].copy_(hidden)
                         messages = (
                             self.message_forward(previous_blocks, previous_hidden, i)
                             if cache_offset
@@ -114,16 +128,19 @@ class LoopGraph:
         finally:
             for module in self.inner_graphs:
                 module.inside_loop_capture = False
-        return graph, static, outputs
+        return graph, static, outputs, taps
 
     def attention(self, index, ordinary, hidden_states, *args, **kwargs):
         cache = kwargs.get("cache")
+        tokens = hidden_states.shape[1] if hidden_states.ndim == 3 else 0
         if (
             args
             or cache is None
             or cache is not self.active_cache
             or not self.attention_ready
-            or hidden_states.shape[:2] != (1, 1)
+            or hidden_states.ndim != 3
+            or hidden_states.shape[0] != 1
+            or not (1 <= tokens <= 8)
             or hidden_states.dtype != torch.float32
             or not hidden_states.is_contiguous()
             or kwargs.get("conv_mask") is not None
@@ -134,9 +151,20 @@ class LoopGraph:
         if slot is None:
             return ordinary(hidden_states, **kwargs)
         seen = cache.layers[index].get_seq_length()
-        if cache.graph_shape(index, seen) != cache.graph_shape(index, seen - 1):
-            cache.attention_plans.pop(index, None)
-            return ordinary(hidden_states, **kwargs)
+        cur_shape = (tokens, *cache.graph_shape(index, seen, tokens))
+        if tokens == 1:
+            if cache.graph_shape(index, seen, 1) != cache.graph_shape(index, seen - 1, 1):
+                cache.attention_plans.pop(index, None)
+                return ordinary(hidden_states, **kwargs)
+        else:
+            layer = cache.layers[index]
+            window = layer.sliding_window if layer.is_sliding else 0
+            existing = cache.attention_plans.get(index)
+            if (not window and cur_shape[1] > slot.keys.shape[-2]) or (
+                existing is not None and existing[0] != cur_shape
+            ):
+                cache.attention_plans.pop(index, None)
+                return ordinary(hidden_states, **kwargs)
 
         keys = kwargs.get("key_hidden_states")
         values = kwargs.get("value_hidden_states")
@@ -158,13 +186,13 @@ class LoopGraph:
                     position_ids=static_position,
                 )
                 output.copy_(result)
-            cache.attention_plans[index] = graph, static, output
-        graph, static, output = cache.attention_plans[index]
+            cache.attention_plans[index] = cur_shape, graph, static, output
+        _, graph, static, output = cache.attention_plans[index]
         for dst, src in zip(static, inputs, strict=True):
             if dst is not None:
                 dst.copy_(src)
         graph.replay()
-        cache.advance_slot(index, seen)
+        cache.advance_slot(index, seen, tokens)
         cache.attention_replays += 1
         return output, None
 
@@ -172,11 +200,14 @@ class LoopGraph:
         ordinary = self.forwards[offset]
         cache = kwargs.get("cache")
         pass_index = self.pass_by_offset.get(kwargs.get("cache_offset", 0))
+        tokens = hidden.shape[1] if hidden.ndim == 3 else 0
         if (
             not isinstance(cache, DecodeKV)
             or cache is not self.active_cache
             or pass_index is None
-            or hidden.shape[:2] != (1, 1)
+            or hidden.ndim != 3
+            or hidden.shape[0] != 1
+            or not (1 <= tokens <= 8)
             or kwargs.get("conv_mask") is not None
         ):
             return ordinary(hidden, blocks, *args, **kwargs)
@@ -203,9 +234,28 @@ class LoopGraph:
 
         # Let the ordinary path grow the KV buffers and warm ggml scratch on
         # the first forward that uses a new attention shape.
-        if padded_keys(seen + 1) != padded_keys(seen) or seen == self.sliding_window:
-            cache.loop_plan = None
-            return ordinary(hidden, blocks, **kwargs)
+        cur_loop_shape = (
+            tokens,
+            padded_keys(seen + tokens),
+            bool(seen >= self.sliding_window),
+        )
+        if tokens == 1:
+            if padded_keys(seen + 1) != padded_keys(seen) or seen == self.sliding_window:
+                cache.loop_plan = None
+                return ordinary(hidden, blocks, **kwargs)
+        else:
+            needs_grow = any(
+                not cache.layers[i].is_sliding
+                and cur_loop_shape[1] > cache.slots[i].keys.shape[-2]
+                for i in self.cache_indices
+            )
+            if needs_grow or (
+                cache.loop_plan is not None and cache.loop_plan[0] != cur_loop_shape
+            ):
+                cache.loop_plan = None
+                gc.collect()
+                torch.cuda.empty_cache()
+                return ordinary(hidden, blocks, **kwargs)
 
         position = kwargs["position_ids"]
         if cache.loop_plan is None:
@@ -213,14 +263,21 @@ class LoopGraph:
                 cache.layers[i].get_seq_length() != seen for i in self.cache_indices
             ):
                 return ordinary(hidden, blocks, **kwargs)
-            cache.loop_plan = self.capture(cache, hidden, blocks, position)
-        graph, static, outputs = cache.loop_plan
+            if tokens > 1:
+                gc.collect()
+                torch.cuda.empty_cache()
+            cache.loop_plan = (
+                cur_loop_shape,
+                *self.capture(cache, hidden, blocks, position),
+            )
+        _, graph, static, outputs, taps = cache.loop_plan
         for dst, src in zip(static, (hidden, blocks, position), strict=True):
             dst.copy_(src)
         graph.replay()
         for i in self.cache_indices:
-            cache.advance_slot(i, seen)
+            cache.advance_slot(i, seen, tokens)
         cache.loop_replays += 1
         # The upstream schedule collects block residuals from the layer outputs.
         cache.loop_outputs = outputs
+        cache.loop_taps = taps
         return outputs[0, 0]

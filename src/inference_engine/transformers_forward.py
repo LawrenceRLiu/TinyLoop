@@ -1,5 +1,6 @@
 """Hugging Face Inkling forward with packed GGUF projections and explicit expert placement."""
 
+import gc
 import re
 import sys
 
@@ -73,7 +74,7 @@ class PackedExperts(nn.Module):
 
     def forward(self, x, selected, weights):
         ids = selected.to(device=self.device, dtype=torch.int32).contiguous()
-        if self.native is not None and x.shape[0] == 1 and x.dtype == torch.float32:
+        if self.native is not None and 1 <= x.shape[0] <= 8 and x.dtype == torch.float32:
             return self.store.experts(
                 self.prefix, x.contiguous(), ids, weights.contiguous(), *self.native
             )
@@ -243,6 +244,9 @@ class TransformersForward:
         self.store = store
         self.loop_graph = None
         self.cache_factory = HalfKV
+        self.cache = None
+        self.dspark_taps = None
+        self.last_feats = None
         torch.set_num_threads(8)
         self.model = load_model(store)
         install_attention(self.model, store, attention)
@@ -254,20 +258,84 @@ class TransformersForward:
             install_decode_graphs(self.model, graph_scope)
         self.reset()
 
+    def enable_dspark_taps(self):
+        if self.dspark_taps is not None:
+            return
+        taps = {}
+        self.dspark_taps = taps
+        layers = self.model.model.layers
+
+        def wrap_layer(idx, expected_offset, visit_id):
+            orig = layers[idx].forward
+
+            def wrapped(hidden_states, *args, **kwargs):
+                if kwargs.get("cache_offset", 0) == expected_offset:
+                    taps[visit_id] = hidden_states[0]
+                return orig(hidden_states, *args, **kwargs)
+
+            layers[idx].forward = wrapped
+
+        # Visits 5 (blk.5), 23 (blk.11 pass 2, offset 18), 41 (blk.17 pass 3, offset 30).
+        wrap_layer(5, 0, 5)
+        wrap_layer(11, 18, 23)
+        wrap_layer(17, 30, 41)
+
+        orig_norm = self.model.model.norm.forward
+
+        def wrapped_norm(hidden_states):
+            out = orig_norm(hidden_states)
+            taps[48] = out[0]
+            return out
+
+        self.model.model.norm.forward = wrapped_norm
+
     def reset(self):
+        if self.dspark_taps is not None:
+            self.dspark_taps.clear()
+        if self.cache is not None:
+            if hasattr(self.cache, "loop_plan"):
+                self.cache.loop_plan = None
+            if hasattr(self.cache, "attention_plans"):
+                self.cache.attention_plans.clear()
+            if hasattr(self.cache, "conv_snapshots"):
+                self.cache.conv_snapshots.clear()
+            if hasattr(self.cache, "slots"):
+                self.cache.slots.clear()
+        self.cache = None
+        self.last = None
+        self.last_feats = None
+        if self.loop_graph is not None:
+            self.loop_graph.pool = torch.cuda.graph_pool_handle()
+        gc.collect()
+        torch.cuda.empty_cache()
         self.cache = self.cache_factory(
             config=self.model.config, fp16_output=self.attention == "flash"
         )
-        self.last = None
 
     def begin_decode(self):
         if hasattr(self.cache, "slots"):
             self.cache.enabled = True
+        torch.cuda.empty_cache()
+
+    def _collect_feats(self):
+        if self.dspark_taps is None:
+            return None
+        return torch.stack(
+            [
+                self.dspark_taps[5],
+                self.dspark_taps[23],
+                self.dspark_taps[41],
+                self.dspark_taps[48],
+            ],
+            dim=1,
+        )
 
     @torch.inference_mode()
     def decode(self, tokens, want_logits=True):
         ids = torch.tensor([tokens], device="cuda")
-        if self.loop_graph is not None and self.cache.enabled and len(tokens) == 1:
+        if self.dspark_taps is not None:
+            self.dspark_taps.clear()
+        if self.loop_graph is not None and self.cache.enabled and 1 <= len(tokens) <= 8:
             self.loop_graph.begin(self.cache)
         try:
             if want_logits:
@@ -277,17 +345,51 @@ class TransformersForward:
             else:
                 self.model.model(input_ids=ids, cache=self.cache, use_cache=True)
                 self.last = None
+            self.last_feats = self._collect_feats()
         finally:
             if self.loop_graph is not None:
                 self.loop_graph.active_cache = None
                 self.cache.loop_outputs = None
         torch.cuda.synchronize()
 
+    @torch.inference_mode()
+    def decode_verify(self, tokens):
+        ids = torch.tensor([tokens], device="cuda")
+        if self.dspark_taps is not None:
+            self.dspark_taps.clear()
+        if hasattr(self.cache, "recording_conv_snapshots"):
+            self.cache.recording_conv_snapshots = True
+        if self.loop_graph is not None and self.cache.enabled and 1 <= len(tokens) <= 8:
+            self.loop_graph.begin(self.cache)
+        try:
+            logits = self.model(
+                input_ids=ids,
+                cache=self.cache,
+                use_cache=True,
+                logits_to_keep=len(tokens),
+            ).logits[0]
+            self.last = logits[-1]
+            self.last_feats = self._collect_feats()
+        finally:
+            if hasattr(self.cache, "recording_conv_snapshots"):
+                self.cache.recording_conv_snapshots = False
+            if self.loop_graph is not None:
+                self.loop_graph.active_cache = None
+                self.cache.loop_outputs = None
+        torch.cuda.synchronize()
+        return logits, self.last_feats
+
+    @torch.inference_mode()
+    def rollback_to(self, new_seen, keep_index, block_tokens):
+        self.cache.rollback_to(new_seen, keep_index, block_tokens)
+
     def logits(self):
         return self.last.cpu().numpy()
 
-    def sample(self):
-        return torch.multinomial(self.last.softmax(-1), 1).item()
+    def sample(self, temperature=1.0):
+        if temperature <= 0.0:
+            return int(self.last.argmax(-1).item())
+        return torch.multinomial((self.last / temperature).softmax(-1), 1).item()
 
     def tokenize(self, text, special):
         return self.store.tokenize(text, special)

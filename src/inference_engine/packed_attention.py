@@ -9,7 +9,7 @@ from .attention import flash
 
 def kv_projection(projection, values, source, cache, conv_mask, cache_offset, kwargs):
     values = projection.sconv(
-        values,
+        values.contiguous(),
         source,
         cache=cache,
         conv_mask=conv_mask,
@@ -17,11 +17,11 @@ def kv_projection(projection, values, source, cache, conv_mask, cache_offset, kw
         **kwargs,
     )
     values = values.view(*values.shape[:-1], -1, projection.head_dim)
-    return projection.norm(values).transpose(1, 2)
+    return projection.norm(values).transpose(1, 2).contiguous()
 
 
 def relative_logits(bias, values, position_ids):
-    states = values.view(*values.shape[:-1], bias.num_heads, -1)
+    states = values.reshape(*values.shape[:-1], bias.num_heads, -1)
     return (bias.norm(states, position_ids) @ bias.proj).transpose(1, 2)
 
 
@@ -62,6 +62,31 @@ def prepared_attention(attn, q, k, v, slot, logits, sinks, distance, causal, pos
     )
 
 
+def prepared_attention_batch(attn, q, k, v, logits, sinks, position_ids, graph_position):
+    tokens = q.shape[2]
+    padded = k.shape[-2]
+    mask = q.new_empty((1, attn.num_heads, tokens, padded), dtype=torch.float16)
+    logits = logits.contiguous()
+    sinks = sinks.contiguous()
+    base_pos = 0 if graph_position is not None else int(position_ids[0, 0].item())
+    attn.prepare_decode_mask_batch(
+        logits.data_ptr(),
+        sinks.data_ptr(),
+        mask.data_ptr(),
+        logits.shape[-1],
+        padded,
+        attn.num_heads,
+        tokens,
+        base_pos,
+        torch.cuda.current_stream(q.device).cuda_stream,
+        graph_position.data_ptr() if graph_position is not None else 0,
+        attn.sliding_window or 0,
+    )
+    return attn.packed_store.attention(
+        q.contiguous(), k, v, mask, attn.zero_sinks, attn.scaling
+    )
+
+
 def decode_attention(
     attn,
     hidden_states,
@@ -74,6 +99,7 @@ def decode_attention(
     cache_offset=0,
     **kwargs,
 ):
+    tokens = hidden_states.shape[1]
     key_source = hidden_states if key_hidden_states is None else key_hidden_states
     value_source = hidden_states if value_hidden_states is None else value_hidden_states
     single_source = key_source is hidden_states and value_source is hidden_states
@@ -83,8 +109,10 @@ def decode_attention(
     kv_sizes = (k_proj.linear.width, v_proj.linear.width)
     group = "qrgkv" if single_source else "qrg"
     widths = query_sizes + kv_sizes if single_source else query_sizes
-    x = hidden_states.view(1, 1, -1)
-    projected = attn.packed_store.matmul(attn.packed_prefix + group, x, None)
+    x = hidden_states.view(tokens, 1, -1)
+    projected = attn.packed_store.matmul(attn.packed_prefix + group, x, None).view(
+        1, tokens, -1
+    )
     q, r, gate, *kv = projected.split(widths, dim=-1)
     if single_source:
         k, v = kv
@@ -92,7 +120,7 @@ def decode_attention(
         k, v = k_proj.linear(key_source), v_proj.linear(value_source)
 
     position = kwargs["position_ids"]
-    q = q_proj.norm(q.view(1, 1, -1, q_proj.head_dim), position).transpose(1, 2)
+    q = q_proj.norm(q.reshape(1, tokens, -1, q_proj.head_dim), position).transpose(1, 2)
     k = kv_projection(k_proj, k, key_source, cache, conv_mask, cache_offset, kwargs)
     v = kv_projection(v_proj, v, value_source, cache, conv_mask, cache_offset, kwargs)
     cache_layer = attn.layer_idx + cache_offset
@@ -103,19 +131,31 @@ def decode_attention(
     sinks = attn.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
     slot = cache.slots.get(cache_layer) if hasattr(cache, "slots") else None
     output = None
-    if slot is not None and attn.prepare_decode_mask is not None:
-        output = prepared_attention(
-            attn,
-            q,
-            k,
-            v,
-            slot,
-            logits,
-            sinks,
-            relative_distance,
-            attention_mask,
-            cache.graph_position,
-        )
+    if slot is not None:
+        if tokens == 1 and attn.prepare_decode_mask is not None:
+            output = prepared_attention(
+                attn,
+                q,
+                k,
+                v,
+                slot,
+                logits,
+                sinks,
+                relative_distance,
+                attention_mask,
+                cache.graph_position,
+            )
+        elif tokens > 1 and attn.prepare_decode_mask_batch is not None:
+            output = prepared_attention_batch(
+                attn,
+                q,
+                k,
+                v,
+                logits,
+                sinks,
+                position,
+                cache.graph_position,
+            )
     if output is None:
         indices = relative_distance.clamp(0, rb.rel_extent - 1)
         bias = logits.gather(-1, indices.expand(*logits.shape[:2], -1, -1))
@@ -132,14 +172,18 @@ def decode_attention(
             position_bias=bias,
             sinks=sinks,
         )
-    output = output.reshape(1, 1, -1).contiguous()
+    output = output.reshape(1, tokens, -1).contiguous()
     return out_proj.linear(output * torch.sigmoid(gate)), None
 
 
 def forward(attn, fallback, hidden_states, *args, **kwargs):
+    cache = kwargs.get("cache") or kwargs.get("past_key_values")
+    tokens = hidden_states.shape[1] if hidden_states.ndim == 3 else 0
     if (
         not args
-        and hidden_states.shape[:2] == (1, 1)
+        and hidden_states.ndim == 3
+        and hidden_states.shape[0] == 1
+        and (tokens == 1 or (2 <= tokens <= 8 and getattr(cache, "enabled", False)))
         and hidden_states.dtype == torch.float32
         and hidden_states.is_cuda
         and hidden_states.is_contiguous()
@@ -149,9 +193,12 @@ def forward(attn, fallback, hidden_states, *args, **kwargs):
     return fallback(hidden_states, *args, **kwargs)
 
 
-def install_packed_attention(model, prepare_decode_mask):
+def install_packed_attention(
+    model, prepare_decode_mask, prepare_decode_mask_batch=None
+):
     for i, layer in enumerate(model.model.layers):
         attn = layer.self_attn
         attn.packed_prefix = f"blk.{i}.attn_"
         attn.prepare_decode_mask = prepare_decode_mask
+        attn.prepare_decode_mask_batch = prepare_decode_mask_batch
         attn.forward = partial(forward, attn, attn.forward)

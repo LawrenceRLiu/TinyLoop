@@ -9,7 +9,9 @@ constexpr int threads = 512;
 __global__ void rms_norm_kernel(const float * input, const float * weight, float * output, float eps) {
     __shared__ float sums[threads];
     const int lane = threadIdx.x;
-    const auto * vectors = reinterpret_cast<const float4 *>(input);
+    const float * row_in = input + blockIdx.x * width;
+    float * row_out = output + blockIdx.x * width;
+    const auto * vectors = reinterpret_cast<const float4 *>(row_in);
 
     // Match the locked ATen FP32 mean kernel on a single row of width 2304:
     // four accumulators per lane, then a descending-offset block reduction.
@@ -42,13 +44,22 @@ __global__ void rms_norm_kernel(const float * input, const float * weight, float
     __syncthreads();
     const float scale = sums[0];
     for (int i = lane; i < width; i += threads) {
-        output[i] = __fmul_rn(weight[i], __fmul_rn(input[i], scale));
+        row_out[i] = __fmul_rn(weight[i], __fmul_rn(row_in[i], scale));
     }
 }
 }
 
 void rms_norm_2304(uintptr_t input, uintptr_t weight, uintptr_t output, float eps, uintptr_t stream) {
     rms_norm_kernel<<<1, threads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float *>(input), reinterpret_cast<const float *>(weight),
+        reinterpret_cast<float *>(output), eps);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+void rms_norm_2304_batch(uintptr_t input, uintptr_t weight, uintptr_t output,
+                         int tokens, float eps, uintptr_t stream) {
+    rms_norm_kernel<<<tokens, threads, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const float *>(input), reinterpret_cast<const float *>(weight),
         reinterpret_cast<float *>(output), eps);
     const auto status = cudaGetLastError();

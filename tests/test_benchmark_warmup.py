@@ -13,7 +13,16 @@ def test_single_turn_benchmark_defaults_to_the_custom_graph_preset(monkeypatch):
     args = parse_args()
     assert args.engine == "inkling"
     assert args.graph_scope == "all-loops-attention"
+    assert args.spec_draft == 3
     assert "graph scope all-loops-attention" in args.server_config
+    assert "DSpark spec_draft 3" in args.server_config
+
+    monkeypatch.setattr(
+        sys, "argv", ["benchmark_single_turn.py", "--spec-draft", "0"]
+    )
+    args = parse_args()
+    assert args.spec_draft == 0
+    assert "DSpark" not in args.server_config
 
     monkeypatch.setattr(
         sys,

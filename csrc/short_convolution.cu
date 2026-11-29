@@ -28,6 +28,47 @@ __global__ void short_conv4_kernel(const float * input, float * state,
     history[2] = latest;
     history[3] = current;
 }
+
+__global__ void short_conv4_batch_kernel(const float * input, float * state,
+                                         const float * weight, float * output,
+                                         float * snapshots, int channels, int tokens) {
+    const int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= channels) return;
+
+    float * history = state + 4 * channel;
+    const float * taps = weight + 4 * channel;
+    const float t0 = taps[0], t1 = taps[1], t2 = taps[2], t3 = taps[3];
+    float h0 = history[0];
+    float h1 = history[1];
+    float h2 = history[2];
+    float h3 = history[3];
+
+    for (int t = 0; t < tokens; ++t) {
+        const float current = input[t * channels + channel];
+        float convolved = __fmaf_rn(h1, t0, 0.0f);
+        convolved = __fmaf_rn(h2, t1, convolved);
+        convolved = __fmaf_rn(h3, t2, convolved);
+        convolved = __fmaf_rn(current, t3, convolved);
+        output[t * channels + channel] = __fmul_rn(__fadd_rn(convolved, current), 0.4472135954999579f);
+
+        h0 = h1;
+        h1 = h2;
+        h2 = h3;
+        h3 = current;
+        if (snapshots) {
+            float * snap = snapshots + (t * channels + channel) * 4;
+            snap[0] = h0;
+            snap[1] = h1;
+            snap[2] = h2;
+            snap[3] = h3;
+        }
+    }
+
+    history[0] = h0;
+    history[1] = h1;
+    history[2] = h2;
+    history[3] = h3;
+}
 }
 
 void short_conv4(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t output,
@@ -37,6 +78,18 @@ void short_conv4(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t o
                          reinterpret_cast<cudaStream_t>(stream)>>>(
         reinterpret_cast<const float *>(input), reinterpret_cast<float *>(state),
         reinterpret_cast<const float *>(weight), reinterpret_cast<float *>(output), channels);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+}
+
+void short_conv4_batch(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t output,
+                       uintptr_t snapshots, int channels, int tokens, uintptr_t stream) {
+    constexpr int threads = 128;
+    short_conv4_batch_kernel<<<(channels + threads - 1) / threads, threads, 0,
+                               reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const float *>(input), reinterpret_cast<float *>(state),
+        reinterpret_cast<const float *>(weight), reinterpret_cast<float *>(output),
+        reinterpret_cast<float *>(snapshots), channels, tokens);
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }

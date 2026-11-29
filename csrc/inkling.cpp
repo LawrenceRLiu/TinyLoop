@@ -17,10 +17,17 @@ namespace py = pybind11;
 using Tokens = std::vector<llama_token>;
 void short_conv4(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t output,
                  int channels, uintptr_t stream);
+void short_conv4_batch(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t output,
+                       uintptr_t snapshots, int channels, int tokens, uintptr_t stream);
 void rms_norm_2304(uintptr_t input, uintptr_t weight, uintptr_t output, float eps, uintptr_t stream);
+void rms_norm_2304_batch(uintptr_t input, uintptr_t weight, uintptr_t output,
+                         int tokens, float eps, uintptr_t stream);
 cudaError_t inkling_write_kv(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, uintptr_t, uintptr_t);
 cudaError_t inkling_prepare_mask(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, uintptr_t, uintptr_t, int);
 cudaError_t inkling_gather_kv(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, uintptr_t, uintptr_t);
+cudaError_t inkling_write_kv_batch(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, int, uintptr_t, uintptr_t);
+cudaError_t inkling_gather_kv_batch(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, int, int, uintptr_t, uintptr_t);
+cudaError_t inkling_prepare_mask_batch(uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, uintptr_t, uintptr_t, int);
 template <typename T, void (*Free)(T *)>
 using Handle = std::unique_ptr<T, decltype(Free)>;
 
@@ -151,6 +158,10 @@ public:
         if (!ops) throw std::runtime_error("Async projections require a weights-only model");
         ops->enable_async();
     }
+    void add_q8_weight(const std::string & name, py::bytes raw, int64_t ne0, int64_t ne1) {
+        if (!ops) throw std::runtime_error("Extra weights require a weights-only model");
+        ops->add_q8_weight(name, std::string(raw), ne0, ne1);
+    }
     void record_loop(bool active) { ops->record_loop(active); }
     py::object attention(py::object q, py::object k, py::object v, py::object mask, py::object sinks, float scale) {
         if (!ops) throw std::runtime_error("Packed attention requires a weights-only model");
@@ -253,16 +264,30 @@ public:
 
 PYBIND11_MODULE(_inkling, m) {
     m.def("_short_conv4", &short_conv4);
+    m.def("_short_conv4_batch", &short_conv4_batch);
     m.def("_rms_norm_2304", &rms_norm_2304);
+    m.def("_rms_norm_2304_batch", &rms_norm_2304_batch);
     m.def("_write_kv", [](uintptr_t k, uintptr_t v, uintptr_t keys, uintptr_t values,
                            int width, int heads, int pitch, int index, int mirror,
                            uintptr_t stream, uintptr_t position) {
         auto status = inkling_write_kv(k, v, keys, values, width, heads, pitch, index, mirror, stream, position);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
+    m.def("_write_kv_batch", [](uintptr_t k, uintptr_t v, uintptr_t keys, uintptr_t values,
+                                 int width, int heads, int pitch, int base_pos, int mirror,
+                                 int tokens, uintptr_t stream, uintptr_t position) {
+        auto status = inkling_write_kv_batch(k, v, keys, values, width, heads, pitch, base_pos, mirror, tokens, stream, position);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
     m.def("_gather_kv", [](uintptr_t keys, uintptr_t values, uintptr_t dst_keys, uintptr_t dst_values,
                           int width, int heads, int window, uintptr_t stream, uintptr_t position) {
         auto status = inkling_gather_kv(keys, values, dst_keys, dst_values, width, heads, window, stream, position);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
+    m.def("_gather_kv_batch", [](uintptr_t keys, uintptr_t values, uintptr_t dst_keys, uintptr_t dst_values,
+                                 int width, int heads, int src_pitch, int dst_pitch,
+                                 int window, int mirror, int count, uintptr_t stream, uintptr_t position) {
+        auto status = inkling_gather_kv_batch(keys, values, dst_keys, dst_values, width, heads, src_pitch, dst_pitch, window, mirror, count, stream, position);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
     m.def("_prepare_attention_mask", [](uintptr_t logits, uintptr_t sinks, uintptr_t distance,
@@ -272,7 +297,14 @@ PYBIND11_MODULE(_inkling, m) {
                                             extent, visible, padded, heads, stream, position, window);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
+    m.def("_prepare_attention_mask_batch", [](uintptr_t logits, uintptr_t sinks, uintptr_t output,
+                                              int extent, int padded, int heads, int tokens,
+                                              int base_pos, uintptr_t stream, uintptr_t position, int window) {
+        auto status = inkling_prepare_mask_batch(logits, sinks, output, extent, padded, heads, tokens, base_pos, stream, position, window);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
     py::class_<Forward>(m, "Forward").def(py::init<const std::string &, bool, bool, bool, bool>(), py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false, py::arg("pack_attention") = false, py::arg("shared_q8") = false)
+        .def("add_q8_weight", &Forward::add_q8_weight)
         .def("experts", &Forward::experts)
         .def("attention", &Forward::attention)
         .def("record_loop", &Forward::record_loop)

@@ -23,7 +23,16 @@ def main():
     parser.add_argument("--rms-norm", choices=RMS_NORM_MODES)
     parser.add_argument("--graph-scope", choices=GRAPH_SCOPES)
     parser.add_argument("--decode-path", choices=DECODE_PATHS)
+    parser.add_argument(
+        "--spec-draft",
+        type=int,
+        default=None,
+        help="DSpark speculative draft tokens per step (default: 3 on optimized path, 0 disables)",
+    )
     args = parser.parse_args()
+    spec_draft = args.spec_draft
+    if spec_draft is None:
+        spec_draft = 3 if args.execution is None and args.attention == "flash" else 0
     runtime = Runtime(
         execution=args.execution,
         attention=args.attention,
@@ -31,6 +40,7 @@ def main():
         rms_norm=args.rms_norm,
         graph_scope=args.graph_scope,
         decode_path=args.decode_path,
+        spec_draft=spec_draft,
     )
     for event in runtime.stream(args.prompt, args.max_tokens, args.reasoning_effort):
         delta = event["choices"][0]["delta"]

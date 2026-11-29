@@ -107,7 +107,14 @@ class Runtime:
         rms_norm=None,
         graph_scope=None,
         decode_path=None,
+        spec_draft=0,
     ):
+        if spec_draft < 0 or spec_draft > 7:
+            raise ValueError(f"spec_draft must be in 0..7, got {spec_draft}")
+        if spec_draft and (backend != "transformers" or diagnostic):
+            raise ValueError("DSpark speculative decoding requires the custom transformers backend")
+        self.spec_draft = spec_draft
+        self.drafter = None
         self.decode_settings = resolve_decode_settings(
             backend=backend,
             diagnostic=diagnostic,
@@ -153,10 +160,18 @@ class Runtime:
                 install_packed_attention(
                     self.forward.model,
                     module._prepare_attention_mask if static_kv else None,
+                    module._prepare_attention_mask_batch
+                    if (static_kv and spec_draft > 0)
+                    else None,
                 )
                 if static_kv:
                     self.forward.cache_factory = partial(
-                        DecodeKV, launch=module._write_kv, gather=module._gather_kv
+                        DecodeKV,
+                        launch=module._write_kv,
+                        gather=module._gather_kv,
+                        write_batch=module._write_kv_batch if spec_draft > 0 else None,
+                        gather_batch=module._gather_kv_batch if spec_draft > 0 else None,
+                        spec_ring_pad=16 if spec_draft > 0 else 0,
                     )
                     self.forward.reset()
                 if decode_path == "native-moe":
@@ -165,11 +180,19 @@ class Runtime:
             if self.decode_settings["short_conv"] == "fused":
                 from .short_convolution import install_short_convolution
 
-                install_short_convolution(self.forward.model, module._short_conv4)
+                install_short_convolution(
+                    self.forward.model,
+                    module._short_conv4,
+                    module._short_conv4_batch if spec_draft > 0 else None,
+                )
             if self.decode_settings["rms_norm"] == "fused":
                 from .rms_norm import install_rms_norm
 
-                install_rms_norm(self.forward.model, module._rms_norm_2304)
+                install_rms_norm(
+                    self.forward.model,
+                    module._rms_norm_2304,
+                    module._rms_norm_2304_batch if spec_draft > 0 else None,
+                )
             if self.decode_settings["graph_scope"] in LOOP_GRAPH_SCOPES:
                 from .loop_graph import LoopGraph
 
@@ -180,6 +203,11 @@ class Runtime:
                     outer_attention=self.decode_settings["graph_scope"]
                     == "all-loops-attention",
                 )
+            if spec_draft > 0:
+                from .dspark import DSparkDrafter
+
+                self.forward.enable_dspark_taps()
+                self.drafter = DSparkDrafter(self.forward.store, self.forward.model)
         elif backend == "ggml":
             self.forward = module.Forward(str(CHECKPOINT), diagnostic)
         else:
@@ -219,6 +247,8 @@ class Runtime:
     def prefill(self, tokens, *, chat=True):
         # Match the reference server's prefill shapes. Its recurrent checkpoint
         # boundaries affect quantized batch kernels even when reuse is disabled.
+        if self.drafter is not None:
+            self.drafter.reset()
         ends = {len(tokens), len(tokens) - 4, len(tokens) - 68}
         if chat:
             ends.add(tokens.index(self.user_header))
@@ -227,17 +257,181 @@ class Runtime:
             while start < end:
                 stop = min(start + self.prefill_chunk, end)
                 self.forward.decode(tokens[start:stop], stop == len(tokens))
+                if self.drafter is not None:
+                    self.drafter.inject(self.forward.last_feats, start)
                 start = stop
         begin_decode = getattr(self.forward, "begin_decode", None)
         if begin_decode is not None:
             begin_decode()
 
-    def stream(self, text, max_tokens, effort="medium", *, steady_after=0):
+    def _emit_token(self, token, channel, decoder):
+        events = []
+        if token in self.headers:
+            tail = decoder.decode(b"", final=True)
+            if tail and channel:
+                events.append({"choices": [{"delta": {channel: tail}}]})
+            decoder.reset()
+            channel = self.headers[token]
+        elif channel:
+            piece = decoder.decode(self.forward.piece(token))
+            if piece:
+                events.append({"choices": [{"delta": {channel: piece}}]})
+        return channel, events
+
+    def _stream_speculative(self, tokens, max_tokens, *, steady_after=0, temperature=1.0):
+        import torch
+
+        self.drafter.reset()
+        self.forward.reset()
+        initial = self.cpu_times()
+        start = perf_counter()
+        self.prefill(tokens)
+        prefilled = perf_counter()
+        after_prefill = self.cpu_times()
+
+        channel = None
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        finish = "length"
+        steps = 0
+        decode_s = 0.0
+        skipped_steps = None
+        skipped_s = 0.0
+        draft_n_total = 0
+        draft_acc_total = 0
+        spec_steps = 0
+
+        anchor = self.forward.sample(temperature)
+        count = 1
+        if self.forward.is_end(anchor):
+            finish = "stop"
+        else:
+            channel, evs = self._emit_token(anchor, channel, decoder)
+            for ev in evs:
+                yield ev
+
+            pos0 = len(tokens)
+            n_draft = self.spec_draft
+            block_len = 1 + n_draft
+            while count < max_tokens:
+                if pos0 + block_len > 12288:
+                    break
+                before = perf_counter()
+                draft_tokens, draft_probs = self.drafter.draft(
+                    anchor, pos0, n_draft, temperature=temperature
+                )
+                verify_logits, verify_feats = self.forward.decode_verify(
+                    [anchor, *draft_tokens]
+                )
+                accepted = 0
+                bonus = None
+                for i in range(n_draft):
+                    tgt_logits = verify_logits[i]
+                    if temperature <= 0.0:
+                        tgt_tok = int(tgt_logits.argmax(-1).item())
+                        if tgt_tok == draft_tokens[i]:
+                            accepted += 1
+                        else:
+                            bonus = tgt_tok
+                            break
+                    else:
+                        p = (tgt_logits / temperature).softmax(-1)
+                        q = draft_probs[i]
+                        d = draft_tokens[i]
+                        u = torch.rand((), device=p.device).item()
+                        q_d = q[d].item()
+                        if q_d > 0.0 and u * q_d <= p[d].item():
+                            accepted += 1
+                        else:
+                            residual = (p - q).clamp_min(0.0)
+                            s = residual.sum().item()
+                            dist = residual / s if s > 0.0 else p
+                            bonus = int(torch.multinomial(dist, 1).item())
+                            break
+                if bonus is None:
+                    last_logits = verify_logits[n_draft]
+                    if temperature <= 0.0:
+                        bonus = int(last_logits.argmax(-1).item())
+                    else:
+                        bonus = int(
+                            torch.multinomial(
+                                (last_logits / temperature).softmax(-1), 1
+                            ).item()
+                        )
+
+                n_keep = accepted + 1
+                self.forward.rollback_to(pos0 + n_keep, n_keep - 1, block_len)
+                self.drafter.inject(verify_feats[:n_keep], pos0)
+                torch.cuda.synchronize()
+                decode_s += perf_counter() - before
+
+                pos0 += n_keep
+                draft_n_total += n_draft
+                draft_acc_total += accepted
+                spec_steps += 1
+
+                emitted = draft_tokens[:accepted] + [bonus]
+                stopped = False
+                for tok in emitted:
+                    if count >= max_tokens:
+                        stopped = True
+                        break
+                    count += 1
+                    steps += 1
+                    if self.forward.is_end(tok):
+                        finish = "stop"
+                        stopped = True
+                        break
+                    channel, evs = self._emit_token(tok, channel, decoder)
+                    for ev in evs:
+                        yield ev
+
+                if skipped_steps is None and steps >= steady_after:
+                    skipped_steps = steps
+                    skipped_s = decode_s
+
+                if stopped:
+                    break
+                anchor = bonus
+
+        tail = decoder.decode(b"", final=True)
+        if tail and channel:
+            yield {"choices": [{"delta": {channel: tail}}]}
+        after_decode = self.cpu_times()
+        split_ms = {}
+        for name in initial:
+            split_ms[f"{name}_prefill_ms"] = after_prefill[name] - initial[name]
+            split_ms[f"{name}_decode_ms"] = after_decode[name] - after_prefill[name]
+        if skipped_steps is None:
+            skipped_steps = steps
+            skipped_s = decode_s
+        yield {
+            "choices": [{"delta": {}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": len(tokens), "completion_tokens": count},
+            "timings": {
+                **split_ms,
+                "prompt_ms": (prefilled - start) * 1000,
+                "predicted_ms": decode_s * 1000,
+                "predicted_n": steps + 1,
+                "skipped_decode_steps": skipped_steps,
+                "skipped_decode_ms": skipped_s * 1000,
+                "predicted_per_second": steps / decode_s if steps and decode_s else None,
+                "draft_n": draft_n_total,
+                "draft_n_accepted": draft_acc_total,
+                "spec_steps": spec_steps,
+            },
+        }
+
+    def stream(self, text, max_tokens, effort="medium", *, steady_after=0, temperature=1.0):
         tokens = self.prompt_tokens(text, effort)
         if not 0 < max_tokens <= 12288 - len(tokens):
             raise ValueError(
                 "The prompt and generation budget must fit the 12288-token context"
             )
+        if self.drafter is not None:
+            yield from self._stream_speculative(
+                tokens, max_tokens, steady_after=steady_after, temperature=temperature
+            )
+            return
         self.forward.reset()
         initial = self.cpu_times()
         start = perf_counter()

@@ -25,37 +25,63 @@ class CacheSlot:
         ]
 
 
-def seed_ring(target, history, seen, window):
+def seed_ring(target, history, seen, window, *, mirrored=True):
     count = history.shape[-2]
     start = (seen - count) % window if window else 0
     first = min(count, window - start) if window else count
     target[..., start : start + first, :].copy_(history[..., :first, :])
     if window:
-        target[..., start + window : start + window + first, :].copy_(
-            history[..., :first, :]
-        )
+        if mirrored:
+            target[..., start + window : start + window + first, :].copy_(
+                history[..., :first, :]
+            )
         tail = count - first
         if tail:
             target[..., :tail, :].copy_(history[..., first:, :])
-            target[..., window : window + tail, :].copy_(history[..., first:, :])
+            if mirrored:
+                target[..., window : window + tail, :].copy_(history[..., first:, :])
 
 
 class DecodeKV(HalfKV):
-    def __init__(self, config, launch, fp16_output=True, *, gather=None):
+    def __init__(
+        self,
+        config,
+        launch,
+        fp16_output=True,
+        *,
+        gather=None,
+        write_batch=None,
+        gather_batch=None,
+        spec_ring_pad=0,
+    ):
         super().__init__(config, fp16_output=fp16_output)
         self.write = launch
         self.gather = gather
+        self.write_batch = write_batch
+        self.gather_batch = gather_batch
+        self.spec_ring_pad = spec_ring_pad
         self.slots = {}
         self.enabled = False
         self.graph_position = None
         self.loop_plan = None
         self.loop_outputs = None
+        self.loop_taps = None
         self.loop_warmup = 0
         self.loop_replays = 0
         self.attention_plans = {}
         self.attention_replays = 0
+        self.recording_conv_snapshots = False
+        self.conv_snapshots = {}
+        self._gather_bufs = {}
 
-    def write_slot(self, key, value, slot, index, window):
+    def _mirror(self, window):
+        return (window + self.spec_ring_pad) if window else 0
+
+    def _ring_arg(self, mirror):
+        # Negative period signals single non-mirrored ring in speculative mode (halves SWA VRAM!).
+        return -mirror if (mirror and self.spec_ring_pad > 0) else mirror
+
+    def write_slot(self, key, value, slot, index, mirror):
         _, heads, pitch, width = slot.keys.shape
         self.write(
             key.data_ptr(),
@@ -66,65 +92,142 @@ class DecodeKV(HalfKV):
             heads,
             pitch,
             index,
-            window,
+            0 if self.spec_ring_pad > 0 else mirror,
             torch.cuda.current_stream(key.device).cuda_stream,
             self.graph_position.data_ptr() if self.graph_position is not None else 0,
         )
 
-    def advance_slot(self, layer_idx, seen):
+    def write_slot_batch(self, key, value, slot, base_pos, mirror, tokens):
+        _, heads, pitch, width = slot.keys.shape
+        self.write_batch(
+            key.data_ptr(),
+            value.data_ptr(),
+            slot.keys.data_ptr(),
+            slot.values.data_ptr(),
+            width,
+            heads,
+            pitch,
+            base_pos,
+            self._ring_arg(mirror),
+            tokens,
+            torch.cuda.current_stream(key.device).cuda_stream,
+            self.graph_position.data_ptr() if self.graph_position is not None else 0,
+        )
+
+    def advance_slot_to(self, layer_idx, new_seen):
         layer, slot = self.layers[layer_idx], self.slots[layer_idx]
         window = layer.sliding_window if layer.is_sliding else 0
-        slot.visible = visible = min(seen + 1, window) if window else seen + 1
-        slot.start = start = (seen + 1 - visible) % window if window else 0
+        mirror = self._mirror(window)
+        slot.visible = visible = min(new_seen, window) if window else new_seen
+        slot.start = start = (new_seen - visible) % mirror if window else 0
         end = start + visible
         keep = min(visible, window - 1) if window else visible
         if window:
-            layer.cumulative_length = seen + 1
+            layer.cumulative_length = new_seen
         layer.is_initialized = True
+        if window and self.spec_ring_pad > 0:
+            # Non-mirrored ring: layer.keys is only used for get_seq_length() via cumulative_length.
+            layer.keys = slot.keys[..., :1, :]
+            layer.values = slot.values[..., :1, :]
+            return slot.keys, slot.values
         layer.keys = slot.keys[..., end - keep : end, :]
         layer.values = slot.values[..., end - keep : end, :]
         return slot.keys[..., start:end, :], slot.values[..., start:end, :]
 
-    def graph_shape(self, layer_idx, seen):
+    def advance_slot(self, layer_idx, seen, tokens=1):
+        return self.advance_slot_to(layer_idx, seen + tokens)
+
+    def rollback_to(self, new_seen, keep_index, block_tokens):
+        for layer_idx in self.slots:
+            self.advance_slot_to(layer_idx, new_seen)
+        if keep_index + 1 < block_tokens:
+            for (layer_idx, conv_idx), snap in self.conv_snapshots.items():
+                state = self.get_conv_state(layer_idx, state_idx=conv_idx)
+                if state is not None:
+                    state[0].copy_(snap[keep_index])
+
+    def graph_shape(self, layer_idx, seen, tokens=1):
         layer = self.layers[layer_idx]
         window = layer.sliding_window if layer.is_sliding else 0
-        count = min(seen + 1, window) if window else seen + 1
-        return padded_keys(count), bool(window and seen >= window)
+        wrapped = bool(window and seen >= window)
+        if tokens == 1:
+            count = min(seen + 1, window) if window else seen + 1
+        else:
+            count = (window + tokens - 1) if wrapped else (seen + tokens)
+        return padded_keys(count), wrapped
 
-    def graph_view(self, layer_idx, slot, window):
-        width, wrapped = self.graph_shape(
-            layer_idx, self.layers[layer_idx].get_seq_length()
-        )
-        if not wrapped:
+    def graph_view(self, layer_idx, slot, window, tokens=1, seen=None):
+        if seen is None:
+            seen = self.layers[layer_idx].get_seq_length()
+        width, wrapped = self.graph_shape(layer_idx, seen, tokens)
+        if not wrapped and width <= slot.keys.shape[-2]:
             return slot.keys[..., :width, :], slot.values[..., :width, :]
 
-        _, heads, _, head_width = slot.keys.shape
-        keys = slot.keys.new_empty((1, heads, window, head_width))
-        values = torch.empty_like(keys)
-        self.gather(
+        _, heads, src_pitch, head_width = slot.keys.shape
+        if tokens == 1 and self.spec_ring_pad == 0:
+            keys = slot.keys.new_empty((1, heads, window, head_width))
+            values = torch.empty_like(keys)
+            self.gather(
+                slot.keys.data_ptr(),
+                slot.values.data_ptr(),
+                keys.data_ptr(),
+                values.data_ptr(),
+                head_width,
+                heads,
+                window,
+                torch.cuda.current_stream(keys.device).cuda_stream,
+                self.graph_position.data_ptr(),
+            )
+            return keys, values
+
+        mirror = self._mirror(window)
+        count = (window + tokens - 1) if wrapped else min(mirror, width)
+        buf_key = (heads, width, head_width)
+        buf = self._gather_bufs.get(buf_key)
+        if buf is None:
+            keys = slot.keys.new_zeros((1, heads, width, head_width))
+            values = torch.zeros_like(keys)
+            buf = self._gather_bufs[buf_key] = (keys, values)
+        keys, values = buf
+        pos_ptr = (
+            self.graph_position.data_ptr()
+            if self.graph_position is not None
+            else torch.tensor([seen], dtype=torch.int64, device=keys.device).data_ptr()
+        )
+        self.gather_batch(
             slot.keys.data_ptr(),
             slot.values.data_ptr(),
             keys.data_ptr(),
             values.data_ptr(),
             head_width,
             heads,
+            src_pitch,
+            width,
             window,
+            self._ring_arg(mirror),
+            count,
             torch.cuda.current_stream(keys.device).cuda_stream,
-            self.graph_position.data_ptr(),
+            pos_ptr,
         )
         return keys, values
 
     def update(self, key_states, value_states, layer_idx, **kwargs):
         layer = self.layers[layer_idx]
+        tokens = key_states.shape[-2]
         if self.graph_position is not None:
             slot = self.slots[layer_idx]
             window = layer.sliding_window if layer.is_sliding else 0
-            self.write_slot(key_states, value_states, slot, 0, window)
-            return self.graph_view(layer_idx, slot, window)
+            mirror = self._mirror(window)
+            if tokens == 1:
+                self.write_slot(key_states, value_states, slot, 0, mirror)
+            else:
+                self.write_slot_batch(key_states, value_states, slot, 0, mirror, tokens)
+            return self.graph_view(layer_idx, slot, window, tokens)
         if (
             not self.enabled
             or key_states.shape[0] != 1
-            or key_states.shape[-2] != 1
+            or not (1 <= tokens <= 8)
+            or (tokens > 1 and self.write_batch is None)
             or key_states.shape != value_states.shape
             or not key_states.is_cuda
             or key_states.dtype != torch.float32
@@ -144,34 +247,52 @@ class DecodeKV(HalfKV):
         if not layer.is_initialized:
             layer.lazy_initialization(key_states.half(), value_states.half())
         window = layer.sliding_window if layer.is_sliding else 0
+        mirror = self._mirror(window)
         slot = self.slots.get(layer_idx)
-        if slot is None or (not window and padded_keys(seen + 1) > slot.keys.shape[-2]):
+        needed_padded = padded_keys(seen + tokens)
+        if slot is None or (not window and needed_padded > slot.keys.shape[-2]):
             if not window:
                 # The layer's current views retain the old KV while growing.
                 # Drop the slot so the old keys can be freed before growing values.
+                if self.spec_ring_pad > 0 and (
+                    self.loop_plan is not None or self.attention_plans
+                ):
+                    self.loop_plan = None
+                    self.attention_plans.clear()
+                    self.loop_warmup = 0
                 self.slots.pop(layer_idx, None)
                 slot = None
-            capacity = (
-                2 * window
-                if window
-                else max(
-                    padded_keys(seen + 1), min(12288, max(256, 1 << seen.bit_length()))
+                if self.spec_ring_pad > 0:
+                    torch.cuda.empty_cache()
+            mirrored = self.spec_ring_pad == 0
+            if window:
+                capacity = 2 * mirror if mirrored else mirror
+            elif self.spec_ring_pad > 0:
+                capacity = min(12288, ((needed_padded + 511) // 512) * 512)
+            else:
+                capacity = max(
+                    needed_padded,
+                    min(12288, max(256, 1 << (seen + tokens - 1).bit_length())),
                 )
-            )
             batch, heads, _, width = key_states.shape
             keys = key_states.new_zeros(
                 (batch, heads, capacity, width), dtype=torch.float16
             )
             if seen:
-                seed_ring(keys, layer.keys, seen, window)
+                seed_ring(keys, layer.keys, seen, mirror, mirrored=mirrored)
                 if not window:
                     layer.keys = keys[..., :seen, :]
             values = torch.zeros_like(keys)
             if seen:
-                seed_ring(values, layer.values, seen, window)
+                seed_ring(values, layer.values, seen, mirror, mirrored=mirrored)
             slot = self.slots[layer_idx] = CacheSlot(keys, values)
 
-        self.write_slot(
-            key_states, value_states, slot, seen % window if window else seen, window
-        )
-        return self.advance_slot(layer_idx, seen)
+        if tokens == 1:
+            self.write_slot(
+                key_states, value_states, slot, seen % mirror if window else seen, mirror
+            )
+            return self.advance_slot(layer_idx, seen, 1)
+
+        self.write_slot_batch(key_states, value_states, slot, seen, mirror, tokens)
+        self.advance_slot(layer_idx, seen, tokens)
+        return self.graph_view(layer_idx, slot, window, tokens, seen=seen)

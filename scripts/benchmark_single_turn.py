@@ -138,6 +138,7 @@ class ChatEngine:
                 k: v
                 for k, v in timings.items()
                 if k.startswith(("cpu_expert_split_", "cpu_other_split_"))
+                or k in ("draft_n", "draft_n_accepted", "spec_steps")
             },
             "ttft_ms": (first_token - start) * 1000
             if first_token is not None
@@ -190,6 +191,7 @@ class LocalEngine(ChatEngine):
             rms_norm=args.rms_norm,
             graph_scope=args.graph_scope,
             decode_path=args.decode_path,
+            spec_draft=args.spec_draft,
         )
 
     def events(self, payload):
@@ -198,6 +200,7 @@ class LocalEngine(ChatEngine):
             payload["max_tokens"],
             payload["reasoning_effort"],
             steady_after=self.args.steady_after,
+            temperature=payload["temperature"],
         )
 
 
@@ -456,6 +459,12 @@ def parse_args():
         "--decode-path",
         choices=("torch", "packed", "shared", "attention", "native-moe"),
     )
+    parser.add_argument(
+        "--spec-draft",
+        type=int,
+        default=None,
+        help="DSpark speculative draft tokens per step for the custom engine (default: 3 on optimized path, 0 disables, max 7)",
+    )
     args = parser.parse_args()
     if args.warmup_requests < 0 or args.warmup_tokens < 1 or args.steady_after < 0:
         parser.error(
@@ -469,6 +478,8 @@ def parse_args():
         "decode_path",
     )
     if args.engine == "inkling":
+        explicit_execution = args.execution
+        explicit_attention = args.attention
         try:
             settings = resolve_decode_settings(
                 execution=args.execution,
@@ -477,10 +488,22 @@ def parse_args():
         except ValueError as error:
             parser.error(str(error))
         vars(args).update(settings)
+        if args.spec_draft is None:
+            args.spec_draft = (
+                3
+                if explicit_execution is None
+                and explicit_attention in (None, "flash")
+                else 0
+            )
+        if not 0 <= args.spec_draft <= 7:
+            parser.error("--spec-draft must be between 0 and 7")
     else:
         for key in custom_options:
             if getattr(args, key) is not None:
                 parser.error(f"--{key.replace('_', '-')} applies to the inkling engine")
+        if args.spec_draft is not None:
+            parser.error("--spec-draft applies to the inkling engine")
+        args.spec_draft = 0
         if args.execution not in (None, "eager"):
             parser.error("--execution applies to the inkling engine")
         args.execution = "eager"
@@ -531,6 +554,8 @@ def parse_args():
             )
             if args.execution in ("graphs", "async-graphs"):
                 args.server_config += f", graph scope {args.graph_scope}"
+            if args.spec_draft:
+                args.server_config += f", DSpark spec_draft {args.spec_draft}"
     elif not args.server_config:
         parser.error("--server-config is required for external engines")
     if args.engine_revision is None:
