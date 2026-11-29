@@ -795,3 +795,47 @@ Three-prompt AIME 2026 comparison (1 unseeded rep, `temp=1.0`, FP16 KV, 2,048-to
 - [Detailed stats](20261129T074741Z-inkling-ca3a1ef3/stats.json)
 - Mean throughput: 40.84 output tok/s
 - pass@1: 66.7% (3 problems)
+
+## Fused pre/post-MoE segment CUDA graphs and GPU-slab prefill
+
+Collapsed all per-layer pre-MoE Python/graph glue (`attention_input`, message gates, layer norms, `self_attn`, `post_attention_convolution`, `block_states` update, `mlp_input`, `post_attention_layernorm`, `mlp.gate` router, and `int32` ID cast) into a single per-visit `pre_moe` CUDA graph plus a 2-kernel `post_moe` graph (`post_mlp_convolution` + residual add) in `LoopGraph.layer_segment`, and extended `PackedOps::cached_experts` to accept `1..512` tokens in 8-token slices so prefill runs its GPU hits on the 2-slab expert cache while warming LFU scores for decode.
+
+- **Autoregressive (`N=1`, no DSpark)** on AIME Q1 (`150` greedy tokens, `6.5 GiB` dynamic cache): steady decode jumped from `27.13` → **38.10 tok/s** (**+40.4%**, reclaiming `10.6 ms/tok` of Python/graph overhead and beating tuned `llama.cpp` AR without speculation); prefill dropped `5.65s` → `2.58s` (`cpu_exp` `4.20s` → `1.20s`). Parity on `arithmetic` vs `libllama` stayed well within bounds (`mean_total_variation: 0.00372 <= 0.0065`, exact greedy match).
+- **3-prompt AIME 2026 (`temp=1.0`, `FP16` KV, 2,048-token cap, `6.5 GiB` dynamic cache)**:
+
+| Configuration | Tokens | Prefill mean | Pooled steady decode | Pooled full decode | Aggregate E2E | Wall time | Step / CPU experts | Cache hit rate | Correct |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tuned `llama.cpp` 12-loop (AR) | 3,999 | ~1.5s | — | 27.85 tok/s | 27.20 tok/s | 2m 27s | 33.4 ms / 15.5 ms | — | 2/3 |
+| Dynamic cache (before segment graphs / GPU prefill), `spec_draft=3` | 5,097 | 4.56s | 49.81 tok/s | 49.48 tok/s | 43.54 tok/s | 1m 57s | 55.6 ms / 11.1 ms | 96.5% | 2/3 |
+| **Fused segment graphs + GPU prefill, `spec_draft=3`** | **5,152** | **2.08s** | **50.74 tok/s** | **50.31 tok/s** | **47.26 tok/s** | **1m 49s** | **53.2 ms / 11.3 ms** | **96.6%** | **2/3** |
+| **Fused segment graphs + GPU prefill, `spec_draft=7`** | **4,840** | **2.05s** | **48.04 tok/s** | **47.65 tok/s** | **44.77 tok/s** | **1m 48s** | **69.9 ms / 19.3 ms** | **96.3%** | **3/3** |
+
+Prefill dropped **2.2–2.3×** (`4.56–4.64s` → `2.05–2.08s`), lifting aggregate E2E to **47.26 tok/s** (`spec_draft=3`, `54.14 tok/s` steady on P1) and **44.77 tok/s** (`spec_draft=7`, **55.91 tok/s** steady on P1, `3/3` correct). At `N=4` and `N=8`, GPU execution already hid most Python overhead (`-2.4` to `-3.1 ms/step` reclaimed vs `-10.6 ms/step` at `N=1`), leaving `~35 ms` GPU roofline work, `11.3–19.3 ms` CPU expert misses, and `~6.9 ms` DSpark draft/post-verify.
+
+## 20261129T080557Z-inkling-818cd009
+
+- Status: completed
+- Source commit: `ee3851b528cca44ebdc74a3bea5ec91c0eb89c95`
+- Engine: inkling · ee3851b528cca44ebdc74a3bea5ec91c0eb89c95 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 3, dynamic expert cache 6500 MiB
+- Experiment notes: Fused pre/post-MoE segment graphs + GPU-slab prefill + 6.5 GiB dynamic cache + DSpark spec_draft=3 on 3-prompt AIME 2026
+- [Detailed stats](20261129T080557Z-inkling-818cd009/stats.json)
+- Mean throughput: 47.26 output tok/s
+- pass@1: 66.7% (3 problems)
+
+## 20261129T080823Z-inkling-e0334a6e
+
+- Status: completed
+- Source commit: `ee3851b528cca44ebdc74a3bea5ec91c0eb89c95`
+- Engine: inkling · ee3851b528cca44ebdc74a3bea5ec91c0eb89c95 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 7, dynamic expert cache 6500 MiB
+- Experiment notes: Fused pre/post-MoE segment graphs + GPU-slab prefill + 6.5 GiB dynamic cache + DSpark spec_draft=7 on 3-prompt AIME 2026
+- [Detailed stats](20261129T080823Z-inkling-e0334a6e/stats.json)
+- Mean throughput: 44.77 output tok/s
+- pass@1: 100.0% (3 problems)
