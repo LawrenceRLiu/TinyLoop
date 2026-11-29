@@ -901,3 +901,64 @@ Replaced `ggml_cuda_mul_mat_vec_q` inside `ExpertCache::forward` (`csrc/moe_deco
 - [Detailed stats](20261129T203629Z-inkling-d836bfc3/stats.json)
 - Mean throughput: 52.20 output tok/s
 - pass@1: 66.7% (3 problems)
+
+## 20261129T215927Z-inkling-d8aa8c6d
+
+- Status: completed
+- Source commit: `5f1487db6218418ca88ee4e342d12a885ae7ccbc`
+- Engine: inkling · 5f1487db6218418ca88ee4e342d12a885ae7ccbc / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 3 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 7, spec_conf 0.65, dynamic expert cache 6500 MiB
+- Experiment notes: Baseline
+- [Detailed stats](20261129T215927Z-inkling-d8aa8c6d/stats.json)
+- Mean throughput: 53.05 output tok/s
+- pass@1: 77.8% (3 problems)
+- pass@3: 100.0% (3 problems)
+
+## 20261129T220429Z-inkling-595ac8af
+
+- Status: completed
+- Source commit: `5f1487db6218418ca88ee4e342d12a885ae7ccbc`
+- Engine: inkling · 5f1487db6218418ca88ee4e342d12a885ae7ccbc / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 3 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 3, dynamic expert cache 4500 MiB
+- Experiment notes: Baseline
+- [Detailed stats](20261129T220429Z-inkling-595ac8af/stats.json)
+- Mean throughput: 42.14 output tok/s
+- pass@1: 77.8% (3 problems)
+- pass@3: 100.0% (3 problems)
+
+## 20261129T221043Z-inkling-27bfc35a
+
+- Status: completed
+- Source commit: `5f1487db6218418ca88ee4e342d12a885ae7ccbc`
+- Engine: inkling · 5f1487db6218418ca88ee4e342d12a885ae7ccbc / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 3 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 7, spec_conf 0.65, dynamic expert cache 4500 MiB
+- Experiment notes: Baseline
+- [Detailed stats](20261129T221043Z-inkling-27bfc35a/stats.json)
+- Mean throughput: 44.03 output tok/s
+- pass@1: 55.6% (3 problems)
+- pass@3: 66.7% (3 problems)
+
+
+## Lossless DSpark Confidence-Gated Dynamic Verify Bucketing (`--spec-conf`)
+
+Implemented 100% mathematically lossless two-bucket `{4, 8}` dynamic speculative verification gated by DSpark's cumulative probability product $\prod_{j<3} q_j(x_j)\cdot \max(q_3) \ge \tau$ evaluated before sampling draft slot $3$ (depends only on already-sampled $x_0, x_1, x_2$ and distribution $q_3$, preserving exact target sampling at any temperature $T \ge 0$). Also fixed multi-bucket CUDA graph plan keying `(cache_layer, tokens)`, fixed-capacity short-conv snapshots, and the `tokens == 1` non-mirrored SWA ring-buffer path in `decode_kv.py` and `packed_attention.py`. Verified `19/19` GPU parity tests (`pytest --gpu-parity`), `1/1` `ctest`, and `28/28` greedy parity across the sliding-window wrap (`pos 1015..1042`) with mixed buckets `[1, 2, 4, 8]` and rollbacks.
+
+| Cache MiB | Config | Pooled Steady | Mean Steady | Full Decode | Agg E2E | Prefill | Reps × Prompts |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 6500 | `fixed sd=3` (`N=4`, default) | **59.75** | **60.20** | **59.69** | **54.89** | 2.04s | 1 × 3 (`e62a0ee6`) |
+| 6500 | `sd=7 --spec-conf 0.65` (`{4, 8}`) | 58.00 | 58.71 | 58.21 | 53.05 | 1.99s | 3 × 3 (`d8aa8c6d`) |
+| 6500 | `fixed sd=7` (`N=8`) | 56.34 | 57.16 | 57.04 | 52.20 | 2.03s | 1 × 3 (`d836bfc3`) |
+| 4500 | `fixed sd=3` (`N=4`) | 45.85 | 46.19 | 45.81 | 42.14 | 2.47s | 3 × 3 (`595ac8af`) |
+| 4500 | **`sd=7 --spec-conf 0.65` (`{4, 8}`)** | **47.82** | **48.38** | **48.12** | **44.03** | 2.49s | 3 × 3 (`27bfc35a`) |
+
+- At **4.5 GiB** (tighter VRAM / long-context KV regime), `--spec-draft 7 --spec-conf 0.65` beats fixed `sd=3` by **+4.3% pooled steady** (**+4.7% mean steady**, **+4.5% agg E2E**) on 3-repetition AIME 2026 (and **+17.9% / +38.9%** vs fixed `sd=3` / `sd=7` on non-AIME math/code prompts).
+- At **6.5 GiB**, `{4, 8}` beats fixed `sd=7` by **+2.9% pooled** (`58.00` vs `56.34`), while fixed `sd=3` (`59.75` pooled / `60.20` mean) remains the fastest default because grouped CUDA MoE makes `N=4` cheap enough that `sd=7`'s `+1.2 ms` extra DSpark draft overhead and `+128 MiB` multi-bucket reserve offset the `N=8` bursts on AIME. Kept `--spec-conf 0.0` (fixed `sd=3`) as default and `--spec-conf` as opt-in. [Feasibility study](profiling/spec-pruning-feasibility.json)
