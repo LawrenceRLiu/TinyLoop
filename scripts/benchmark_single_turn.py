@@ -193,6 +193,7 @@ class LocalEngine(ChatEngine):
             decode_path=args.decode_path,
             spec_draft=args.spec_draft,
             expert_cache_mib=args.expert_cache_mib,
+            prefetch_k=args.prefetch_k,
         )
 
     def events(self, payload):
@@ -472,6 +473,12 @@ def parse_args():
         default=0,
         help="Dynamic 2-slab GPU expert cache budget in MiB across all 24 layers (0 uses static 12-loop placement)",
     )
+    parser.add_argument(
+        "--prefetch-k",
+        type=int,
+        default=0,
+        help="Predicted uncached experts to prefetch per layer into ping-pong staging (requires --expert-cache-mib > 0)",
+    )
     args = parser.parse_args()
     if args.warmup_requests < 0 or args.warmup_tokens < 1 or args.steady_after < 0:
         parser.error(
@@ -565,6 +572,8 @@ def parse_args():
                 args.server_config += f", DSpark spec_draft {args.spec_draft}"
             if args.expert_cache_mib:
                 args.server_config += f", dynamic expert cache {args.expert_cache_mib} MiB"
+            if args.prefetch_k:
+                args.server_config += f", predictor prefetch_k {args.prefetch_k}"
     elif not args.server_config:
         parser.error("--server-config is required for external engines")
     if args.engine_revision is None:

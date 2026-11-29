@@ -133,8 +133,8 @@ class PackedOps {
     }
 
 public:
-    void init_expert_cache(int budget_mib, int reserve_mib = 1536) {
-        expert_cache = std::make_unique<ExpertCache>(tensors, gpu.get(), cpu.get(), budget_mib, reserve_mib);
+    void init_expert_cache(int budget_mib, int reserve_mib = 1536, bool staging = false) {
+        expert_cache = std::make_unique<ExpertCache>(tensors, gpu.get(), cpu.get(), budget_mib, reserve_mib, staging);
     }
     bool has_expert_cache() const { return expert_cache != nullptr; }
     void expert_cache_step() {
@@ -155,20 +155,33 @@ public:
         auto s = expert_cache->get_stats();
         d["total_assignments"] = s.total_assignments;
         d["gpu_hits"] = s.gpu_hits;
+        d["stage_hits"] = s.stage_hits;
         d["cpu_misses"] = s.cpu_misses;
         d["hit_rate"] = s.total_assignments ? static_cast<double>(s.gpu_hits) / s.total_assignments : 0.0;
+        d["stage_hit_rate"] = s.total_assignments ? static_cast<double>(s.stage_hits) / s.total_assignments : 0.0;
         d["total_layers"] = s.total_layers;
         d["zero_miss_layers"] = s.zero_miss_layers;
         d["promotions_enqueued"] = s.promotions_enqueued;
+        d["d2d_promotions"] = s.d2d_promotions;
+        d["prefetches_enqueued"] = s.prefetches_enqueued;
+        d["stage_wait_events"] = s.stage_wait_events;
         d["promotions_skipped_hysteresis"] = s.promotions_skipped_hysteresis;
         d["promotions_skipped_queue"] = s.promotions_skipped_queue;
+        d["cpu_miss_ms"] = s.cpu_miss_ms;
+        d["router_sync_ms"] = s.router_sync_ms;
         d["slab0_slots"] = s.slab0_slots;
         d["slab1_slots"] = s.slab1_slots;
+        d["slab0_stage_slots"] = s.slab0_stage_slots;
+        d["slab1_stage_slots"] = s.slab1_stage_slots;
         d["vram_mib"] = s.vram_mib;
         return d;
     }
     pybind11::object cached_experts(int layer_idx, pybind11::object x, pybind11::object ids,
-                                    pybind11::object routing, float gate_cap, float up_cap) {
+                                    pybind11::object routing, float gate_cap, float up_cap,
+                                    int visit_idx = -1,
+                                    int pred_dst_visit = -1, int pred_dst_layer = -1,
+                                    pybind11::object pred_ids = pybind11::none(), int prefetch_k = 0,
+                                    pybind11::object tail_pred_ids = pybind11::none()) {
         namespace py = pybind11;
         if (!expert_cache) throw std::runtime_error("Dynamic expert cache not initialized");
         auto x_shape = x.attr("shape").cast<std::vector<int64_t>>();
@@ -183,6 +196,18 @@ public:
         const auto * id_ptr = static_cast<const int32_t *>(data(ids, true, "torch.int32"));
         const auto * rt_ptr = static_cast<const float *>(data(routing, true, "torch.float32"));
         auto * out_ptr = static_cast<float *>(data(output, true, "torch.float32"));
+        const int32_t * pred_ptr = nullptr;
+        int num_pred = 0;
+        if (!pred_ids.is_none() && tokens <= ExpertCache::MAX_TOKENS) {
+            pred_ptr = static_cast<const int32_t *>(data(pred_ids, true, "torch.int32"));
+            num_pred = pred_ids.attr("numel")().cast<int>();
+        }
+        const int32_t * tail_ptr = nullptr;
+        int tail_cands = 0;
+        if (!tail_pred_ids.is_none() && tokens <= ExpertCache::MAX_TOKENS) {
+            tail_ptr = static_cast<const int32_t *>(data(tail_pred_ids, true, "torch.int32"));
+            tail_cands = tail_pred_ids.attr("numel")().cast<int>() / 6;
+        }
         for (int off = 0; off < tokens; off += ExpertCache::MAX_TOKENS) {
             const int chunk = std::min(ExpertCache::MAX_TOKENS, tokens - off);
             expert_cache->forward(
@@ -191,7 +216,15 @@ public:
                 id_ptr + static_cast<size_t>(off) * ExpertCache::TOP_K,
                 rt_ptr + static_cast<size_t>(off) * ExpertCache::TOP_K,
                 out_ptr + static_cast<size_t>(off) * ExpertCache::WIDTH,
-                gate_cap, up_cap, stream);
+                gate_cap, up_cap, stream,
+                visit_idx,
+                off == 0 ? pred_dst_visit : -1,
+                off == 0 ? pred_dst_layer : -1,
+                off == 0 ? pred_ptr : nullptr,
+                off == 0 ? num_pred : 0,
+                off == 0 ? prefetch_k : 0,
+                off == 0 ? tail_ptr : nullptr,
+                off == 0 ? tail_cands : 0);
         }
         return output;
     }

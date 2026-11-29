@@ -109,6 +109,7 @@ class Runtime:
         decode_path=None,
         spec_draft=0,
         expert_cache_mib=0,
+        prefetch_k=0,
     ):
         if spec_draft < 0 or spec_draft > 7:
             raise ValueError(f"spec_draft must be in 0..7, got {spec_draft}")
@@ -118,9 +119,15 @@ class Runtime:
             raise ValueError(f"expert_cache_mib must be nonnegative, got {expert_cache_mib}")
         if expert_cache_mib and (backend != "transformers" or diagnostic):
             raise ValueError("Dynamic expert cache requires the custom transformers backend")
+        if prefetch_k < 0 or prefetch_k > 8:
+            raise ValueError(f"prefetch_k must be in 0..8, got {prefetch_k}")
+        if prefetch_k and expert_cache_mib <= 0:
+            raise ValueError("Predictor prefetching requires dynamic expert cache (--expert-cache-mib > 0)")
         self.spec_draft = spec_draft
         self.expert_cache_mib = expert_cache_mib
+        self.prefetch_k = prefetch_k
         self.drafter = None
+        self.predictor = None
         self.decode_settings = resolve_decode_settings(
             backend=backend,
             diagnostic=diagnostic,
@@ -155,6 +162,7 @@ class Runtime:
                     decode_path in ("shared", "attention", "native-moe"),
                     expert_cache_mib,
                     1280 if spec_draft > 0 else 1024,
+                    prefetch_k > 0,
                 ),
                 self.decode_settings["execution"],
                 attention,
@@ -201,6 +209,10 @@ class Runtime:
                     module._rms_norm_2304,
                     module._rms_norm_2304_batch if spec_draft > 0 else None,
                 )
+            if prefetch_k > 0:
+                from .expert_predictor import ExpertPredictor
+
+                self.predictor = ExpertPredictor()
             if self.decode_settings["graph_scope"] in LOOP_GRAPH_SCOPES:
                 from .loop_graph import LoopGraph
 
@@ -211,6 +223,8 @@ class Runtime:
                     outer_attention=self.decode_settings["graph_scope"]
                     == "all-loops-attention",
                     attention_only=expert_cache_mib > 0,
+                    predictor=self.predictor,
+                    prefetch_k=prefetch_k,
                 )
             if spec_draft > 0:
                 from .dspark import DSparkDrafter

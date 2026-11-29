@@ -35,6 +35,12 @@ def main():
         default=0,
         help="Dynamic 2-slab GPU expert cache budget in MiB across all 24 layers (0 uses static 12-loop placement)",
     )
+    parser.add_argument(
+        "--prefetch-k",
+        type=int,
+        default=0,
+        help="Predicted uncached experts to prefetch per layer into ping-pong staging (requires --expert-cache-mib > 0)",
+    )
     args = parser.parse_args()
     spec_draft = args.spec_draft
     if spec_draft is None:
@@ -48,6 +54,7 @@ def main():
         decode_path=args.decode_path,
         spec_draft=spec_draft,
         expert_cache_mib=args.expert_cache_mib,
+        prefetch_k=args.prefetch_k,
     )
     for event in runtime.stream(args.prompt, args.max_tokens, args.reasoning_effort):
         delta = event["choices"][0]["delta"]

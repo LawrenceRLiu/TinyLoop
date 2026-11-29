@@ -8,15 +8,26 @@ import torch
 
 from .decode_graphs import DecodeGraph
 from .decode_kv import DecodeKV, padded_keys
+from .expert_predictor import TAIL_SRC_VISIT, to_visit
 
 
 class LoopGraph:
     def __init__(
-        self, model, store, *, all_passes, outer_attention=False, attention_only=False
+        self,
+        model,
+        store,
+        *,
+        all_passes,
+        outer_attention=False,
+        attention_only=False,
+        predictor=None,
+        prefetch_k=0,
     ):
         config = model.config
         self.sliding_window = config.sliding_window_size
         self.attention_only = attention_only
+        self.predictor = predictor
+        self.prefetch_k = prefetch_k
         self.indices = range(config.loop_layer_index_start, config.loop_layer_index_end)
         self.layers = tuple(model.layers[i] for i in self.indices)
         self.forwards = tuple(layer.forward for layer in self.layers)
@@ -348,6 +359,7 @@ class LoopGraph:
                 return ordinary(hidden_states, block_states, *args, **kwargs)
 
         position = kwargs["position_ids"]
+        visit_idx = to_visit(index, cache_offset)
         plan = cache.attention_plans.get(cache_layer)
         if plan is None:
             if not cache.attention_plans and cache.loop_plan is None:
@@ -363,6 +375,16 @@ class LoopGraph:
             sel_buf = torch.empty((tokens, 8), dtype=torch.int32, device=hidden_states.device)
             rt_buf = hidden_states.new_empty((tokens, 8))
             res_buf = hidden_states.new_empty(hidden_states.shape)
+            pred_meta = None
+            pred_buf = None
+            tail_buf = None
+            if self.predictor is not None and self.prefetch_k > 0:
+                if visit_idx in self.predictor.la2:
+                    dst_v, dst_l, _, _ = self.predictor.la2[visit_idx]
+                    pred_meta = (dst_v, dst_l)
+                    pred_buf = torch.empty((16,), dtype=torch.int32, device=hidden_states.device)
+                if visit_idx == TAIL_SRC_VISIT:
+                    tail_buf = torch.empty((6, 16), dtype=torch.int32, device=hidden_states.device)
             for m in self.inner_graphs:
                 m.inside_loop_capture = True
             try:
@@ -374,11 +396,16 @@ class LoopGraph:
                     sel_buf.copy_(sel)
                     rt_buf.copy_(rt)
                     res_buf.copy_(res)
+                    if pred_buf is not None:
+                        _, _, p_ids = self.predictor.predict_la2(visit_idx, m_in, 16)
+                        pred_buf.copy_(p_ids)
+                    if tail_buf is not None:
+                        tail_buf.copy_(self.predictor.predict_tail(m_in, 16))
             finally:
                 for m in self.inner_graphs:
                     m.inside_loop_capture = False
 
-            pre_out = (moe_in_buf, sel_buf, rt_buf, res_buf)
+            pre_out = (moe_in_buf, sel_buf, rt_buf, res_buf, pred_meta, pred_buf, tail_buf)
             # Capture post-MoE (post_mlp_convolution + residual add) outside pool lifetime.
             post_moe_in = torch.empty_like(moe_in_buf)
             post_out = torch.empty_like(hidden_states)
@@ -420,8 +447,26 @@ class LoopGraph:
         cache.advance_slot(cache_layer, seen, tokens)
         cache.attention_replays += 1
 
-        moe_in, selected_i32, routing_weights, _ = pre_out
-        moe_out = layer.mlp.experts(moe_in, selected_i32, routing_weights)
+        moe_in, selected_i32, routing_weights, _, pred_meta, pred_buf, tail_buf = pre_out
+        if self.predictor is not None and self.prefetch_k > 0:
+            experts = layer.mlp.experts
+            dst_v, dst_l = pred_meta if pred_meta is not None else (-1, -1)
+            moe_out = self.store.cached_experts(
+                index,
+                moe_in,
+                selected_i32,
+                routing_weights,
+                experts.gate_cap,
+                experts.up_cap,
+                visit_idx,
+                dst_v,
+                dst_l,
+                pred_buf,
+                self.prefetch_k,
+                tail_buf,
+            )
+        else:
+            moe_out = layer.mlp.experts(moe_in, selected_i32, routing_weights)
 
         post_moe_in.copy_(moe_out)
         post_graph.replay()

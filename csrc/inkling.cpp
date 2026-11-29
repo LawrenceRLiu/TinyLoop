@@ -105,7 +105,7 @@ class Forward {
 public:
     Forward(const std::string & path, bool diagnostic, bool weights_only,
             bool pack_attention, bool shared_q8, int expert_cache_mib = 0,
-            int expert_cache_reserve_mib = 1536) {
+            int expert_cache_reserve_mib = 1536, bool expert_cache_staging = false) {
         llama_log_set([](ggml_log_level level, const char * msg, void *) {
             if (level != GGML_LOG_LEVEL_DEBUG) std::fputs(msg, stderr);
         }, nullptr);
@@ -133,6 +133,11 @@ public:
             throw std::invalid_argument("Dynamic expert cache requires packed custom forward");
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = 99;
+        if (expert_cache_mib > 0) {
+            // Load experts into writable host RAM so ExpertCache can cudaHostRegister
+            // them for zero-copy ~25 GB/s PCIe DMA (llama_mmap uses MAP_SHARED PROT_READ).
+            mp.load_mode = LLAMA_LOAD_MODE_NONE;
+        }
         mp.tensor_buft_overrides = expert_cache_mib > 0 ? dynamic_packed_placement
                                  : pack_attention ? packed_placement : placement;
         model.reset(llama_model_load_from_file(path.c_str(), mp));
@@ -141,7 +146,7 @@ public:
         if (weights_only) {
             ops = std::make_unique<PackedOps>(model.get());
             if (pack_attention) ops->pack_attention(shared_q8);
-            if (expert_cache_mib > 0) ops->init_expert_cache(expert_cache_mib, expert_cache_reserve_mib);
+            if (expert_cache_mib > 0) ops->init_expert_cache(expert_cache_mib, expert_cache_reserve_mib, expert_cache_staging);
             return;
         }
         auto cp = llama_context_default_params();
@@ -187,9 +192,15 @@ public:
         return ops->experts(prefix, x, ids, routing, up_scale, down_scale, gate_cap, up_cap);
     }
     py::object cached_experts(int layer_idx, py::object x, py::object ids, py::object routing,
-                              float gate_cap, float up_cap) {
+                              float gate_cap, float up_cap,
+                              int visit_idx = -1,
+                              int pred_dst_visit = -1, int pred_dst_layer = -1,
+                              py::object pred_ids = py::none(), int prefetch_k = 0,
+                              py::object tail_pred_ids = py::none()) {
         if (!ops) throw std::runtime_error("Cached experts require a weights-only model");
-        return ops->cached_experts(layer_idx, x, ids, routing, gate_cap, up_cap);
+        return ops->cached_experts(layer_idx, x, ids, routing, gate_cap, up_cap,
+                                   visit_idx, pred_dst_visit, pred_dst_layer,
+                                   pred_ids, prefetch_k, tail_pred_ids);
     }
     bool has_expert_cache() const { return ops && ops->has_expert_cache(); }
     void expert_cache_step() { if (ops) ops->expert_cache_step(); }
@@ -324,13 +335,20 @@ PYBIND11_MODULE(_inkling, m) {
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
     py::class_<Forward>(m, "Forward")
-        .def(py::init<const std::string &, bool, bool, bool, bool, int, int>(),
+        .def(py::init<const std::string &, bool, bool, bool, bool, int, int, bool>(),
              py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false,
              py::arg("pack_attention") = false, py::arg("shared_q8") = false,
-             py::arg("expert_cache_mib") = 0, py::arg("expert_cache_reserve_mib") = 1536)
+             py::arg("expert_cache_mib") = 0, py::arg("expert_cache_reserve_mib") = 1536,
+             py::arg("expert_cache_staging") = false)
         .def("add_q8_weight", &Forward::add_q8_weight)
         .def("experts", &Forward::experts)
-        .def("cached_experts", &Forward::cached_experts)
+        .def("cached_experts", &Forward::cached_experts,
+             py::arg("layer_idx"), py::arg("x"), py::arg("ids"), py::arg("routing"),
+             py::arg("gate_cap"), py::arg("up_cap"),
+             py::arg("visit_idx") = -1,
+             py::arg("pred_dst_visit") = -1, py::arg("pred_dst_layer") = -1,
+             py::arg("pred_ids") = py::none(), py::arg("prefetch_k") = 0,
+             py::arg("tail_pred_ids") = py::none())
         .def("has_expert_cache", &Forward::has_expert_cache)
         .def("expert_cache_step", &Forward::expert_cache_step)
         .def("expert_cache_touch", &Forward::expert_cache_touch)

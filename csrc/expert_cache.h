@@ -9,18 +9,16 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct ggml_backend_cuda_context;
@@ -44,20 +42,31 @@ public:
     static constexpr int MAX_TOKENS = 8;
     static constexpr int WIDTH = 2304;
     static constexpr int INTER = 1152;
-    static constexpr int BOUNCE_SLOTS = 8;
-    static constexpr size_t MAX_PROMOTE_QUEUE = 24;
+    static constexpr int STAGE_BANKS = 3;
+    static constexpr int STAGE_BANK_SLOTS = 4;   // 3 * 4 = 12 NVFP4 ping-pong slots (51 MiB)
+    static constexpr int TAIL0_SLOTS_PER_BLK = 4; // blk.18, blk.19 -> 8 NVFP4 tail slots (34 MiB)
+    static constexpr int TAIL1_SLOTS_PER_BLK = 3; // blk.20..23 -> 12 Q5_K/Q8_0 tail slots (74 MiB)
+    static constexpr int MAX_PRED_CANDS = 16;
 
     struct Stats {
         uint64_t total_assignments = 0;
         uint64_t gpu_hits = 0;
+        uint64_t stage_hits = 0;
         uint64_t cpu_misses = 0;
         uint64_t total_layers = 0;
         uint64_t zero_miss_layers = 0;
         uint64_t promotions_enqueued = 0;
+        uint64_t d2d_promotions = 0;
+        uint64_t prefetches_enqueued = 0;
+        uint64_t stage_wait_events = 0;
         uint64_t promotions_skipped_hysteresis = 0;
         uint64_t promotions_skipped_queue = 0;
+        double cpu_miss_ms = 0.0;
+        double router_sync_ms = 0.0;
         int slab0_slots = 0;
         int slab1_slots = 0;
+        int slab0_stage_slots = 0;
+        int slab1_stage_slots = 0;
         double vram_mib = 0.0;
     };
 
@@ -69,7 +78,6 @@ private:
         cudaEvent_t use_done = nullptr;
         cudaEvent_t copy_done = nullptr;
         bool copy_pending = false;
-        bool promoting = false;
     };
 
     struct Slab {
@@ -78,6 +86,8 @@ private:
         size_t w1_stride = 0;
         size_t w2_stride = 0;
         int num_slots = 0;
+        int hot_slots = 0;
+        int stage_slots = 0;
         std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{nullptr, ggml_free};
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buf{
             nullptr, ggml_backend_buffer_free};
@@ -137,21 +147,16 @@ private:
         }
     };
 
-    struct PromoteJob {
-        int slab_idx = 0;
-        int slot = 0;
-        int layer = 0;
-        int expert = 0;
-        cudaEvent_t wait_use = nullptr;
-    };
-
     ggml_backend_t gpu = nullptr;
     ggml_backend_t cpu = nullptr;
+    bool enable_staging = false;
     std::array<Slab, 2> slabs;
     std::array<LayerInfo, NUM_LAYERS> layers;
-    // Keyed by [layer][tokens][n_ids] where n_ids in 1..TOP_K is max misses per token.
     std::array<std::array<std::array<std::unique_ptr<CpuWork>, TOP_K + 1>, MAX_TOKENS + 1>, NUM_LAYERS> cpu_w1_work;
     std::array<std::array<std::array<std::unique_ptr<CpuWork>, TOP_K + 1>, MAX_TOKENS + 1>, NUM_LAYERS> cpu_w2_work;
+
+    // Zero-copy registered host memory spans (GGUF mmap expert tensors).
+    std::vector<void *> pinned_host_spans;
 
     // GPU scratch and scale storage.
     float * d_scales = nullptr;
@@ -169,6 +174,8 @@ private:
     float * h_gpu_routing = nullptr;
     float * h_x = nullptr;
     float * h_miss_out = nullptr;
+    int32_t * h_pred_ids = nullptr;
+    int32_t * h_tail_pred_ids = nullptr;
 
     cudaStream_t d2h_stream = nullptr;
     cudaStream_t copy_stream = nullptr;
@@ -178,17 +185,6 @@ private:
     std::unique_ptr<ggml_backend_event, decltype(&ggml_backend_event_free)> ggml_done{
         nullptr, ggml_backend_event_free};
 
-    // Background async promotion worker with pinned bounce ring.
-    std::array<uint8_t *, BOUNCE_SLOTS> bounce_buf{};
-    std::array<cudaEvent_t, BOUNCE_SLOTS> bounce_done{};
-    size_t bounce_slot_bytes = 0;
-    std::mutex cache_mu;
-    std::mutex queue_mu;
-    std::condition_variable queue_cv;
-    std::deque<PromoteJob> promote_queue;
-    bool stop_worker = false;
-    std::thread worker;
-
     uint64_t step_id = 1;
     Stats stats;
 
@@ -196,105 +192,170 @@ private:
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     }
 
-    void worker_loop() {
-        check(cudaSetDevice(0));
-        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-        check(cudaThreadExchangeStreamCaptureMode(&mode));
-        int bounce_idx = 0;
-        while (true) {
-            PromoteJob job;
-            {
-                std::unique_lock<std::mutex> lk(queue_mu);
-                queue_cv.wait(lk, [&] { return stop_worker || !promote_queue.empty(); });
-                if (stop_worker && promote_queue.empty()) break;
-                job = promote_queue.front();
-                promote_queue.pop_front();
+    // Pin all 48 host expert weight tensors directly via merged page-aligned spans
+    // so cudaMemcpyAsync streams straight from RAM at ~25 GB/s with zero CPU memcpy.
+    void register_host_experts() {
+        constexpr uintptr_t PAGE = 4096;
+        std::vector<std::pair<uintptr_t, uintptr_t>> spans;
+        spans.reserve(NUM_LAYERS * 2);
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            auto add = [&](const ggml_tensor * t) {
+                uintptr_t beg = reinterpret_cast<uintptr_t>(t->data) & ~(PAGE - 1);
+                uintptr_t end = (reinterpret_cast<uintptr_t>(t->data) + ggml_nbytes(t) + PAGE - 1) & ~(PAGE - 1);
+                spans.emplace_back(beg, end);
+            };
+            add(layers[l].w1_cpu);
+            add(layers[l].w2_cpu);
+        }
+        std::sort(spans.begin(), spans.end());
+        std::vector<std::pair<uintptr_t, uintptr_t>> merged;
+        for (const auto & sp : spans) {
+            if (merged.empty() || sp.first > merged.back().second) {
+                merged.push_back(sp);
+            } else if (sp.second > merged.back().second) {
+                merged.back().second = sp.second;
             }
-            auto & slab = slabs[job.slab_idx];
-            const auto & layer = layers[job.layer];
-            const uint8_t * src_w1 = static_cast<const uint8_t *>(layer.w1_cpu->data) +
-                                     static_cast<size_t>(job.expert) * layer.w1_stride;
-            const uint8_t * src_w2 = static_cast<const uint8_t *>(layer.w2_cpu->data) +
-                                     static_cast<size_t>(job.expert) * layer.w2_stride;
-
-            check(cudaEventSynchronize(bounce_done[bounce_idx]));
-            uint8_t * b_w1 = bounce_buf[bounce_idx];
-            uint8_t * b_w2 = b_w1 + slab.w1_stride;
-            std::memcpy(b_w1, src_w1, slab.w1_stride);
-            std::memcpy(b_w2, src_w2, slab.w2_stride);
-
-            if (job.wait_use) {
-                check(cudaStreamWaitEvent(copy_stream, job.wait_use, 0));
+        }
+        for (const auto & sp : merged) {
+            void * ptr = reinterpret_cast<void *>(sp.first);
+            size_t len = static_cast<size_t>(sp.second - sp.first);
+            cudaPointerAttributes attr{};
+            if (cudaPointerGetAttributes(&attr, ptr) == cudaSuccess &&
+                attr.type == cudaMemoryTypeHost) {
+                // Already allocated in pinned CUDA_Host memory by llama.cpp.
+                continue;
             }
-            check(cudaMemcpyAsync(slab.w1_ptr(job.slot), b_w1, slab.w1_stride,
-                                  cudaMemcpyHostToDevice, copy_stream));
-            check(cudaMemcpyAsync(slab.w2_ptr(job.slot), b_w2, slab.w2_stride,
-                                  cudaMemcpyHostToDevice, copy_stream));
-            check(cudaEventRecord(slab.slots[job.slot].copy_done, copy_stream));
-            check(cudaEventRecord(bounce_done[bounce_idx], copy_stream));
-            bounce_idx = (bounce_idx + 1) % BOUNCE_SLOTS;
-
-            {
-                std::lock_guard<std::mutex> lk(cache_mu);
-                auto & s = slab.slots[job.slot];
-                s.promoting = false;
-                s.copy_pending = true;
-                layers[job.layer].slot_of[job.expert] = job.slot;
+            cudaGetLastError();
+            cudaError_t err = cudaHostRegister(ptr, len, 0);
+            if (err == cudaErrorHostMemoryAlreadyRegistered) {
+                cudaGetLastError();
+                continue;
             }
+            check(err);
+            pinned_host_spans.push_back(ptr);
         }
     }
 
+    void issue_zero_copy_dma(int slab_idx, int slot_idx, int layer_idx, int expert_idx) {
+        auto & slab = slabs[slab_idx];
+        auto & slot = slab.slots[slot_idx];
+        const auto & layer = layers[layer_idx];
+        const uint8_t * src_w1 = static_cast<const uint8_t *>(layer.w1_cpu->data) +
+                                 static_cast<size_t>(expert_idx) * layer.w1_stride;
+        const uint8_t * src_w2 = static_cast<const uint8_t *>(layer.w2_cpu->data) +
+                                 static_cast<size_t>(expert_idx) * layer.w2_stride;
+
+        // Hardware-order after any prior GPU compute reading this slot; zero CPU stall.
+        check(cudaStreamWaitEvent(copy_stream, slot.use_done, 0));
+        check(cudaMemcpyAsync(slab.w1_ptr(slot_idx), src_w1, slab.w1_stride,
+                              cudaMemcpyHostToDevice, copy_stream));
+        check(cudaMemcpyAsync(slab.w2_ptr(slot_idx), src_w2, slab.w2_stride,
+                              cudaMemcpyHostToDevice, copy_stream));
+        check(cudaEventRecord(slot.copy_done, copy_stream));
+        slot.copy_pending = true;
+    }
+
     void allocate_slab(int idx, ggml_type w1_type, ggml_type w2_type,
-                       size_t w1_stride, size_t w2_stride, int num_slots) {
+                       size_t w1_stride, size_t w2_stride, int hot_slots, int stage_slots) {
         auto & slab = slabs[idx];
         slab.w1_type = w1_type;
         slab.w2_type = w2_type;
         slab.w1_stride = w1_stride;
         slab.w2_stride = w2_stride;
-        slab.num_slots = num_slots;
+        slab.hot_slots = hot_slots;
+        slab.stage_slots = stage_slots;
+        slab.num_slots = hot_slots + stage_slots;
         slab.ctx.reset(ggml_init({4 * ggml_tensor_overhead(), nullptr, true}));
         if (!slab.ctx) throw std::runtime_error("Cannot allocate ExpertCache slab descriptors");
-        slab.w1 = ggml_new_tensor_3d(slab.ctx.get(), w1_type, WIDTH, 2 * INTER, num_slots);
-        slab.w2 = ggml_new_tensor_3d(slab.ctx.get(), w2_type, INTER, WIDTH, num_slots);
+        slab.w1 = ggml_new_tensor_3d(slab.ctx.get(), w1_type, WIDTH, 2 * INTER, slab.num_slots);
+        slab.w2 = ggml_new_tensor_3d(slab.ctx.get(), w2_type, INTER, WIDTH, slab.num_slots);
         if (slab.w1->nb[2] != w1_stride || slab.w2->nb[2] != w2_stride)
             throw std::runtime_error("ExpertCache slab stride mismatch");
         slab.buf.reset(ggml_backend_alloc_ctx_tensors(slab.ctx.get(), gpu));
         if (!slab.buf) throw std::runtime_error("Cannot allocate ExpertCache GPU slab");
         ggml_backend_buffer_set_usage(slab.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        slab.slots.resize(num_slots);
+        slab.slots.resize(slab.num_slots);
         for (auto & s : slab.slots) {
             check(cudaEventCreateWithFlags(&s.use_done, cudaEventDisableTiming));
             check(cudaEventCreateWithFlags(&s.copy_done, cudaEventDisableTiming));
         }
     }
 
-    // Caller must hold cache_mu.
-    void try_promote_locked(int layer_idx, int expert_idx, bool force_seed = false) {
+    std::pair<int, int> stage_range(int slab_idx, int visit_idx, int layer_idx) const {
+        const auto & slab = slabs[slab_idx];
+        if (!enable_staging || slab.stage_slots <= 0) return {0, 0};
+        if (slab_idx == 1) {
+            int off = (layer_idx - 20) * TAIL1_SLOTS_PER_BLK;
+            int beg = slab.hot_slots + off;
+            return {beg, beg + TAIL1_SLOTS_PER_BLK};
+        }
+        if (layer_idx == 18 || layer_idx == 19) {
+            int off = STAGE_BANKS * STAGE_BANK_SLOTS + (layer_idx - 18) * TAIL0_SLOTS_PER_BLK;
+            int beg = slab.hot_slots + off;
+            return {beg, beg + TAIL0_SLOTS_PER_BLK};
+        }
+        int bank = (visit_idx >= 0 ? visit_idx : layer_idx) % STAGE_BANKS;
+        int beg = slab.hot_slots + bank * STAGE_BANK_SLOTS;
+        return {beg, beg + STAGE_BANK_SLOTS};
+    }
+
+    void enqueue_stage_prefetch(int dst_visit, int dst_layer,
+                                const int32_t * cand_ids, int num_cands, int max_k) {
+        if (!enable_staging || dst_layer < 0 || dst_layer >= NUM_LAYERS || max_k <= 0) return;
+        const auto & layer = layers[dst_layer];
+        auto & slab = slabs[layer.slab_idx];
+        auto [beg, end] = stage_range(layer.slab_idx, dst_visit, dst_layer);
+        if (beg >= end) return;
+        const int cap = std::min(max_k, end - beg);
+
+        std::array<int, 8> want{};
+        int n_want = 0;
+        for (int i = 0; i < num_cands && n_want < cap; ++i) {
+            int e = cand_ids[i];
+            if (e < 0 || e >= NUM_EXPERTS) continue; // -1 = below confidence threshold
+            if (layer.slot_of[e] >= 0) continue;     // Already in hot cache
+            bool dup = false;
+            for (int j = 0; j < n_want; ++j) {
+                if (want[j] == e) { dup = true; break; }
+            }
+            if (dup) continue;
+            bool already_staged = false;
+            for (int s = beg; s < end; ++s) {
+                if (slab.slots[s].layer == dst_layer && slab.slots[s].expert == e) {
+                    slab.slots[s].last_step = step_id;
+                    already_staged = true;
+                    break;
+                }
+            }
+            if (already_staged) continue;
+            want[n_want++] = e;
+        }
+        if (n_want == 0) return;
+
+        int w_idx = 0;
+        for (int s = beg; s < end && w_idx < n_want; ++s) {
+            auto & sl = slab.slots[s];
+            if (sl.layer == dst_layer && sl.last_step == step_id) continue;
+            int e = want[w_idx++];
+            sl.layer = dst_layer;
+            sl.expert = e;
+            sl.last_step = step_id;
+            issue_zero_copy_dma(layer.slab_idx, s, dst_layer, e);
+            stats.prefetches_enqueued++;
+        }
+    }
+
+    void try_promote(int layer_idx, int expert_idx, bool force_seed = false,
+                     int src_stage_slot = -1, cudaStream_t d2d_stream = nullptr) {
         auto & layer = layers[layer_idx];
         if (layer.slot_of[expert_idx] >= 0) return;
         auto & slab = slabs[layer.slab_idx];
-        if (slab.num_slots <= 0) return;
-
-        size_t q_len = 0;
-        {
-            std::lock_guard<std::mutex> qlk(queue_mu);
-            q_len = promote_queue.size();
-        }
-        if (q_len >= MAX_PROMOTE_QUEUE) {
-            stats.promotions_skipped_queue++;
-            return;
-        }
-
-        // Check if this (layer, expert) is already in flight.
-        for (const auto & s : slab.slots) {
-            if (s.promoting && s.layer == layer_idx && s.expert == expert_idx) return;
-        }
+        if (slab.hot_slots <= 0) return;
 
         int victim = -1;
         float victim_score = std::numeric_limits<float>::infinity();
-        for (int s = 0; s < slab.num_slots; ++s) {
+        for (int s = 0; s < slab.hot_slots; ++s) {
             const auto & sl = slab.slots[s];
-            if (sl.promoting) continue;
             if (!force_seed && sl.last_step >= step_id) continue;
             float sc = (sl.layer < 0) ? -1.0f : layers[sl.layer].score[sl.expert];
             if (sc < victim_score) {
@@ -317,24 +378,26 @@ private:
         }
         vslot.layer = layer_idx;
         vslot.expert = expert_idx;
-        vslot.promoting = true;
-        vslot.copy_pending = false;
         vslot.last_step = step_id;
-        stats.promotions_enqueued++;
-
-        {
-            std::lock_guard<std::mutex> qlk(queue_mu);
-            promote_queue.push_back(PromoteJob{
-                layer.slab_idx, victim, layer_idx, expert_idx, vslot.use_done
-            });
+        layer.slot_of[expert_idx] = victim;
+        if (src_stage_slot >= 0 && d2d_stream != nullptr) {
+            // Zero-PCIe, zero-DDR4 GPU-internal copy (~5.6 us at 760 GB/s).
+            // Ordered on d2d_stream after stage slot copy_done and prior step's victim use_done.
+            check(cudaMemcpyAsync(slab.w1_ptr(victim), slab.w1_ptr(src_stage_slot), slab.w1_stride,
+                                  cudaMemcpyDeviceToDevice, d2d_stream));
+            check(cudaMemcpyAsync(slab.w2_ptr(victim), slab.w2_ptr(src_stage_slot), slab.w2_stride,
+                                  cudaMemcpyDeviceToDevice, d2d_stream));
+            check(cudaEventRecord(slab.slots[src_stage_slot].use_done, d2d_stream));
+            check(cudaEventRecord(vslot.copy_done, d2d_stream));
+            vslot.copy_pending = false;
+            stats.d2d_promotions++;
+        } else {
+            issue_zero_copy_dma(layer.slab_idx, victim, layer_idx, expert_idx);
+            stats.promotions_enqueued++;
         }
-        queue_cv.notify_one();
     }
 
     void prefill_initial_slots() {
-        // Warm-populate Slab 0 across blk.6..17 first (looped layers get 3x visits),
-        // then Slab 1 across blk.20..23, synchronously at startup so token 1 is fast.
-        // Initial scores stay 0.0 so real prompt experts immediately replace unused ones.
         auto seed_slot = [&](int slab_idx, int slot, int layer_idx, int expert_idx) {
             auto & slab = slabs[slab_idx];
             auto & layer = layers[layer_idx];
@@ -342,35 +405,37 @@ private:
                                      static_cast<size_t>(expert_idx) * layer.w1_stride;
             const uint8_t * src_w2 = static_cast<const uint8_t *>(layer.w2_cpu->data) +
                                      static_cast<size_t>(expert_idx) * layer.w2_stride;
-            check(cudaMemcpy(slab.w1_ptr(slot), src_w1, slab.w1_stride, cudaMemcpyHostToDevice));
-            check(cudaMemcpy(slab.w2_ptr(slot), src_w2, slab.w2_stride, cudaMemcpyHostToDevice));
+            check(cudaMemcpyAsync(slab.w1_ptr(slot), src_w1, slab.w1_stride,
+                                  cudaMemcpyHostToDevice, copy_stream));
+            check(cudaMemcpyAsync(slab.w2_ptr(slot), src_w2, slab.w2_stride,
+                                  cudaMemcpyHostToDevice, copy_stream));
             slab.slots[slot].layer = layer_idx;
             slab.slots[slot].expert = expert_idx;
             slab.slots[slot].last_step = 0;
             slab.slots[slot].copy_pending = false;
-            slab.slots[slot].promoting = false;
             layer.slot_of[expert_idx] = slot;
         };
 
         int s0 = 0;
-        for (int e = 0; e < NUM_EXPERTS && s0 < slabs[0].num_slots; ++e) {
-            for (int l = 6; l < 18 && s0 < slabs[0].num_slots; ++l) {
+        for (int e = 0; e < NUM_EXPERTS && s0 < slabs[0].hot_slots; ++e) {
+            for (int l = 6; l < 18 && s0 < slabs[0].hot_slots; ++l) {
                 seed_slot(0, s0++, l, e);
             }
         }
         int s1 = 0;
-        for (int e = 0; e < NUM_EXPERTS && s1 < slabs[1].num_slots; ++e) {
-            for (int l = 20; l < 24 && s1 < slabs[1].num_slots; ++l) {
+        for (int e = 0; e < NUM_EXPERTS && s1 < slabs[1].hot_slots; ++e) {
+            for (int l = 20; l < 24 && s1 < slabs[1].hot_slots; ++l) {
                 seed_slot(1, s1++, l, e);
             }
         }
+        check(cudaStreamSynchronize(copy_stream));
     }
 
 public:
     ExpertCache(const std::unordered_map<std::string, ggml_tensor *> & tensors,
                 ggml_backend_t gpu_backend, ggml_backend_t cpu_backend,
-                int budget_mib, int reserve_mib = 1536)
-        : gpu(gpu_backend), cpu(cpu_backend) {
+                int budget_mib, int reserve_mib = 1536, bool staging = false)
+        : gpu(gpu_backend), cpu(cpu_backend), enable_staging(staging) {
         size_t free_bytes = 0, total_bytes = 0;
         check(cudaMemGetInfo(&free_bytes, &total_bytes));
         int free_mib = static_cast<int>(free_bytes / (1024 * 1024));
@@ -406,7 +471,9 @@ public:
             load_scale("down_exps.scale", info.down_scale_host);
         }
 
-        // Upload all 24 layers' up/down scales to GPU in one tiny 24 KiB buffer.
+        // Pin GGUF expert spans directly for 25 GB/s zero-copy async DMA.
+        register_host_experts();
+
         check(cudaMalloc(&d_scales, NUM_LAYERS * 2 * NUM_EXPERTS * sizeof(float)));
         for (int l = 0; l < NUM_LAYERS; ++l) {
             layers[l].up_scale_gpu = d_scales + (2 * l) * NUM_EXPERTS;
@@ -417,27 +484,33 @@ public:
                              NUM_EXPERTS * sizeof(float), cudaMemcpyHostToDevice));
         }
 
-        // Split budget between Slab 0 (blk.0..19 NVFP4) and Slab 1 (blk.20..23 Q5_K/Q8_0).
         const size_t s0_exp_bytes = layers[0].w1_stride + layers[0].w2_stride;
         const size_t s1_exp_bytes = layers[20].w1_stride + layers[20].w2_stride;
         const size_t total_budget = static_cast<size_t>(target_mib) * 1024ULL * 1024ULL;
+        const int s0_stage = enable_staging ? (STAGE_BANKS * STAGE_BANK_SLOTS + 2 * TAIL0_SLOTS_PER_BLK) : 0;
+        const int s1_stage = enable_staging ? (4 * TAIL1_SLOTS_PER_BLK) : 0;
         const size_t s1_budget = static_cast<size_t>(total_budget * 0.185);
-        int s1_slots = std::clamp(static_cast<int>(s1_budget / s1_exp_bytes), 32, 4 * NUM_EXPERTS);
-        size_t s0_budget = total_budget > static_cast<size_t>(s1_slots) * s1_exp_bytes
-                               ? total_budget - static_cast<size_t>(s1_slots) * s1_exp_bytes
-                               : 64 * s0_exp_bytes;
-        int s0_slots = std::clamp(static_cast<int>(s0_budget / s0_exp_bytes), 64, 20 * NUM_EXPERTS);
+        int s1_total = std::clamp(static_cast<int>(s1_budget / s1_exp_bytes), 32 + s1_stage, 4 * NUM_EXPERTS);
+        int s1_hot = std::max(32, s1_total - s1_stage);
+        s1_total = s1_hot + s1_stage;
+        size_t s0_budget = total_budget > static_cast<size_t>(s1_total) * s1_exp_bytes
+                               ? total_budget - static_cast<size_t>(s1_total) * s1_exp_bytes
+                               : (64 + s0_stage) * s0_exp_bytes;
+        int s0_total = std::clamp(static_cast<int>(s0_budget / s0_exp_bytes), 64 + s0_stage, 20 * NUM_EXPERTS);
+        int s0_hot = std::max(64, s0_total - s0_stage);
+        s0_total = s0_hot + s0_stage;
 
         allocate_slab(0, layers[0].w1_cpu->type, layers[0].w2_cpu->type,
-                      layers[0].w1_stride, layers[0].w2_stride, s0_slots);
+                      layers[0].w1_stride, layers[0].w2_stride, s0_hot, s0_stage);
         allocate_slab(1, layers[20].w1_cpu->type, layers[20].w2_cpu->type,
-                      layers[20].w1_stride, layers[20].w2_stride, s1_slots);
-        stats.slab0_slots = s0_slots;
-        stats.slab1_slots = s1_slots;
-        stats.vram_mib = static_cast<double>(s0_slots * s0_exp_bytes + s1_slots * s1_exp_bytes) /
+                      layers[20].w1_stride, layers[20].w2_stride, s1_hot, s1_stage);
+        stats.slab0_slots = s0_hot;
+        stats.slab1_slots = s1_hot;
+        stats.slab0_stage_slots = s0_stage;
+        stats.slab1_stage_slots = s1_stage;
+        stats.vram_mib = static_cast<double>(s0_total * s0_exp_bytes + s1_total * s1_exp_bytes) /
                          (1024.0 * 1024.0);
 
-        // Pre-allocate GPU scratch for up to MAX_TOKENS=8.
         check(cudaMalloc(&d_gate_up, MAX_TOKENS * TOP_K * 2 * INTER * sizeof(float)));
         check(cudaMalloc(&d_activated, MAX_TOKENS * TOP_K * INTER * sizeof(float)));
         check(cudaMalloc(&d_down, MAX_TOKENS * TOP_K * WIDTH * sizeof(float)));
@@ -445,13 +518,14 @@ public:
         check(cudaMalloc(&d_gpu_routing, MAX_TOKENS * TOP_K * sizeof(float)));
         check(cudaMalloc(&d_gpu_ids, MAX_TOKENS * TOP_K * sizeof(int32_t)));
 
-        // Pinned host scratch.
         check(cudaMallocHost(&h_ids, MAX_TOKENS * TOP_K * sizeof(int32_t)));
         check(cudaMallocHost(&h_routing, MAX_TOKENS * TOP_K * sizeof(float)));
         check(cudaMallocHost(&h_gpu_ids, MAX_TOKENS * TOP_K * sizeof(int32_t)));
         check(cudaMallocHost(&h_gpu_routing, MAX_TOKENS * TOP_K * sizeof(float)));
         check(cudaMallocHost(&h_x, MAX_TOKENS * WIDTH * sizeof(float)));
         check(cudaMallocHost(&h_miss_out, MAX_TOKENS * WIDTH * sizeof(float)));
+        check(cudaMallocHost(&h_pred_ids, MAX_PRED_CANDS * sizeof(int32_t)));
+        check(cudaMallocHost(&h_tail_pred_ids, 6 * MAX_PRED_CANDS * sizeof(int32_t)));
 
         check(cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking));
         check(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
@@ -461,29 +535,14 @@ public:
         ggml_done.reset(ggml_backend_event_new(dev));
         if (!ggml_ready || !ggml_done) throw std::runtime_error("ExpertCache CUDA event interop unavailable");
 
-        bounce_slot_bytes = std::max(s0_exp_bytes, s1_exp_bytes);
-        for (int b = 0; b < BOUNCE_SLOTS; ++b) {
-            check(cudaMallocHost(&bounce_buf[b], bounce_slot_bytes));
-            check(cudaEventCreateWithFlags(&bounce_done[b], cudaEventDisableTiming));
-        }
-
         prefill_initial_slots();
-        worker = std::thread(&ExpertCache::worker_loop, this);
     }
 
     ~ExpertCache() {
-        {
-            std::lock_guard<std::mutex> lk(queue_mu);
-            stop_worker = true;
-        }
-        queue_cv.notify_all();
-        if (worker.joinable()) worker.join();
-        cudaStreamSynchronize(copy_stream);
-        cudaStreamSynchronize(d2h_stream);
-
-        for (int b = 0; b < BOUNCE_SLOTS; ++b) {
-            if (bounce_buf[b]) cudaFreeHost(bounce_buf[b]);
-            if (bounce_done[b]) cudaEventDestroy(bounce_done[b]);
+        if (copy_stream) cudaStreamSynchronize(copy_stream);
+        if (d2h_stream) cudaStreamSynchronize(d2h_stream);
+        for (void * ptr : pinned_host_spans) {
+            cudaHostUnregister(ptr);
         }
         for (auto & slab : slabs) {
             for (auto & s : slab.slots) {
@@ -500,6 +559,8 @@ public:
         if (h_gpu_routing) cudaFreeHost(h_gpu_routing);
         if (h_x) cudaFreeHost(h_x);
         if (h_miss_out) cudaFreeHost(h_miss_out);
+        if (h_pred_ids) cudaFreeHost(h_pred_ids);
+        if (h_tail_pred_ids) cudaFreeHost(h_tail_pred_ids);
         if (d_scales) cudaFree(d_scales);
         if (d_gate_up) cudaFree(d_gate_up);
         if (d_activated) cudaFree(d_activated);
@@ -510,14 +571,12 @@ public:
     }
 
     void begin_step() {
-        std::lock_guard<std::mutex> lk(cache_mu);
         ++step_id;
         for (auto & l : layers) {
             for (float & s : l.score) s *= 0.92f;
         }
     }
 
-    // Touch expert IDs during prefill so LFU scores and background promotions warm up.
     void touch_experts(int layer_idx, const int32_t * host_ids, int count) {
         if (layer_idx < 0 || layer_idx >= NUM_LAYERS || count <= 0) return;
         std::array<int, NUM_EXPERTS> counts{};
@@ -525,7 +584,6 @@ public:
             int e = host_ids[i];
             if (e >= 0 && e < NUM_EXPERTS) counts[e]++;
         }
-        std::lock_guard<std::mutex> lk(cache_mu);
         auto & layer = layers[layer_idx];
         auto & slab = slabs[layer.slab_idx];
         int promoted = 0;
@@ -536,120 +594,158 @@ public:
             if (sl >= 0) {
                 slab.slots[sl].last_step = step_id;
             } else if (promoted < 4) {
-                try_promote_locked(layer_idx, e);
+                try_promote(layer_idx, e);
                 ++promoted;
             }
         }
     }
 
     void reset_stats() {
-        std::lock_guard<std::mutex> lk(cache_mu);
         int s0 = stats.slab0_slots;
         int s1 = stats.slab1_slots;
+        int st0 = stats.slab0_stage_slots;
+        int st1 = stats.slab1_stage_slots;
         double vm = stats.vram_mib;
         stats = Stats{};
         stats.slab0_slots = s0;
         stats.slab1_slots = s1;
+        stats.slab0_stage_slots = st0;
+        stats.slab1_stage_slots = st1;
         stats.vram_mib = vm;
     }
 
-    Stats get_stats() {
-        std::lock_guard<std::mutex> lk(cache_mu);
+    Stats get_stats() const {
         return stats;
     }
 
-    // Execute one MoE layer for 1 <= tokens <= 8 using GPU slab hits + CPU misses.
     void forward(int layer_idx, int tokens,
                  const float * d_x, const int32_t * d_orig_ids, const float * d_orig_routing,
                  float * d_output, float gate_cap, float up_cap,
-                 cudaStream_t stream) {
+                 cudaStream_t stream,
+                 int visit_idx = -1,
+                 int pred_dst_visit = -1, int pred_dst_layer = -1,
+                 const int32_t * d_pred_ids = nullptr, int num_pred_cands = 0, int prefetch_k = 0,
+                 const int32_t * d_tail_pred_ids = nullptr, int tail_cands_per_blk = 0) {
         if (layer_idx < 0 || layer_idx >= NUM_LAYERS || tokens < 1 || tokens > MAX_TOKENS)
             throw std::invalid_argument("Invalid ExpertCache::forward arguments");
         const int total_slots = tokens * TOP_K;
         auto & layer = layers[layer_idx];
         auto & slab = slabs[layer.slab_idx];
 
-        // 1. Copy ids + routing (<= 512 bytes) to pinned host and wait for router completion.
+        const bool have_la2 = enable_staging && d_pred_ids != nullptr && num_pred_cands > 0 &&
+                              prefetch_k > 0 && pred_dst_layer >= 0;
+        const bool have_tail = enable_staging && d_tail_pred_ids != nullptr && tail_cands_per_blk > 0;
+        const int la2_cands = std::min(num_pred_cands, MAX_PRED_CANDS);
+        const int tail_cands = std::min(tail_cands_per_blk, MAX_PRED_CANDS);
+
+        // 1. Copy ids + routing + optional predicted IDs in ONE sync.
         check(cudaMemcpyAsync(h_ids, d_orig_ids, total_slots * sizeof(int32_t),
                               cudaMemcpyDeviceToHost, stream));
         check(cudaMemcpyAsync(h_routing, d_orig_routing, total_slots * sizeof(float),
                               cudaMemcpyDeviceToHost, stream));
+        if (have_la2) {
+            check(cudaMemcpyAsync(h_pred_ids, d_pred_ids, la2_cands * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost, stream));
+        }
+        if (have_tail) {
+            check(cudaMemcpyAsync(h_tail_pred_ids, d_tail_pred_ids,
+                                  6 * tail_cands * sizeof(int32_t),
+                                  cudaMemcpyDeviceToHost, stream));
+        }
         check(cudaEventRecord(router_ready, stream));
+        const auto t_sync0 = std::chrono::steady_clock::now();
         check(cudaEventSynchronize(router_ready));
+        stats.router_sync_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_sync0).count();
 
-        // 2. Host lookup, partition hits vs misses, update Decaying-LFU, enqueue promotions.
+        // 2. Fire zero-copy DMA prefetches FIRST so copy_stream starts immediately!
+        if (have_la2) {
+            enqueue_stage_prefetch(pred_dst_visit, pred_dst_layer, h_pred_ids, la2_cands, prefetch_k);
+        }
+        if (have_tail) {
+            for (int b = 0; b < 6; ++b) {
+                int dst_blk = 18 + b;
+                int dst_k = (dst_blk < 20) ? TAIL0_SLOTS_PER_BLK : TAIL1_SLOTS_PER_BLK;
+                enqueue_stage_prefetch(42 + b, dst_blk,
+                                       h_tail_pred_ids + b * tail_cands, tail_cands, dst_k);
+            }
+        }
+
+        // 3. Lookup hot cache + staging bank, partition GPU hits vs CPU misses.
         int hit_count = 0;
+        int stage_hit_count = 0;
         int miss_count = 0;
         int32_t cpu_ids_local[MAX_TOKENS * TOP_K];
         std::array<int, MAX_TOKENS * TOP_K> hit_slots_used{};
         int num_hit_slots_used = 0;
         std::array<cudaEvent_t, MAX_TOKENS * TOP_K> pending_copy_events{};
         int num_pending_events = 0;
+        std::array<std::pair<int, int>, MAX_TOKENS * TOP_K> miss_experts{};
+        int num_miss_experts = 0;
+        auto [st_beg, st_end] = stage_range(layer.slab_idx, visit_idx, layer_idx);
 
-        {
-            std::lock_guard<std::mutex> lk(cache_mu);
-            std::array<int, MAX_TOKENS * TOP_K> miss_experts{};
-            int num_miss_experts = 0;
-
-            int any_hit_slot = -1;
-            for (int t = 0; t < tokens; ++t) {
-                for (int k = 0; k < TOP_K; ++k) {
-                    const int idx = t * TOP_K + k;
-                    const int e = h_ids[idx];
-                    layer.score[e] += layer.weight_per_hit;
-                    const int sl = layer.slot_of[e];
-                    if (sl >= 0) {
-                        auto & slot = slab.slots[sl];
-                        slot.last_step = step_id;
-                        if (slot.copy_pending) {
-                            if (cudaEventQuery(slot.copy_done) == cudaSuccess) {
-                                slot.copy_pending = false;
-                            } else {
-                                pending_copy_events[num_pending_events++] = slot.copy_done;
-                            }
+        int any_hit_slot = -1;
+        for (int t = 0; t < tokens; ++t) {
+            for (int k = 0; k < TOP_K; ++k) {
+                const int idx = t * TOP_K + k;
+                const int e = h_ids[idx];
+                layer.score[e] += layer.weight_per_hit;
+                int sl = layer.slot_of[e];
+                bool is_stage = false;
+                if (sl < 0 && st_beg < st_end) {
+                    for (int s = st_beg; s < st_end; ++s) {
+                        const auto & cand = slab.slots[s];
+                        if (cand.layer == layer_idx && cand.expert == e) {
+                            sl = s;
+                            is_stage = true;
+                            break;
                         }
-                        h_gpu_ids[idx] = sl;
-                        h_gpu_routing[idx] = h_routing[idx];
-                        cpu_ids_local[idx] = -1;
-                        hit_slots_used[num_hit_slots_used++] = sl;
-                        if (any_hit_slot < 0) any_hit_slot = sl;
-                        ++hit_count;
-                    } else {
-                        h_gpu_ids[idx] = -1;
-                        h_gpu_routing[idx] = 0.0f;
-                        cpu_ids_local[idx] = e;
-                        miss_experts[num_miss_experts++] = e;
-                        ++miss_count;
                     }
                 }
-            }
-            if (hit_count > 0 && miss_count > 0) {
-                for (int idx = 0; idx < total_slots; ++idx) {
-                    if (h_gpu_ids[idx] < 0) h_gpu_ids[idx] = any_hit_slot;
+                if (sl >= 0) {
+                    auto & slot = slab.slots[sl];
+                    slot.last_step = step_id;
+                    if (slot.copy_pending) {
+                        if (cudaEventQuery(slot.copy_done) == cudaSuccess) {
+                            slot.copy_pending = false;
+                        } else {
+                            pending_copy_events[num_pending_events++] = slot.copy_done;
+                            if (is_stage) stats.stage_wait_events++;
+                        }
+                    }
+                    h_gpu_ids[idx] = sl;
+                    h_gpu_routing[idx] = h_routing[idx];
+                    cpu_ids_local[idx] = -1;
+                    hit_slots_used[num_hit_slots_used++] = sl;
+                    if (any_hit_slot < 0) any_hit_slot = sl;
+                    ++hit_count;
+                    if (is_stage) {
+                        ++stage_hit_count;
+                        miss_experts[num_miss_experts++] = {e, sl};
+                    }
+                } else {
+                    h_gpu_ids[idx] = -1;
+                    h_gpu_routing[idx] = 0.0f;
+                    cpu_ids_local[idx] = e;
+                    miss_experts[num_miss_experts++] = {e, -1};
+                    ++miss_count;
                 }
             }
-
-            stats.total_assignments += total_slots;
-            stats.gpu_hits += hit_count;
-            stats.cpu_misses += miss_count;
-            stats.total_layers += 1;
-            if (miss_count == 0) stats.zero_miss_layers += 1;
-
-            // Enqueue async promotions for unique missed experts (up to 4 per layer).
-            int promoted = 0;
-            for (int i = 0; i < num_miss_experts && promoted < 4; ++i) {
-                int e = miss_experts[i];
-                bool seen = false;
-                for (int j = 0; j < i; ++j) {
-                    if (miss_experts[j] == e) { seen = true; break; }
-                }
-                if (seen) continue;
-                try_promote_locked(layer_idx, e);
-                ++promoted;
+        }
+        if (hit_count > 0 && miss_count > 0) {
+            for (int idx = 0; idx < total_slots; ++idx) {
+                if (h_gpu_ids[idx] < 0) h_gpu_ids[idx] = any_hit_slot;
             }
         }
 
-        // 3. Launch GPU hits asynchronously on `stream` (overlapped with CPU misses!).
+        stats.total_assignments += total_slots;
+        stats.gpu_hits += hit_count;
+        stats.stage_hits += stage_hit_count;
+        stats.cpu_misses += miss_count;
+        stats.total_layers += 1;
+        if (miss_count == 0) stats.zero_miss_layers += 1;
+
+        // 4. Launch GPU hits asynchronously on `stream` (hardware-ordered after DMA).
         if (hit_count > 0) {
             for (int i = 0; i < num_pending_events; ++i) {
                 check(cudaStreamWaitEvent(stream, pending_copy_events[i], 0));
@@ -694,7 +790,6 @@ public:
                 d_down, d_orig_ids, layer.down_scale_gpu,
                 routing_ptr, d_output, WIDTH, tokens, stream));
 
-            // Record use_done events so background worker never overwrites active slots.
             for (int i = 0; i < num_hit_slots_used; ++i) {
                 int sl = hit_slots_used[i];
                 bool dup = false;
@@ -707,14 +802,27 @@ public:
             }
         }
 
-        // 4. If there were misses, compute ONLY the missed slots on CPU while GPU runs!
+        // 5. Enqueue hot-cache LFU promotions (D2D for stage hits, zero-copy DMA for misses).
+        int promoted = 0;
+        for (int i = 0; i < num_miss_experts && promoted < 4; ++i) {
+            const int e = miss_experts[i].first;
+            const int st_sl = miss_experts[i].second;
+            bool seen = false;
+            for (int j = 0; j < i; ++j) {
+                if (miss_experts[j].first == e) { seen = true; break; }
+            }
+            if (seen) continue;
+            try_promote(layer_idx, e, false, st_sl, st_sl >= 0 ? stream : nullptr);
+            ++promoted;
+        }
+
+        // 6. Compute ONLY the remaining uncached & unstaged misses on CPU while GPU runs!
         if (miss_count > 0) {
+            const auto t_cpu0 = std::chrono::steady_clock::now();
             check(cudaMemcpyAsync(h_x, d_x, tokens * WIDTH * sizeof(float),
                                   cudaMemcpyDeviceToHost, d2h_stream));
             check(cudaStreamSynchronize(d2h_stream));
 
-            // Compact per-token misses from TOP_K=8 down to max_k_miss (usually 1..2),
-            // slashing ggml CPU from_float quantization and zero-fill overhead by 4-8x.
             int max_k_miss = 0;
             int tok_miss_counts[MAX_TOKENS] = {};
             for (int t = 0; t < tokens; ++t) {
@@ -802,6 +910,8 @@ public:
                 check(cudaMemcpyAsync(d_output, h_miss_out, tokens * WIDTH * sizeof(float),
                                       cudaMemcpyHostToDevice, stream));
             }
+            stats.cpu_miss_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_cpu0).count();
         }
     }
 };
