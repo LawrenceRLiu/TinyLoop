@@ -79,8 +79,12 @@ class PackedExperts(nn.Module):
         )
 
     def forward(self, x, selected, weights):
-        if self.has_cache and 1 <= x.shape[0] <= 8 and x.dtype == torch.float32 and x.is_cuda:
-            ids = selected.to(dtype=torch.int32).contiguous()
+        if self.has_cache and 1 <= x.shape[0] <= 512 and x.dtype == torch.float32 and x.is_cuda:
+            ids = (
+                selected
+                if selected.dtype == torch.int32 and selected.is_contiguous()
+                else selected.to(dtype=torch.int32).contiguous()
+            )
             return self.store.cached_experts(
                 self.layer,
                 x.contiguous(),
@@ -353,7 +357,7 @@ class TransformersForward:
         ids = torch.tensor([tokens], device="cuda")
         if self.dspark_taps is not None:
             self.dspark_taps.clear()
-        if self.cache.enabled and self.store.has_expert_cache():
+        if self.store.has_expert_cache():
             self.store.expert_cache_step()
         if self.loop_graph is not None and self.cache.enabled and 1 <= len(tokens) <= 8:
             self.loop_graph.begin(self.cache)

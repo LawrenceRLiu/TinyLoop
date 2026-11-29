@@ -33,18 +33,23 @@ class LoopGraph:
         self.message_forward = model.message_input.forward
         self.inner_graphs = tuple(
             module
-            for layer in (*self.layers, model.message_input)
+            for layer in (
+                (*model.layers, model.message_input)
+                if attention_only
+                else (*self.layers, model.message_input)
+            )
             for module in layer.modules()
             if isinstance(module, DecodeGraph)
         )
+        self.all_layers = tuple(model.layers)
+        self.all_layer_forwards = tuple(layer.forward for layer in model.layers)
         self.store = store
         self.stream = torch.cuda.Stream()
         self.pool = torch.cuda.graph_pool_handle()
         self.active_cache = None
         if attention_only:
             for i, layer in enumerate(model.layers):
-                attn = layer.self_attn
-                attn.forward = partial(self.attention, i, attn.forward)
+                layer.forward = partial(self.layer_segment, i)
         else:
             for offset, layer in enumerate(self.layers):
                 layer.forward = partial(self.forward, offset)
@@ -218,6 +223,209 @@ class LoopGraph:
         cache.advance_slot(cache_layer, seen, tokens)
         cache.attention_replays += 1
         return output, None
+
+    @staticmethod
+    def _run_pre_moe(layer, hidden_states, block_states, messages, cache, cache_offset, position_ids):
+        dtype = hidden_states.dtype
+        block_residual = hidden_states
+        mlp_message = None
+        if hasattr(layer, "q_input_layernorm"):
+            if layer.attention_input is None:
+                q_in = k_in = v_in = hidden_states
+            else:
+                q_in, k_in, v_in = layer.attention_input(block_states, hidden_states)
+            if messages is not None:
+                q_m, k_m, v_m, mlp_message = messages.unbind(-2)
+                q_in = layer.q_message_gate(q_in, q_m)
+                k_in = layer.k_message_gate(k_in, k_m)
+                v_in = layer.v_message_gate(v_in, v_m)
+            attn_out, _ = layer.self_attn(
+                hidden_states=layer.q_input_layernorm(q_in).to(dtype),
+                key_hidden_states=layer.k_input_layernorm(k_in).to(dtype),
+                value_hidden_states=layer.v_input_layernorm(v_in).to(dtype),
+                attention_mask=None,
+                relative_distance=None,
+                conv_mask=None,
+                cache=cache,
+                cache_offset=cache_offset,
+                position_ids=position_ids,
+            )
+        else:
+            h = (
+                hidden_states
+                if layer.attention_input is None
+                else layer.attention_input(block_states, hidden_states)[0]
+            )
+            if messages is not None:
+                q_m, k_m, v_m, mlp_message = messages.unbind(-2)
+                q_in = layer.input_layernorm(layer.q_message_gate(h, q_m)).to(dtype)
+                k_in = layer.input_layernorm(layer.k_message_gate(h, k_m)).to(dtype)
+                v_in = layer.input_layernorm(layer.v_message_gate(h, v_m)).to(dtype)
+            else:
+                q_in = k_in = v_in = layer.input_layernorm(h).to(dtype)
+            attn_out, _ = layer.self_attn(
+                hidden_states=q_in,
+                key_hidden_states=k_in,
+                value_hidden_states=v_in,
+                attention_mask=None,
+                relative_distance=None,
+                conv_mask=None,
+                cache=cache,
+                cache_offset=cache_offset,
+                position_ids=position_ids,
+            )
+        attn_out = layer.post_attention_convolution(
+            attn_out, cache=cache, conv_mask=None, cache_offset=cache_offset
+        )
+        residual = h_mid = attn_out.float()
+        if layer.is_block_boundary:
+            block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+        else:
+            residual = h_mid = block_residual.float() + h_mid
+        mlp_h = layer.mlp_input(block_states, h_mid)[0]
+        if mlp_message is not None:
+            mlp_h = layer.mlp_message_gate(mlp_h, mlp_message)
+        moe_in = (
+            layer.post_attention_layernorm(mlp_h)
+            .to(dtype)
+            .view(-1, hidden_states.shape[-1])
+        )
+        _, routing_weights, selected_experts = layer.mlp.gate(moe_in)
+        return (
+            moe_in.contiguous(),
+            selected_experts.to(dtype=torch.int32).contiguous(),
+            routing_weights.contiguous(),
+            residual,
+        )
+
+    def layer_segment(self, index, hidden_states, block_states, *args, **kwargs):
+        ordinary = self.all_layer_forwards[index]
+        cache = kwargs.get("cache")
+        tokens = hidden_states.shape[1] if hidden_states.ndim == 3 else 0
+        if (
+            cache is None
+            or cache is not self.active_cache
+            or not self.attention_ready
+            or hidden_states.ndim != 3
+            or hidden_states.shape[0] != 1
+            or not (1 <= tokens <= 8)
+            or hidden_states.dtype != torch.float32
+            or not hidden_states.is_contiguous()
+            or kwargs.get("conv_mask") is not None
+        ):
+            return ordinary(hidden_states, block_states, *args, **kwargs)
+
+        layer = self.all_layers[index]
+        is_loop = index in self.indices
+        messages = args[0] if (is_loop and args) else kwargs.get("messages")
+        cache_offset = kwargs.get("cache_offset", 0)
+        cache_layer = index + cache_offset
+        slot = cache.slots.get(cache_layer)
+        if slot is None:
+            return ordinary(hidden_states, block_states, *args, **kwargs)
+
+        seen = cache.layers[cache_layer].get_seq_length()
+        cur_shape = (
+            tokens,
+            *cache.graph_shape(cache_layer, seen, tokens),
+            block_states.shape[-2],
+            messages is not None,
+        )
+        if tokens == 1:
+            if cache.graph_shape(cache_layer, seen, 1) != cache.graph_shape(
+                cache_layer, seen - 1, 1
+            ):
+                cache.attention_plans.pop(cache_layer, None)
+                return ordinary(hidden_states, block_states, *args, **kwargs)
+        else:
+            kv_layer = cache.layers[cache_layer]
+            window = kv_layer.sliding_window if kv_layer.is_sliding else 0
+            existing = cache.attention_plans.get(cache_layer)
+            if (not window and cur_shape[1] > slot.keys.shape[-2]) or (
+                existing is not None and existing[0] != cur_shape
+            ):
+                cache.attention_plans.pop(cache_layer, None)
+                return ordinary(hidden_states, block_states, *args, **kwargs)
+
+        position = kwargs["position_ids"]
+        plan = cache.attention_plans.get(cache_layer)
+        if plan is None:
+            if not cache.attention_plans and cache.loop_plan is None:
+                self.pool = torch.cuda.graph_pool_handle()
+            pre_static = (
+                hidden_states.clone(),
+                block_states.clone(),
+                messages.clone() if messages is not None else None,
+                position.clone(),
+            )
+            sh, sb, sm, sp = pre_static
+            moe_in_buf = hidden_states.new_empty((tokens, hidden_states.shape[-1]))
+            sel_buf = torch.empty((tokens, 8), dtype=torch.int32, device=hidden_states.device)
+            rt_buf = hidden_states.new_empty((tokens, 8))
+            res_buf = hidden_states.new_empty(hidden_states.shape)
+            for m in self.inner_graphs:
+                m.inside_loop_capture = True
+            try:
+                with self.capture_kv(cache, sp) as pre_graph:
+                    m_in, sel, rt, res = self._run_pre_moe(
+                        layer, sh, sb, sm, cache, cache_offset, sp
+                    )
+                    moe_in_buf.copy_(m_in)
+                    sel_buf.copy_(sel)
+                    rt_buf.copy_(rt)
+                    res_buf.copy_(res)
+            finally:
+                for m in self.inner_graphs:
+                    m.inside_loop_capture = False
+
+            pre_out = (moe_in_buf, sel_buf, rt_buf, res_buf)
+            # Capture post-MoE (post_mlp_convolution + residual add) outside pool lifetime.
+            post_moe_in = torch.empty_like(moe_in_buf)
+            post_out = torch.empty_like(hidden_states)
+            post_graph = torch.cuda.CUDAGraph()
+            self.stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.graph(
+                post_graph,
+                stream=self.stream,
+                pool=self.pool,
+                capture_error_mode="thread_local",
+            ):
+                conv_out = layer.post_mlp_convolution(
+                    post_moe_in.view(res_buf.shape),
+                    cache=cache,
+                    conv_mask=None,
+                    cache_offset=cache_offset,
+                )
+                post_out.copy_((res_buf + conv_out).to(hidden_states.dtype))
+
+            plan = (
+                cur_shape,
+                pre_graph,
+                pre_static,
+                pre_out,
+                post_graph,
+                post_moe_in,
+                post_out,
+            )
+            cache.attention_plans[cache_layer] = plan
+
+        _, pre_graph, pre_static, pre_out, post_graph, post_moe_in, post_out = plan
+        sh, sb, sm, sp = pre_static
+        sh.copy_(hidden_states)
+        sb.copy_(block_states)
+        if sm is not None:
+            sm.copy_(messages)
+        sp.copy_(position)
+        pre_graph.replay()
+        cache.advance_slot(cache_layer, seen, tokens)
+        cache.attention_replays += 1
+
+        moe_in, selected_i32, routing_weights, _ = pre_out
+        moe_out = layer.mlp.experts(moe_in, selected_i32, routing_weights)
+
+        post_moe_in.copy_(moe_out)
+        post_graph.replay()
+        return post_out
 
     def forward(self, offset, hidden, blocks, *args, **kwargs):
         ordinary = self.forwards[offset]

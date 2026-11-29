@@ -173,19 +173,26 @@ public:
         if (!expert_cache) throw std::runtime_error("Dynamic expert cache not initialized");
         auto x_shape = x.attr("shape").cast<std::vector<int64_t>>();
         const int tokens = x_shape.size() == 2 ? static_cast<int>(x_shape[0]) : 0;
-        if (tokens < 1 || tokens > ExpertCache::MAX_TOKENS || x_shape[1] != ExpertCache::WIDTH ||
+        if (tokens < 1 || tokens > 512 || x_shape[1] != ExpertCache::WIDTH ||
             ids.attr("numel")().cast<int64_t>() != 8 * tokens ||
             routing.attr("numel")().cast<int64_t>() != 8 * tokens)
             throw std::invalid_argument("Incompatible cached_experts shapes");
         auto output = x.attr("new_empty")(py::make_tuple(tokens, ExpertCache::WIDTH));
         auto stream = torch_stream();
-        expert_cache->forward(
-            layer_idx, tokens,
-            static_cast<const float *>(data(x, true, "torch.float32")),
-            static_cast<const int32_t *>(data(ids, true, "torch.int32")),
-            static_cast<const float *>(data(routing, true, "torch.float32")),
-            static_cast<float *>(data(output, true, "torch.float32")),
-            gate_cap, up_cap, stream);
+        const auto * x_ptr = static_cast<const float *>(data(x, true, "torch.float32"));
+        const auto * id_ptr = static_cast<const int32_t *>(data(ids, true, "torch.int32"));
+        const auto * rt_ptr = static_cast<const float *>(data(routing, true, "torch.float32"));
+        auto * out_ptr = static_cast<float *>(data(output, true, "torch.float32"));
+        for (int off = 0; off < tokens; off += ExpertCache::MAX_TOKENS) {
+            const int chunk = std::min(ExpertCache::MAX_TOKENS, tokens - off);
+            expert_cache->forward(
+                layer_idx, chunk,
+                x_ptr + static_cast<size_t>(off) * ExpertCache::WIDTH,
+                id_ptr + static_cast<size_t>(off) * ExpertCache::TOP_K,
+                rt_ptr + static_cast<size_t>(off) * ExpertCache::TOP_K,
+                out_ptr + static_cast<size_t>(off) * ExpertCache::WIDTH,
+                gate_cap, up_cap, stream);
+        }
         return output;
     }
 
