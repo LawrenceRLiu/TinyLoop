@@ -43,13 +43,17 @@ if(BUILD_INKLING_ENGINE)
     execute_process(COMMAND "${Python3_EXECUTABLE}" -c
         "import sysconfig; print(sysconfig.get_path('purelib') + '/torch/include')"
         OUTPUT_VARIABLE TORCH_INCLUDE OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    find_package(OpenMP REQUIRED)
     Python3_add_library(_inkling MODULE
         csrc/inkling.cpp csrc/short_convolution.cu csrc/rms_norm.cu csrc/attention_decode.cu
-        csrc/moe_decode.cu
+        csrc/moe_decode.cu csrc/fused_loop_ops.cu csrc/cpu_nvfp4_moe.cpp
+    )
+    set_source_files_properties(csrc/cpu_nvfp4_moe.cpp PROPERTIES
+        COMPILE_OPTIONS "-O3;-march=native"
     )
     set_target_properties(_inkling PROPERTIES CXX_VISIBILITY_PRESET hidden)
     target_include_directories(_inkling PRIVATE "${TORCH_INCLUDE}" "${LLAMA_ROOT}/include" "${LLAMA_ROOT}/ggml/include" "${LLAMA_ROOT}/ggml/src")
-    target_link_libraries(_inkling PRIVATE CUDA::cudart)
+    target_link_libraries(_inkling PRIVATE CUDA::cudart OpenMP::OpenMP_CXX)
     foreach(lib llama ggml ggml-base ggml-cpu ggml-cuda)
         find_library(${lib}_PATH NAMES ${lib} PATHS "${LLAMA_LIB}" NO_DEFAULT_PATH REQUIRED)
         target_link_libraries(_inkling PRIVATE "${${lib}_PATH}")

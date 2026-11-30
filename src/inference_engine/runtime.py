@@ -191,6 +191,9 @@ class Runtime:
                         gather=module._gather_kv,
                         write_batch=module._write_kv_batch if spec_draft > 0 else None,
                         gather_batch=module._gather_kv_batch if spec_draft > 0 else None,
+                        rollback_conv=module._rollback_conv_batch
+                        if spec_draft > 0
+                        else None,
                         spec_ring_pad=16 if spec_draft > 0 else 0,
                     )
                     self.forward.reset()
@@ -229,6 +232,12 @@ class Runtime:
                     attention_only=expert_cache_mib > 0,
                     predictor=self.predictor,
                     prefetch_k=prefetch_k,
+                    fused_ops=(
+                        module._fused_attn_res_f32,
+                        module._fused_message_gate_1_f32,
+                        module._fused_message_gate_3_f32,
+                        module._fused_router_topk8_f32,
+                    ),
                 )
             if spec_draft > 0:
                 from .dspark import DSparkDrafter

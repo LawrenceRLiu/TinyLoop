@@ -73,30 +73,43 @@ class DSparkDrafter:
         reader = GGUFReader(str(path))
         tensors = {t.name: t for t in reader.tensors}
 
-        # Load the 27 Q8_0 projection matrices compactly into ggml VRAM (~264 MiB).
+        # Load the 27 Q8_0 projection matrices compactly into ggml VRAM (~264 MiB),
+        # fusing (q,k,v), (k_ctx,v_ctx), and (gate,up) along output rows (zero extra VRAM,
+        # cuts Q8_0 projection calls per draft+inject step from 27 -> 15).
+        def _add_fused(prefix: str, out_name: str, parts: tuple[str, ...]) -> tuple[str, tuple[int, ...]]:
+            raw_parts = []
+            widths = []
+            ne0 = None
+            for p in parts:
+                t = tensors[prefix + p + ".weight"]
+                if ne0 is None:
+                    ne0 = int(t.shape[0])
+                assert int(t.shape[0]) == ne0
+                widths.append(int(t.shape[1]))
+                raw_parts.append(t.data.tobytes())
+            key = f"dspark.{prefix}{out_name}.weight"
+            store.add_q8_weight(key, b"".join(raw_parts), ne0, sum(widths))
+            return key, tuple(widths)
+
         self.layer_weights = []
         for il in range(DSPARK_NUM_LAYERS):
             prefix = f"blk.{il}."
-            q8_names = (
-                "attn_q",
-                "attn_k",
-                "attn_v",
-                "attn_output",
-                "attn_k_ctx",
-                "attn_v_ctx",
-                "ffn_gate",
-                "ffn_up",
-                "ffn_down",
-            )
-            keys = {}
-            for qn in q8_names:
-                t = tensors[prefix + qn + ".weight"]
-                key = "dspark." + t.name
-                store.add_q8_weight(key, t.data.tobytes(), int(t.shape[0]), int(t.shape[1]))
-                keys[qn] = key
+            qkv_key, qkv_widths = _add_fused(prefix, "attn_qkv", ("attn_q", "attn_k", "attn_v"))
+            kv_ctx_key, kv_ctx_widths = _add_fused(prefix, "attn_kv_ctx", ("attn_k_ctx", "attn_v_ctx"))
+            gate_up_key, gate_up_widths = _add_fused(prefix, "ffn_gate_up", ("ffn_gate", "ffn_up"))
+            out_key, _ = _add_fused(prefix, "attn_output", ("attn_output",))
+            down_key, _ = _add_fused(prefix, "ffn_down", ("ffn_down",))
+
             self.layer_weights.append(
                 {
-                    **keys,
+                    "attn_qkv": qkv_key,
+                    "qkv_widths": qkv_widths,
+                    "attn_kv_ctx": kv_ctx_key,
+                    "kv_ctx_widths": kv_ctx_widths,
+                    "ffn_gate_up": gate_up_key,
+                    "gate_up_widths": gate_up_widths,
+                    "attn_output": out_key,
+                    "ffn_down": down_key,
                     "ctx_mix": _f32_tensor(tensors[prefix + "ctx_mix.weight"]),
                     "ctx_norm": _f32_tensor(tensors[prefix + "ctx_norm.weight"]),
                     "attn_k_ctx_norm": _f32_tensor(tensors[prefix + "attn_k_ctx_norm.weight"]),
@@ -111,12 +124,12 @@ class DSparkDrafter:
         self.output_norm = _f32_tensor(tensors["output_norm.weight"])
         self.mask_embd = _f32_tensor(tensors["mask_embd.weight"])  # [7, 2304]
 
-        # Markov RNN head: keep markov_w1 (98 MiB, 1-row lookup) on CPU, and pack
+        # Markov RNN head: keep pinned markov_w1 (98 MiB, 1-row lookup) on CPU, and pack
         # markov_w2 [200058, 256] as ggml Q8_0 (51.9 MiB vs 97.7 MiB BF16) to save VRAM.
         # Rejection sampling is exact regardless of drafter precision.
         self.markov_ctx_mix = _f32_tensor(tensors["markov_ctx_mix.weight"])
         self.markov_ctx_norm = _f32_tensor(tensors["markov_ctx_norm.weight"])
-        self.markov_w1_cpu = _bf16_tensor(tensors["markov_w1.weight"], "cpu")  # [200058, 256]
+        self.markov_w1_cpu = _bf16_tensor(tensors["markov_w1.weight"], "cpu").pin_memory()  # [200058, 256]
         markov_w2_cpu = _bf16_tensor(tensors["markov_w2.weight"], "cpu")  # [200058, 256]
         store.add_q8_weight(
             "dspark.markov_w2.weight",
@@ -139,12 +152,18 @@ class DSparkDrafter:
         self.rope_cos = freqs.cos().unsqueeze(1)  # [pos, 1, 64]
         self.rope_sin = freqs.sin().unsqueeze(1)  # [pos, 1, 64]
 
+        self._graph_stream = torch.cuda.Stream()
+        self._graph_pool = torch.cuda.graph_pool_handle()
+        self._bb_plans = {}
+        self._inject_plans = {}
+        self._markov_plan = None
         self.reset()
 
     def reset(self):
         # Lazy-growing FP16 KV caches for the 3 DSpark layers: [1, 8, cap, 128].
         self.k_cache = [None] * DSPARK_NUM_LAYERS
         self.v_cache = [None] * DSPARK_NUM_LAYERS
+        self._bb_plans.clear()
         self.ctx_len = 0
         self.last_f_rnn = None
         if torch.cuda.is_available():
@@ -154,31 +173,84 @@ class DSparkDrafter:
         cur_cap = 0 if self.k_cache[0] is None else self.k_cache[0].shape[2]
         if needed <= cur_cap:
             return
+        self._bb_plans.clear()
         new_cap = min(self.max_ctx + 16, ((needed + 511) // 512) * 512)
         for il in range(DSPARK_NUM_LAYERS):
-            # Replace K and V sequentially so old tensors are released before allocating the next.
-            new_k = torch.empty((1, DSPARK_KV_HEADS, new_cap, DSPARK_HEAD_DIM), dtype=torch.float16, device="cuda")
+            # Zero-initialized so masked tail slots in graphed SDPA never hold NaN garbage.
+            new_k = torch.zeros((1, DSPARK_KV_HEADS, new_cap, DSPARK_HEAD_DIM), dtype=torch.float16, device="cuda")
             if self.ctx_len > 0 and self.k_cache[il] is not None:
                 new_k[:, :, : self.ctx_len, :].copy_(self.k_cache[il][:, :, : self.ctx_len, :])
             self.k_cache[il] = new_k
-            new_v = torch.empty((1, DSPARK_KV_HEADS, new_cap, DSPARK_HEAD_DIM), dtype=torch.float16, device="cuda")
+            new_v = torch.zeros((1, DSPARK_KV_HEADS, new_cap, DSPARK_HEAD_DIM), dtype=torch.float16, device="cuda")
             if self.ctx_len > 0 and self.v_cache[il] is not None:
                 new_v[:, :, : self.ctx_len, :].copy_(self.v_cache[il][:, :, : self.ctx_len, :])
             self.v_cache[il] = new_v
 
-    def _apply_rope_neox(self, x: torch.Tensor, pos_start: int) -> torch.Tensor:
-        # x: [T, heads, 128] FP32
-        t = x.shape[0]
-        cos = self.rope_cos[pos_start : pos_start + t]  # [T, 1, 64]
-        sin = self.rope_sin[pos_start : pos_start + t]
+    @staticmethod
+    def _apply_rope_cs(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         x1 = x[..., : DSPARK_HEAD_DIM // 2]
         x2 = x[..., DSPARK_HEAD_DIM // 2 :]
         return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
+
+    def _apply_rope_neox(self, x: torch.Tensor, pos_start: int) -> torch.Tensor:
+        t = x.shape[0]
+        return self._apply_rope_cs(
+            x,
+            self.rope_cos[pos_start : pos_start + t],
+            self.rope_sin[pos_start : pos_start + t],
+        )
 
     def _q8_proj(self, name: str, x: torch.Tensor) -> torch.Tensor:
         # x: [T, width] FP32 contiguous -> [T, out] FP32
         y = self.store.matmul(name, x.unsqueeze(1).contiguous(), None)
         return y.squeeze(1)
+
+    def _run_inject_body(self, feats_f, cos, sin, f_rnn_out, k_outs, v_outs):
+        last_mix = torch.einsum("i,id->d", self.markov_ctx_mix, feats_f[-1])
+        f_rnn_out.copy_(_rms_norm(last_mix, self.markov_ctx_norm))
+        t_len = feats_f.shape[0]
+        for il, lw in enumerate(self.layer_weights):
+            mixed = torch.einsum("i,tid->td", lw["ctx_mix"], feats_f)
+            cur = _rms_norm(mixed, lw["ctx_norm"])
+            kv = self._q8_proj(lw["attn_kv_ctx"], cur)
+            k, v = kv.split(lw["kv_ctx_widths"], dim=-1)
+            k = _rms_norm(k.view(t_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM), lw["attn_k_ctx_norm"])
+            k = self._apply_rope_cs(k, cos, sin)
+            v = v.view(t_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM)
+            k_outs[il].copy_(k.transpose(0, 1).half())
+            v_outs[il].copy_(v.transpose(0, 1).half())
+
+    def _get_inject_plan(self, t_len: int):
+        plan = self._inject_plans.get(t_len)
+        if plan is not None:
+            return plan
+        feats_buf = torch.empty((t_len, 4, DSPARK_HIDDEN), dtype=torch.float32, device="cuda")
+        cos_buf = torch.empty((t_len, 1, DSPARK_HEAD_DIM // 2), dtype=torch.float32, device="cuda")
+        sin_buf = torch.empty((t_len, 1, DSPARK_HEAD_DIM // 2), dtype=torch.float32, device="cuda")
+        f_rnn_out = torch.empty((DSPARK_HIDDEN,), dtype=torch.float32, device="cuda")
+        k_outs = [
+            torch.empty((DSPARK_KV_HEADS, t_len, DSPARK_HEAD_DIM), dtype=torch.float16, device="cuda")
+            for _ in range(DSPARK_NUM_LAYERS)
+        ]
+        v_outs = [
+            torch.empty((DSPARK_KV_HEADS, t_len, DSPARK_HEAD_DIM), dtype=torch.float16, device="cuda")
+            for _ in range(DSPARK_NUM_LAYERS)
+        ]
+        # Warmup once outside graph
+        self._run_inject_body(feats_buf, cos_buf, sin_buf, f_rnn_out, k_outs, v_outs)
+        g = torch.cuda.CUDAGraph()
+        self._graph_stream.wait_stream(torch.cuda.current_stream())
+        self.store.record_loop(True)
+        try:
+            with torch.cuda.graph(
+                g, stream=self._graph_stream, pool=self._graph_pool, capture_error_mode="thread_local"
+            ):
+                self._run_inject_body(feats_buf, cos_buf, sin_buf, f_rnn_out, k_outs, v_outs)
+        finally:
+            self.store.record_loop(False)
+        plan = (g, feats_buf, cos_buf, sin_buf, f_rnn_out, k_outs, v_outs)
+        self._inject_plans[t_len] = plan
+        return plan
 
     @torch.inference_mode()
     def inject(self, feats: torch.Tensor, pos_start: int):
@@ -186,28 +258,152 @@ class DSparkDrafter:
         t_len = feats.shape[0]
         if t_len == 0:
             return
+        self._ensure_kv_capacity(pos_start + t_len + DSPARK_BLOCK_SIZE)
+        if t_len <= DSPARK_BLOCK_SIZE:
+            g, feats_buf, cos_buf, sin_buf, f_rnn_out, k_outs, v_outs = self._get_inject_plan(t_len)
+            feats_buf.copy_(feats.float())
+            cos_buf.copy_(self.rope_cos[pos_start : pos_start + t_len])
+            sin_buf.copy_(self.rope_sin[pos_start : pos_start + t_len])
+            g.replay()
+            self.last_f_rnn = f_rnn_out
+            for il in range(DSPARK_NUM_LAYERS):
+                self.k_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(k_outs[il])
+                self.v_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(v_outs[il])
+            self.ctx_len = pos_start + t_len
+            return
+
         feats_f = feats.float()
-        # Update f_rnn for the last injected position (= pos_start + t_len - 1).
         last_mix = torch.einsum("i,id->d", self.markov_ctx_mix, feats_f[-1])
         self.last_f_rnn = _rms_norm(last_mix, self.markov_ctx_norm)
-
-        self._ensure_kv_capacity(pos_start + t_len)
         for il, lw in enumerate(self.layer_weights):
             mixed = torch.einsum("i,tid->td", lw["ctx_mix"], feats_f)
             cur = _rms_norm(mixed, lw["ctx_norm"])
-            k = self._q8_proj(lw["attn_k_ctx"], cur).view(t_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM)
-            v = self._q8_proj(lw["attn_v_ctx"], cur).view(t_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM)
-            k = _rms_norm(k, lw["attn_k_ctx_norm"])
+            kv = self._q8_proj(lw["attn_kv_ctx"], cur)
+            k, v = kv.split(lw["kv_ctx_widths"], dim=-1)
+            k = _rms_norm(k.view(t_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM), lw["attn_k_ctx_norm"])
             k = self._apply_rope_neox(k, pos_start)
-            # Store as [1, 8, T, 128] FP16
+            v = v.view(t_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM)
             self.k_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(k.transpose(0, 1).half())
             self.v_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(v.transpose(0, 1).half())
         self.ctx_len = pos_start + t_len
 
-    def _anchor_embed(self, token_id: int) -> torch.Tensor:
+    def _anchor_embed_raw(self, token_id: int) -> torch.Tensor:
         row = self.embed_tensor.data[token_id : token_id + 1]
-        emb = torch.from_numpy(self.embed_dequant(row, self.embed_tensor.tensor_type).copy()).cuda()
-        return _rms_norm(emb, self.token_embd_norm)  # [1, 2304]
+        return torch.from_numpy(self.embed_dequant(row, self.embed_tensor.tensor_type).copy())
+
+    def _run_bb_body(
+        self,
+        anchor_buf: torch.Tensor,
+        cos_buf: torch.Tensor,
+        sin_buf: torch.Tensor,
+        mask_full: torch.Tensor,
+        mask_swa: torch.Tensor,
+        draft_hidden_out: torch.Tensor,
+        n_draft: int,
+        kv_len: int,
+    ):
+        block_len = 1 + n_draft
+        anchor = _rms_norm(anchor_buf, self.token_embd_norm)
+        inp = torch.cat([anchor, self.mask_embd[:n_draft]], dim=0)  # [B, 2304]
+        scale = 1.0 / math.sqrt(DSPARK_HEAD_DIM)
+        tail_start = kv_len - block_len
+        for il, lw in enumerate(self.layer_weights):
+            h = _rms_norm(inp, lw["attn_norm"])
+            qkv = self._q8_proj(lw["attn_qkv"], h)
+            q, k_blk, v_blk = qkv.split(lw["qkv_widths"], dim=-1)
+            q = _rms_norm(q.view(block_len, DSPARK_HEADS, DSPARK_HEAD_DIM), lw["attn_q_norm"])
+            k_blk = _rms_norm(k_blk.view(block_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM), lw["attn_k_norm"])
+            v_blk = v_blk.view(block_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM)
+            q = self._apply_rope_cs(q, cos_buf, sin_buf)
+            k_blk = self._apply_rope_cs(k_blk, cos_buf, sin_buf)
+
+            self.k_cache[il][0, :, tail_start:kv_len, :].copy_(k_blk.transpose(0, 1).half())
+            self.v_cache[il][0, :, tail_start:kv_len, :].copy_(v_blk.transpose(0, 1).half())
+            k_slice = self.k_cache[il][:, :, :kv_len, :]
+            v_slice = self.v_cache[il][:, :, :kv_len, :]
+            q_half = q.transpose(0, 1).unsqueeze(0).half()
+            mask = mask_swa if DSPARK_SWA_PATTERN[il] else mask_full
+            attn = F.scaled_dot_product_attention(
+                q_half, k_slice, v_slice, attn_mask=mask, is_causal=False, scale=scale, enable_gqa=True
+            )
+            attn_flat = attn[0].transpose(0, 1).reshape(block_len, DSPARK_HEADS * DSPARK_HEAD_DIM).float()
+            ffn_inp = inp + self._q8_proj(lw["attn_output"], attn_flat)
+
+            h2 = _rms_norm(ffn_inp, lw["ffn_norm"])
+            gu = self._q8_proj(lw["ffn_gate_up"], h2)
+            gate, up = gu.split(lw["gate_up_widths"], dim=-1)
+            inp = ffn_inp + self._q8_proj(lw["ffn_down"], F.silu(gate) * up)
+
+        hidden = _rms_norm(inp, self.output_norm)
+        draft_hidden_out.copy_(hidden[1:])
+
+    def _get_bb_plan(self, n_draft: int, kv_len: int):
+        key = (n_draft, kv_len)
+        plan = self._bb_plans.get(key)
+        if plan is not None:
+            return plan
+        block_len = 1 + n_draft
+        anchor_buf = torch.zeros((1, DSPARK_HIDDEN), dtype=torch.float32, device="cuda")
+        cos_buf = torch.ones((block_len, 1, DSPARK_HEAD_DIM // 2), dtype=torch.float32, device="cuda")
+        sin_buf = torch.zeros((block_len, 1, DSPARK_HEAD_DIM // 2), dtype=torch.float32, device="cuda")
+        mask_full = torch.zeros((1, 1, 1, kv_len), dtype=torch.float16, device="cuda")
+        mask_swa = torch.zeros((1, 1, 1, kv_len), dtype=torch.float16, device="cuda")
+        draft_hidden_out = torch.empty((n_draft, DSPARK_HIDDEN), dtype=torch.float32, device="cuda")
+        self._run_bb_body(
+            anchor_buf, cos_buf, sin_buf, mask_full, mask_swa, draft_hidden_out, n_draft, kv_len
+        )
+        g = torch.cuda.CUDAGraph()
+        self._graph_stream.wait_stream(torch.cuda.current_stream())
+        self.store.record_loop(True)
+        try:
+            with torch.cuda.graph(
+                g, stream=self._graph_stream, pool=self._graph_pool, capture_error_mode="thread_local"
+            ):
+                self._run_bb_body(
+                    anchor_buf, cos_buf, sin_buf, mask_full, mask_swa, draft_hidden_out, n_draft, kv_len
+                )
+        finally:
+            self.store.record_loop(False)
+        plan = (g, anchor_buf, cos_buf, sin_buf, mask_full, mask_swa, draft_hidden_out)
+        self._bb_plans[key] = plan
+        return plan
+
+    def _run_markov_step(self, state_buf, w1_buf, dh_buf, f_rnn_buf, base_buf, logits_out):
+        joint_in = torch.cat(
+            [state_buf.bfloat16(), w1_buf, dh_buf.bfloat16(), f_rnn_buf.bfloat16()], dim=0
+        )
+        joint = F.linear(joint_in, self.joint_proj_w).float() + self.joint_proj_b
+        g_raw, c_raw, m_raw = joint.chunk(3, dim=0)
+        gate = torch.sigmoid(g_raw)
+        cand = torch.tanh(c_raw)
+        state_buf.copy_(gate * state_buf + (1.0 - gate) * cand)
+        markov = torch.tanh(m_raw)
+        bias = self._q8_proj("dspark.markov_w2.weight", markov.unsqueeze(0))[0] + self.markov_w2_b
+        logits_out.copy_(torch.tanh((base_buf + bias) * (1.0 / DSPARK_SOFTCAP)) * DSPARK_SOFTCAP)
+
+    def _get_markov_plan(self):
+        if self._markov_plan is not None:
+            return self._markov_plan
+        rank = self.markov_w1_cpu.shape[1]
+        state_buf = torch.zeros(rank, dtype=torch.float32, device="cuda")
+        w1_buf = torch.zeros(rank, dtype=torch.bfloat16, device="cuda")
+        dh_buf = torch.zeros(DSPARK_HIDDEN, dtype=torch.float32, device="cuda")
+        f_rnn_buf = torch.zeros(DSPARK_HIDDEN, dtype=torch.float32, device="cuda")
+        base_buf = torch.zeros(DSPARK_VOCAB, dtype=torch.float32, device="cuda")
+        logits_out = torch.empty(DSPARK_VOCAB, dtype=torch.float32, device="cuda")
+        self._run_markov_step(state_buf, w1_buf, dh_buf, f_rnn_buf, base_buf, logits_out)
+        g = torch.cuda.CUDAGraph()
+        self._graph_stream.wait_stream(torch.cuda.current_stream())
+        self.store.record_loop(True)
+        try:
+            with torch.cuda.graph(
+                g, stream=self._graph_stream, pool=self._graph_pool, capture_error_mode="thread_local"
+            ):
+                self._run_markov_step(state_buf, w1_buf, dh_buf, f_rnn_buf, base_buf, logits_out)
+        finally:
+            self.store.record_loop(False)
+        self._markov_plan = (g, state_buf, w1_buf, dh_buf, f_rnn_buf, base_buf, logits_out)
+        return self._markov_plan
 
     @torch.inference_mode()
     def draft(
@@ -221,9 +417,8 @@ class DSparkDrafter:
         """Draft up to `n_draft` tokens (1 <= n_draft <= 7) starting after `anchor_token` at `pos0`.
 
         When `conf_threshold > 0`, applies a 100% lossless distribution-entropy confidence gate
-        (`exp(-H(q_i)) >= conf_threshold`, evaluated before sampling slot `i`) at verify-bucket
-        boundaries (`N in {1, 2, 4, 8}`), breaking out of the Markov RNN loop early on uncertain
-        tokens to avoid wasted target CPU expert misses.
+        at verify-bucket boundaries (`{4, 8}`), breaking out of the Markov RNN loop early on
+        uncertain tokens to avoid wasted target CPU expert misses.
 
         Returns (draft_tokens: list[int], draft_probs: list[torch.Tensor | None]).
         """
@@ -233,51 +428,36 @@ class DSparkDrafter:
             raise RuntimeError(f"DSpark context out of sync: pos0={pos0}, ctx_len={self.ctx_len}")
 
         block_len = 1 + n_draft
-        anchor_emb = self._anchor_embed(anchor_token)
-        inp = torch.cat([anchor_emb, self.mask_embd[:n_draft]], dim=0)  # [B, 2304]
+        self._ensure_kv_capacity(pos0 + block_len)
+        kv_len = self.k_cache[0].shape[2]
+        g_bb, anchor_buf, cos_buf, sin_buf, mask_full, mask_swa, draft_hidden = self._get_bb_plan(
+            n_draft, kv_len
+        )
 
-        scale = 1.0 / math.sqrt(DSPARK_HEAD_DIM)
-        for il, lw in enumerate(self.layer_weights):
-            h = _rms_norm(inp, lw["attn_norm"])
-            q = self._q8_proj(lw["attn_q"], h).view(block_len, DSPARK_HEADS, DSPARK_HEAD_DIM)
-            k_blk = self._q8_proj(lw["attn_k"], h).view(block_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM)
-            v_blk = self._q8_proj(lw["attn_v"], h).view(block_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM)
+        anchor_buf.copy_(self._anchor_embed_raw(anchor_token))
+        cos_buf.copy_(self.rope_cos[pos0 : pos0 + block_len])
+        sin_buf.copy_(self.rope_sin[pos0 : pos0 + block_len])
 
-            q = _rms_norm(q, lw["attn_q_norm"])
-            k_blk = _rms_norm(k_blk, lw["attn_k_norm"])
-            q = self._apply_rope_neox(q, pos0)
-            k_blk = self._apply_rope_neox(k_blk, pos0)
+        tail_start = kv_len - block_len
+        swa_lo = max(0, pos0 - (DSPARK_SWA_WINDOW - 1))
+        mask_full.fill_(float("-inf"))
+        if pos0 > 0:
+            mask_full[..., :pos0].zero_()
+        mask_full[..., tail_start:].zero_()
+        mask_swa.fill_(float("-inf"))
+        if pos0 > swa_lo:
+            mask_swa[..., swa_lo:pos0].zero_()
+        mask_swa[..., tail_start:].zero_()
 
-            # Context slice: SWA layers attend to [max(0, pos0 - 1024) .. pos0), uniform across block.
-            ctx_start = max(0, pos0 - (DSPARK_SWA_WINDOW - 1)) if DSPARK_SWA_PATTERN[il] else 0
-            k_ctx = self.k_cache[il][:, :, ctx_start:pos0, :]
-            v_ctx = self.v_cache[il][:, :, ctx_start:pos0, :]
-            k_all = torch.cat([k_ctx, k_blk.transpose(0, 1).unsqueeze(0).half()], dim=2)
-            v_all = torch.cat([v_ctx, v_blk.transpose(0, 1).unsqueeze(0).half()], dim=2)
-            q_half = q.transpose(0, 1).unsqueeze(0).half()
-
-            # Bidirectional (non-causal) attention over [ctx_slice, block].
-            attn = F.scaled_dot_product_attention(
-                q_half, k_all, v_all, attn_mask=None, is_causal=False, scale=scale, enable_gqa=True
-            )
-            attn_flat = attn[0].transpose(0, 1).reshape(block_len, DSPARK_HEADS * DSPARK_HEAD_DIM).float()
-            ffn_inp = inp + self._q8_proj(lw["attn_output"], attn_flat)
-
-            h2 = _rms_norm(ffn_inp, lw["ffn_norm"])
-            gate = self._q8_proj(lw["ffn_gate"], h2)
-            up = self._q8_proj(lw["ffn_up"], h2)
-            inp = ffn_inp + self._q8_proj(lw["ffn_down"], F.silu(gate) * up)
-
-        hidden = _rms_norm(inp, self.output_norm)  # [B, 2304]
+        g_bb.replay()
         # Shared target lm_head on positions 1..n_draft only (slot 0 is anchor, not drafted).
-        draft_hidden = hidden[1:]  # [n_draft, 2304]
         base = self.lm_head(draft_hidden)[:, :DSPARK_VOCAB]  # [n_draft, 200058] uncapped
 
-        # Markov RNN head chained across positions 1..n_draft.
+        # Markov RNN head chained across positions 1..n_draft (CUDA-graphed per step).
+        g_mk, state_buf, w1_buf, dh_buf, f_rnn_buf, base_buf, logits_out = self._get_markov_plan()
+        state_buf.zero_()
+        f_rnn_buf.copy_(self.last_f_rnn)
         prev = anchor_token
-        rank = self.markov_w1_cpu.shape[1]
-        state = torch.zeros(rank, device="cuda", dtype=torch.float32)
-        f_rnn = self.last_f_rnn
         draft_tokens = []
         draft_probs = []
 
@@ -289,30 +469,23 @@ class DSparkDrafter:
         cum_q = 1.0
 
         for i in range(n_draft):
-            w1_prev = self.markov_w1_cpu[prev].to(device="cuda", dtype=torch.float32)
-            joint_in = torch.cat([state, w1_prev, draft_hidden[i], f_rnn], dim=0)  # [5120]
-            joint = F.linear(joint_in.bfloat16(), self.joint_proj_w).float() + self.joint_proj_b
-            g_raw, c_raw, m_raw = joint.chunk(3, dim=0)
-            gate = torch.sigmoid(g_raw)
-            cand = torch.tanh(c_raw)
-            state = gate * state + (1.0 - gate) * cand
-            markov = torch.tanh(m_raw)
-
-            bias = self._q8_proj("dspark.markov_w2.weight", markov.unsqueeze(0))[0] + self.markov_w2_b
-            logits = torch.tanh((base[i] + bias) * (1.0 / DSPARK_SOFTCAP)) * DSPARK_SOFTCAP
+            w1_buf.copy_(self.markov_w1_cpu[prev], non_blocking=True)
+            dh_buf.copy_(draft_hidden[i])
+            base_buf.copy_(base[i])
+            g_mk.replay()
 
             if temperature <= 0.0:
                 if gate_slot >= 0:
-                    max_p = F.softmax(logits, dim=-1).max().item()
+                    max_p = F.softmax(logits_out, dim=-1).max().item()
                     if i == gate_slot and cum_q * max_p < conf_threshold:
                         break
                     if i < gate_slot:
                         cum_q *= max_p
-                tok = int(torch.argmax(logits).item())
+                tok = int(torch.argmax(logits_out).item())
                 draft_tokens.append(tok)
                 draft_probs.append(None)
             else:
-                scaled = logits / temperature
+                scaled = logits_out / temperature
                 probs = F.softmax(scaled, dim=-1)
                 if i == gate_slot and cum_q * probs.max().item() < conf_threshold:
                     break

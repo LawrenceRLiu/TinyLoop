@@ -162,6 +162,8 @@ public:
         d["stage_hit_rate"] = s.total_assignments ? static_cast<double>(s.stage_hits) / s.total_assignments : 0.0;
         d["total_layers"] = s.total_layers;
         d["zero_miss_layers"] = s.zero_miss_layers;
+        d["cpu_active_tokens"] = s.cpu_active_tokens;
+        d["cpu_unique_misses"] = s.cpu_unique_misses;
         d["promotions_enqueued"] = s.promotions_enqueued;
         d["d2d_promotions"] = s.d2d_promotions;
         d["prefetches_enqueued"] = s.prefetches_enqueued;
@@ -230,6 +232,28 @@ public:
                 off == 0 ? tail_cands : 0);
         }
         return output;
+    }
+
+    void cached_experts_raw(int layer_idx, int tokens,
+                            uintptr_t x_ptr, uintptr_t ids_ptr, uintptr_t routing_ptr,
+                            uintptr_t out_ptr, float gate_cap, float up_cap,
+                            uintptr_t stream_ptr,
+                            int visit_idx = -1,
+                            int pred_dst_visit = -1, int pred_dst_layer = -1,
+                            uintptr_t pred_ids_ptr = 0, int num_pred = 0, int prefetch_k = 0,
+                            uintptr_t tail_pred_ids_ptr = 0, int tail_cands = 0) {
+        if (!expert_cache) throw std::runtime_error("Dynamic expert cache not initialized");
+        expert_cache->forward(
+            layer_idx, tokens,
+            reinterpret_cast<const float *>(x_ptr),
+            reinterpret_cast<const int32_t *>(ids_ptr),
+            reinterpret_cast<const float *>(routing_ptr),
+            reinterpret_cast<float *>(out_ptr),
+            gate_cap, up_cap,
+            reinterpret_cast<cudaStream_t>(stream_ptr),
+            visit_idx, pred_dst_visit, pred_dst_layer,
+            reinterpret_cast<const int32_t *>(pred_ids_ptr), num_pred, prefetch_k,
+            reinterpret_cast<const int32_t *>(tail_pred_ids_ptr), tail_cands);
     }
 
     void add_q8_weight(const std::string & name, const std::string & raw, int64_t ne0, int64_t ne1) {

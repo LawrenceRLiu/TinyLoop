@@ -52,6 +52,7 @@ class DecodeKV(HalfKV):
         gather=None,
         write_batch=None,
         gather_batch=None,
+        rollback_conv=None,
         spec_ring_pad=0,
     ):
         super().__init__(config, fp16_output=fp16_output)
@@ -59,6 +60,7 @@ class DecodeKV(HalfKV):
         self.gather = gather
         self.write_batch = write_batch
         self.gather_batch = gather_batch
+        self.rollback_conv = rollback_conv
         self.spec_ring_pad = spec_ring_pad
         self.slots = {}
         self.enabled = False
@@ -69,9 +71,12 @@ class DecodeKV(HalfKV):
         self.loop_warmup = 0
         self.loop_replays = 0
         self.attention_plans = {}
+        self.fused_plans = {}
+        self.fused_warmed = set()
         self.attention_replays = 0
         self.recording_conv_snapshots = False
         self.conv_snapshots = {}
+        self._rollback_table = None
         self._gather_bufs = {}
 
     def _mirror(self, window):
@@ -140,7 +145,37 @@ class DecodeKV(HalfKV):
     def rollback_to(self, new_seen, keep_index, block_tokens):
         for layer_idx in self.slots:
             self.advance_slot_to(layer_idx, new_seen)
-        if keep_index + 1 < block_tokens:
+        if keep_index + 1 < block_tokens and self.conv_snapshots:
+            if self.rollback_conv is not None:
+                n_snaps = len(self.conv_snapshots)
+                table = self._rollback_table
+                if table is None or table[0] != n_snaps:
+                    dsts, srcs, lens = [], [], []
+                    device = None
+                    for (layer_idx, conv_idx), snap in self.conv_snapshots.items():
+                        state = self.get_conv_state(layer_idx, state_idx=conv_idx)
+                        if state is not None:
+                            device = state.device
+                            dsts.append(state[0].data_ptr())
+                            srcs.append(snap.data_ptr())
+                            lens.append(state[0].numel() // 4)
+                    if dsts:
+                        t_dst = torch.tensor(dsts, dtype=torch.int64, device=device)
+                        t_src = torch.tensor(srcs, dtype=torch.int64, device=device)
+                        t_len = torch.tensor(lens, dtype=torch.int32, device=device)
+                        table = (n_snaps, len(dsts), t_dst, t_src, t_len, device)
+                        self._rollback_table = table
+                if table is not None:
+                    _, count, t_dst, t_src, t_len, device = table
+                    self.rollback_conv(
+                        t_dst.data_ptr(),
+                        t_src.data_ptr(),
+                        t_len.data_ptr(),
+                        count,
+                        keep_index,
+                        torch.cuda.current_stream(device).cuda_stream,
+                    )
+                    return
             for (layer_idx, conv_idx), snap in self.conv_snapshots.items():
                 state = self.get_conv_state(layer_idx, state_idx=conv_idx)
                 if state is not None:
@@ -237,9 +272,10 @@ class DecodeKV(HalfKV):
             or getattr(layer, "record_past", False)
         ):
             self.slots.pop(layer_idx, None)
-            if self.loop_plan is not None or self.attention_plans:
+            if self.loop_plan is not None or self.attention_plans or self.fused_plans:
                 self.loop_plan = None
                 self.attention_plans.clear()
+                self.fused_plans.clear()
                 self.loop_warmup = 0
             return super().update(key_states, value_states, layer_idx, **kwargs)
 
@@ -255,10 +291,13 @@ class DecodeKV(HalfKV):
                 # The layer's current views retain the old KV while growing.
                 # Drop the slot so the old keys can be freed before growing values.
                 if self.spec_ring_pad > 0 and (
-                    self.loop_plan is not None or self.attention_plans
+                    self.loop_plan is not None
+                    or self.attention_plans
+                    or self.fused_plans
                 ):
                     self.loop_plan = None
                     self.attention_plans.clear()
+                    self.fused_plans.clear()
                     self.loop_warmup = 0
                 self.slots.pop(layer_idx, None)
                 slot = None

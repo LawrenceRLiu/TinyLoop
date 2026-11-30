@@ -40,6 +40,22 @@ cudaError_t inkling_combine_experts(const float * down, const int * ids, const f
                                     int tokens, cudaStream_t stream);
 cudaError_t inkling_add_f32(float * dst, const float * src, int count, cudaStream_t stream);
 
+void cpu_moe_nvfp4_grouped(
+    const void * w1_base, size_t w1_stride,
+    const void * w2_base, size_t w2_stride,
+    const float * up_scale, const float * down_scale,
+    const float * h_x,
+    const int32_t * cpu_ids_local,
+    const float * h_routing,
+    float * h_miss_out,
+    int tokens,
+    float gate_cap, float up_cap,
+    int n_threads,
+    int * out_active_tokens,
+    int * out_unique_misses,
+    int * out_lo_tok,
+    int * out_span_tok);
+
 class ExpertCache {
 public:
     static constexpr int NUM_LAYERS = 24;
@@ -62,6 +78,8 @@ public:
         uint64_t cpu_misses = 0;
         uint64_t total_layers = 0;
         uint64_t zero_miss_layers = 0;
+        uint64_t cpu_active_tokens = 0;
+        uint64_t cpu_unique_misses = 0;
         uint64_t promotions_enqueued = 0;
         uint64_t d2d_promotions = 0;
         uint64_t prefetches_enqueued = 0;
@@ -84,6 +102,7 @@ private:
         int layer = -1;
         int expert = -1;
         uint64_t last_step = 0;
+        uint64_t last_use_seq = 0;
         cudaEvent_t use_done = nullptr;
         cudaEvent_t copy_done = nullptr;
         bool copy_pending = false;
@@ -191,6 +210,10 @@ private:
     int32_t * h_tail_pred_ids = nullptr;
     GroupedMoePlan * h_plan = nullptr;
 
+    static constexpr int LAYER_EVENT_RING = 64;
+    std::array<cudaEvent_t, LAYER_EVENT_RING> layer_done_events{};
+    std::atomic<uint64_t> layer_done_seq{0};
+
     cudaStream_t d2h_stream = nullptr;
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t router_ready = nullptr;
@@ -267,6 +290,17 @@ private:
         }
     }
 
+    void wait_slot_unused(cudaStream_t dst_stream, const Slot & slot) const {
+        const uint64_t seq = slot.last_use_seq;
+        const uint64_t cur = layer_done_seq.load(std::memory_order_acquire);
+        if (seq > 0 && cur >= seq && (cur - seq) < static_cast<uint64_t>(LAYER_EVENT_RING - 4)) {
+            check(cudaStreamWaitEvent(dst_stream, layer_done_events[seq & (LAYER_EVENT_RING - 1)], 0));
+        }
+        if (enable_staging && slot.use_done) {
+            check(cudaStreamWaitEvent(dst_stream, slot.use_done, 0));
+        }
+    }
+
     void issue_zero_copy_dma(int slab_idx, int slot_idx, int layer_idx, int expert_idx) {
         auto & slab = slabs[slab_idx];
         auto & slot = slab.slots[slot_idx];
@@ -277,7 +311,7 @@ private:
                                  static_cast<size_t>(expert_idx) * layer.w2_stride;
 
         // Hardware-order after any prior GPU compute reading this slot; zero CPU stall.
-        check(cudaStreamWaitEvent(copy_stream, slot.use_done, 0));
+        wait_slot_unused(copy_stream, slot);
         check(cudaMemcpyAsync(slab.w1_ptr(slot_idx), src_w1, slab.w1_stride,
                               cudaMemcpyHostToDevice, copy_stream));
         check(cudaMemcpyAsync(slab.w2_ptr(slot_idx), src_w2, slab.w2_stride,
@@ -596,6 +630,9 @@ public:
         check(cudaStreamCreateWithFlags(&d2h_stream, cudaStreamNonBlocking));
         check(cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking));
         check(cudaEventCreateWithFlags(&router_ready, cudaEventDisableTiming));
+        for (auto & ev : layer_done_events) {
+            check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        }
         auto dev = ggml_backend_get_device(gpu);
         ggml_ready.reset(ggml_backend_event_new(dev));
         ggml_done.reset(ggml_backend_event_new(dev));
@@ -634,7 +671,7 @@ public:
                                              static_cast<size_t>(job.expert_idx) * layer.w2_stride;
                     std::memcpy(h_promo_buf, src_w1, slab.w1_stride);
                     std::memcpy(h_promo_buf + slab.w1_stride, src_w2, slab.w2_stride);
-                    cudaStreamWaitEvent(copy_stream, slot.use_done, 0);
+                    wait_slot_unused(copy_stream, slot);
                     cudaMemcpyAsync(slab.w1_ptr(job.slot_idx), h_promo_buf, slab.w1_stride,
                                     cudaMemcpyHostToDevice, copy_stream);
                     cudaMemcpyAsync(slab.w2_ptr(job.slot_idx), h_promo_buf + slab.w1_stride,
@@ -667,6 +704,9 @@ public:
                 if (s.use_done) cudaEventDestroy(s.use_done);
                 if (s.copy_done) cudaEventDestroy(s.copy_done);
             }
+        }
+        for (auto & ev : layer_done_events) {
+            if (ev) cudaEventDestroy(ev);
         }
         if (router_ready) cudaEventDestroy(router_ready);
         if (copy_stream) cudaStreamDestroy(copy_stream);
@@ -760,10 +800,12 @@ public:
         const int la2_cands = std::min(num_pred_cands, MAX_PRED_CANDS);
         const int tail_cands = std::min(tail_cands_per_blk, MAX_PRED_CANDS);
 
-        // 1. Copy ids + routing + optional predicted IDs in ONE sync.
+        // 1. Copy ids + routing + x (36 KB @ N=4, <1.5 us on PCIe 4.0) in ONE sync.
         check(cudaMemcpyAsync(h_ids, d_orig_ids, total_slots * sizeof(int32_t),
                               cudaMemcpyDeviceToHost, stream));
         check(cudaMemcpyAsync(h_routing, d_orig_routing, total_slots * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        check(cudaMemcpyAsync(h_x, d_x, tokens * WIDTH * sizeof(float),
                               cudaMemcpyDeviceToHost, stream));
         if (have_la2) {
             check(cudaMemcpyAsync(h_pred_ids, d_pred_ids, la2_cands * sizeof(int32_t),
@@ -927,8 +969,11 @@ public:
                 d_down, d_orig_ids, layer.down_scale_gpu,
                 routing_ptr, d_output, WIDTH, tokens, stream));
 
+            // One cudaEventRecord per layer instead of num_groups per layer (~950 fewer API calls/step).
+            const uint64_t seq = layer_done_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+            check(cudaEventRecord(layer_done_events[seq & (LAYER_EVENT_RING - 1)], stream));
             for (int g = 0; g < num_groups; ++g) {
-                check(cudaEventRecord(slab.slots[h_plan->slot[g]].use_done, stream));
+                slab.slots[h_plan->slot[g]].last_use_seq = seq;
             }
             stats.gpu_launch_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_gl0).count();
@@ -952,96 +997,143 @@ public:
             std::chrono::steady_clock::now() - t_pr0).count();
 
         // 6. Compute ONLY the remaining uncached & unstaged misses on CPU while GPU runs!
+        //    For NVFP4 layers (0..19), use our fused 1-OpenMP grouped AVX2+FMA engine
+        //    (1 weight read per unique expert + parallel activation + direct combine).
         if (miss_count > 0) {
             cpu_miss_active.store(true, std::memory_order_relaxed);
             const auto t_cpu0 = std::chrono::steady_clock::now();
-            check(cudaMemcpyAsync(h_x, d_x, tokens * WIDTH * sizeof(float),
-                                  cudaMemcpyDeviceToHost, d2h_stream));
-            check(cudaStreamSynchronize(d2h_stream));
 
-            int max_k_miss = 0;
-            int tok_miss_counts[MAX_TOKENS] = {};
-            for (int t = 0; t < tokens; ++t) {
-                int c = 0;
-                for (int k = 0; k < TOP_K; ++k) {
-                    if (cpu_ids_local[t * TOP_K + k] >= 0) ++c;
+            int lo = 0, span = tokens;
+            if (slab.w1_type == GGML_TYPE_NVFP4 && slab.w2_type == GGML_TYPE_NVFP4) {
+                int act_tok = 0, n_uniq = 0;
+                cpu_moe_nvfp4_grouped(
+                    layer.w1_cpu->data, layer.w1_stride,
+                    layer.w2_cpu->data, layer.w2_stride,
+                    layer.up_scale_host.data(), layer.down_scale_host.data(),
+                    h_x, cpu_ids_local, h_routing, h_miss_out,
+                    tokens, gate_cap, up_cap, 8,
+                    &act_tok, &n_uniq, &lo, &span);
+                stats.cpu_active_tokens += act_tok;
+                stats.cpu_unique_misses += n_uniq;
+                if (hit_count == 0 && (lo > 0 || span < tokens)) {
+                    if (lo > 0) std::memset(h_miss_out, 0, lo * WIDTH * sizeof(float));
+                    if (lo + span < tokens) {
+                        std::memset(h_miss_out + (lo + span) * WIDTH, 0,
+                                    (tokens - lo - span) * WIDTH * sizeof(float));
+                    }
                 }
-                tok_miss_counts[t] = c;
-                if (c > max_k_miss) max_k_miss = c;
-            }
-            const int compact_slots = tokens * max_k_miss;
-            int32_t compact_ids[MAX_TOKENS * TOP_K];
-            float compact_routing[MAX_TOKENS * TOP_K];
-            for (int t = 0; t < tokens; ++t) {
-                int j = 0;
-                for (int k = 0; k < TOP_K; ++k) {
-                    const int e = cpu_ids_local[t * TOP_K + k];
-                    if (e >= 0) {
-                        compact_ids[t * max_k_miss + j] = e;
-                        compact_routing[t * max_k_miss + j] = h_routing[t * TOP_K + k];
+            } else {
+                int max_k_miss = 0;
+                int active_tokens = 0;
+                int active_tok_map[MAX_TOKENS];
+                int tok_miss_counts[MAX_TOKENS] = {};
+                int uniq_exps[MAX_TOKENS * TOP_K];
+                int n_uniq = 0;
+                for (int t = 0; t < tokens; ++t) {
+                    int c = 0;
+                    for (int k = 0; k < TOP_K; ++k) {
+                        const int e = cpu_ids_local[t * TOP_K + k];
+                        if (e >= 0) {
+                            ++c;
+                            bool found = false;
+                            for (int u = 0; u < n_uniq; ++u) {
+                                if (uniq_exps[u] == e) { found = true; break; }
+                            }
+                            if (!found) uniq_exps[n_uniq++] = e;
+                        }
+                    }
+                    tok_miss_counts[t] = c;
+                    if (c > 0) {
+                        active_tok_map[active_tokens++] = t;
+                        if (c > max_k_miss) max_k_miss = c;
+                    }
+                }
+                stats.cpu_active_tokens += active_tokens;
+                stats.cpu_unique_misses += n_uniq;
+                lo = active_tok_map[0];
+                span = active_tok_map[active_tokens - 1] - lo + 1;
+
+                const int compact_slots = active_tokens * max_k_miss;
+                int32_t compact_ids[MAX_TOKENS * TOP_K];
+                float compact_routing[MAX_TOKENS * TOP_K];
+                for (int a = 0; a < active_tokens; ++a) {
+                    const int t = active_tok_map[a];
+                    int j = 0;
+                    for (int k = 0; k < TOP_K; ++k) {
+                        const int e = cpu_ids_local[t * TOP_K + k];
+                        if (e >= 0) {
+                            compact_ids[a * max_k_miss + j] = e;
+                            compact_routing[a * max_k_miss + j] = h_routing[t * TOP_K + k];
+                            ++j;
+                        }
+                    }
+                    while (j < max_k_miss) {
+                        compact_ids[a * max_k_miss + j] = -1;
+                        compact_routing[a * max_k_miss + j] = 0.0f;
                         ++j;
                     }
                 }
-                while (j < max_k_miss) {
-                    compact_ids[t * max_k_miss + j] = -1;
-                    compact_routing[t * max_k_miss + j] = 0.0f;
-                    ++j;
+
+                auto & w1_entry = cpu_w1_work[layer_idx][active_tokens][max_k_miss];
+                if (!w1_entry) w1_entry = std::make_unique<CpuWork>(layer.w1_cpu, active_tokens, 1, max_k_miss, cpu);
+                auto & w2_entry = cpu_w2_work[layer_idx][active_tokens][max_k_miss];
+                if (!w2_entry) w2_entry = std::make_unique<CpuWork>(layer.w2_cpu, active_tokens, max_k_miss, max_k_miss, cpu);
+
+                float * w1_x = static_cast<float *>(w1_entry->x->data);
+                for (int a = 0; a < active_tokens; ++a) {
+                    std::memcpy(w1_x + a * WIDTH, h_x + active_tok_map[a] * WIDTH, WIDTH * sizeof(float));
                 }
-            }
+                std::memcpy(w1_entry->ids->data, compact_ids, compact_slots * sizeof(int32_t));
+                if (ggml_backend_graph_compute(cpu, w1_entry->graph) != GGML_STATUS_SUCCESS)
+                    throw std::runtime_error("CPU miss gate_up failed");
 
-            auto & w1_entry = cpu_w1_work[layer_idx][tokens][max_k_miss];
-            if (!w1_entry) w1_entry = std::make_unique<CpuWork>(layer.w1_cpu, tokens, 1, max_k_miss, cpu);
-            auto & w2_entry = cpu_w2_work[layer_idx][tokens][max_k_miss];
-            if (!w2_entry) w2_entry = std::make_unique<CpuWork>(layer.w2_cpu, tokens, max_k_miss, max_k_miss, cpu);
-
-            std::memcpy(w1_entry->x->data, h_x, tokens * WIDTH * sizeof(float));
-            std::memcpy(w1_entry->ids->data, compact_ids, compact_slots * sizeof(int32_t));
-            if (ggml_backend_graph_compute(cpu, w1_entry->graph) != GGML_STATUS_SUCCESS)
-                throw std::runtime_error("CPU miss gate_up failed");
-
-            const float * gu_ptr = static_cast<const float *>(w1_entry->y->data);
-            float * act_ptr = static_cast<float *>(w2_entry->x->data);
-            const float inv_gcap = 1.0f / gate_cap;
-            const float inv_ucap = 1.0f / up_cap;
-            for (int slot = 0; slot < compact_slots; ++slot) {
-                const int e = compact_ids[slot];
-                if (e < 0) continue;
-                const float sc = layer.up_scale_host[e];
-                const float * gu = gu_ptr + slot * 2 * INTER;
-                float * dst = act_ptr + slot * INTER;
-                for (int c = 0; c < INTER; ++c) {
-                    const float g = gu[c] * sc;
-                    const float u = gu[INTER + c] * sc;
-                    const float sg = std::tanh(g * inv_gcap) * gate_cap;
-                    const float su = std::tanh(u * inv_ucap) * up_cap;
-                    const float sig = 1.0f / (1.0f + std::exp(-g));
-                    dst[c] = sg * sig * su;
-                }
-            }
-
-            std::memcpy(w2_entry->ids->data, compact_ids, compact_slots * sizeof(int32_t));
-            if (ggml_backend_graph_compute(cpu, w2_entry->graph) != GGML_STATUS_SUCCESS)
-                throw std::runtime_error("CPU miss down failed");
-
-            const float * dn_ptr = static_cast<const float *>(w2_entry->y->data);
-            std::memset(h_miss_out, 0, tokens * WIDTH * sizeof(float));
-            for (int t = 0; t < tokens; ++t) {
-                float * out_row = h_miss_out + t * WIDTH;
-                for (int j = 0; j < tok_miss_counts[t]; ++j) {
-                    const int slot = t * max_k_miss + j;
+                const float * gu_ptr = static_cast<const float *>(w1_entry->y->data);
+                float * act_ptr = static_cast<float *>(w2_entry->x->data);
+                const float inv_gcap = 1.0f / gate_cap;
+                const float inv_ucap = 1.0f / up_cap;
+                for (int slot = 0; slot < compact_slots; ++slot) {
                     const int e = compact_ids[slot];
-                    const float fac = layer.down_scale_host[e] * compact_routing[slot];
-                    const float * dn = dn_ptr + slot * WIDTH;
-                    for (int c = 0; c < WIDTH; ++c) {
-                        out_row[c] += dn[c] * fac;
+                    if (e < 0) continue;
+                    const float sc = layer.up_scale_host[e];
+                    const float * gu = gu_ptr + slot * 2 * INTER;
+                    float * dst = act_ptr + slot * INTER;
+                    for (int c = 0; c < INTER; ++c) {
+                        const float g = gu[c] * sc;
+                        const float u = gu[INTER + c] * sc;
+                        const float sg = std::tanh(g * inv_gcap) * gate_cap;
+                        const float su = std::tanh(u * inv_ucap) * up_cap;
+                        const float sig = 1.0f / (1.0f + std::exp(-g));
+                        dst[c] = sg * sig * su;
+                    }
+                }
+
+                std::memcpy(w2_entry->ids->data, compact_ids, compact_slots * sizeof(int32_t));
+                if (ggml_backend_graph_compute(cpu, w2_entry->graph) != GGML_STATUS_SUCCESS)
+                    throw std::runtime_error("CPU miss down failed");
+
+                const float * dn_ptr = static_cast<const float *>(w2_entry->y->data);
+                std::memset(h_miss_out, 0, tokens * WIDTH * sizeof(float));
+                for (int a = 0; a < active_tokens; ++a) {
+                    const int t = active_tok_map[a];
+                    float * out_row = h_miss_out + t * WIDTH;
+                    for (int j = 0; j < tok_miss_counts[t]; ++j) {
+                        const int slot = a * max_k_miss + j;
+                        const int e = compact_ids[slot];
+                        const float fac = layer.down_scale_host[e] * compact_routing[slot];
+                        const float * dn = dn_ptr + slot * WIDTH;
+                        for (int c = 0; c < WIDTH; ++c) {
+                            out_row[c] += dn[c] * fac;
+                        }
                     }
                 }
             }
 
             if (hit_count > 0) {
-                check(cudaMemcpyAsync(d_miss_out, h_miss_out, tokens * WIDTH * sizeof(float),
+                check(cudaMemcpyAsync(d_miss_out + lo * WIDTH, h_miss_out + lo * WIDTH,
+                                      span * WIDTH * sizeof(float),
                                       cudaMemcpyHostToDevice, stream));
-                check(inkling_add_f32(d_output, d_miss_out, tokens * WIDTH, stream));
+                check(inkling_add_f32(d_output + lo * WIDTH, d_miss_out + lo * WIDTH,
+                                      span * WIDTH, stream));
             } else {
                 check(cudaMemcpyAsync(d_output, h_miss_out, tokens * WIDTH * sizeof(float),
                                       cudaMemcpyHostToDevice, stream));

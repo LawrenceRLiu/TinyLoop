@@ -69,6 +69,33 @@ __global__ void short_conv4_batch_kernel(const float * input, float * state,
     history[2] = h2;
     history[3] = h3;
 }
+
+__global__ void rollback_conv_batch_kernel(const uint64_t * dst_ptrs,
+                                           const uint64_t * src_bases,
+                                           const int * lengths_f4,
+                                           int keep_index) {
+    const int b = blockIdx.x;
+    const int n4 = lengths_f4[b];
+    float4 * dst = reinterpret_cast<float4 *>(static_cast<uintptr_t>(dst_ptrs[b]));
+    const float4 * src =
+        reinterpret_cast<const float4 *>(static_cast<uintptr_t>(src_bases[b])) +
+        static_cast<size_t>(keep_index) * n4;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+}
+
+void rollback_conv_batch(uintptr_t dst_ptrs, uintptr_t src_bases, uintptr_t lengths_f4,
+                         int num_convs, int keep_index, uintptr_t stream) {
+    if (num_convs <= 0) return;
+    rollback_conv_batch_kernel<<<num_convs, 256, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const uint64_t *>(dst_ptrs),
+        reinterpret_cast<const uint64_t *>(src_bases),
+        reinterpret_cast<const int *>(lengths_f4),
+        keep_index);
+    const auto status = cudaGetLastError();
+    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }
 
 void short_conv4(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t output,

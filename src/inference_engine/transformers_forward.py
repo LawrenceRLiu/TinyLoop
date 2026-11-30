@@ -319,6 +319,8 @@ class TransformersForward:
                 self.cache.loop_plan = None
             if hasattr(self.cache, "attention_plans"):
                 self.cache.attention_plans.clear()
+            if hasattr(self.cache, "fused_plans"):
+                self.cache.fused_plans.clear()
             if hasattr(self.cache, "conv_snapshots"):
                 self.cache.conv_snapshots.clear()
             if hasattr(self.cache, "slots"):
@@ -354,13 +356,29 @@ class TransformersForward:
 
     @torch.inference_mode()
     def decode(self, tokens, want_logits=True):
-        ids = torch.tensor([tokens], device="cuda")
         if self.dspark_taps is not None:
             self.dspark_taps.clear()
         if self.store.has_expert_cache():
             self.store.expert_cache_step()
-        if self.loop_graph is not None and self.cache.enabled and 1 <= len(tokens) <= 8:
+        cache_enabled = getattr(self.cache, "enabled", False)
+        if self.loop_graph is not None and cache_enabled and 1 <= len(tokens) <= 8:
             self.loop_graph.begin(self.cache)
+            if want_logits:
+                fused = self.loop_graph.run_fused_verify(
+                    self.model,
+                    self.cache,
+                    tokens,
+                    want_feats=self.dspark_taps is not None,
+                )
+                if fused is not None:
+                    logits_buf, feats_buf = fused
+                    self.last = logits_buf[-1]
+                    self.last_feats = feats_buf
+                    self.loop_graph.active_cache = None
+                    self.cache.loop_outputs = None
+                    torch.cuda.synchronize()
+                    return
+        ids = torch.tensor([tokens], device="cuda")
         try:
             if want_logits:
                 self.last = self.model(
@@ -370,6 +388,13 @@ class TransformersForward:
                 self.model.model(input_ids=ids, cache=self.cache, use_cache=True)
                 self.last = None
             self.last_feats = self._collect_feats()
+            if (
+                want_logits
+                and cache_enabled
+                and 1 <= len(tokens) <= 8
+                and hasattr(self.cache, "fused_warmed")
+            ):
+                self.cache.fused_warmed.add(len(tokens))
         finally:
             if self.loop_graph is not None:
                 self.loop_graph.active_cache = None
@@ -378,15 +403,39 @@ class TransformersForward:
 
     @torch.inference_mode()
     def decode_verify(self, tokens):
-        ids = torch.tensor([tokens], device="cuda")
         if self.dspark_taps is not None:
             self.dspark_taps.clear()
-        if self.cache.enabled and self.store.has_expert_cache():
+        cache_enabled = getattr(self.cache, "enabled", False)
+        if cache_enabled and self.store.has_expert_cache():
             self.store.expert_cache_step()
         if hasattr(self.cache, "recording_conv_snapshots"):
             self.cache.recording_conv_snapshots = len(tokens) > 1
-        if self.loop_graph is not None and self.cache.enabled and 1 <= len(tokens) <= 8:
+        if self.loop_graph is not None and cache_enabled and 1 <= len(tokens) <= 8:
             self.loop_graph.begin(self.cache)
+            try:
+                fused = self.loop_graph.run_fused_verify(
+                    self.model,
+                    self.cache,
+                    tokens,
+                    want_feats=self.dspark_taps is not None,
+                )
+            except Exception:
+                if hasattr(self.cache, "recording_conv_snapshots"):
+                    self.cache.recording_conv_snapshots = False
+                self.loop_graph.active_cache = None
+                self.cache.loop_outputs = None
+                raise
+            if fused is not None:
+                logits_buf, feats_buf = fused
+                self.last = logits_buf[-1]
+                self.last_feats = feats_buf
+                if hasattr(self.cache, "recording_conv_snapshots"):
+                    self.cache.recording_conv_snapshots = False
+                self.loop_graph.active_cache = None
+                self.cache.loop_outputs = None
+                torch.cuda.synchronize()
+                return logits_buf, feats_buf
+        ids = torch.tensor([tokens], device="cuda")
         try:
             logits = self.model(
                 input_ids=ids,
@@ -396,6 +445,12 @@ class TransformersForward:
             ).logits[0]
             self.last = logits[-1]
             self.last_feats = self._collect_feats()
+            if (
+                self.cache.enabled
+                and 1 <= len(tokens) <= 8
+                and hasattr(self.cache, "fused_warmed")
+            ):
+                self.cache.fused_warmed.add(len(tokens))
         finally:
             if hasattr(self.cache, "recording_conv_snapshots"):
                 self.cache.recording_conv_snapshots = False

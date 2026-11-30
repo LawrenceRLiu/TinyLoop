@@ -19,9 +19,28 @@ void short_conv4(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t o
                  int channels, uintptr_t stream);
 void short_conv4_batch(uintptr_t input, uintptr_t state, uintptr_t weight, uintptr_t output,
                        uintptr_t snapshots, int channels, int tokens, uintptr_t stream);
+void rollback_conv_batch(uintptr_t dst_ptrs, uintptr_t src_bases, uintptr_t lengths_f4,
+                         int num_convs, int keep_index, uintptr_t stream);
 void rms_norm_2304(uintptr_t input, uintptr_t weight, uintptr_t output, float eps, uintptr_t stream);
 void rms_norm_2304_batch(uintptr_t input, uintptr_t weight, uintptr_t output,
                          int tokens, float eps, uintptr_t stream);
+void fused_attn_res_f32(uintptr_t block_states, uintptr_t partial, uintptr_t query, uintptr_t out,
+                        int tokens, int k_blk, int num_queries, float eps, uintptr_t stream);
+void fused_message_gate_1_f32(uintptr_t h, uintptr_t msg,
+                              uintptr_t w_down, uintptr_t w_forget, uintptr_t w_gain,
+                              uintptr_t out, uintptr_t scratch_inv_rms, uintptr_t scratch_gate_h,
+                              int tokens, float eps, uintptr_t stream);
+void fused_message_gate_3_f32(uintptr_t h,
+                              uintptr_t msg0, uintptr_t msg1, uintptr_t msg2,
+                              uintptr_t wd0, uintptr_t wf0, uintptr_t wg0,
+                              uintptr_t wd1, uintptr_t wf1, uintptr_t wg1,
+                              uintptr_t wd2, uintptr_t wf2, uintptr_t wg2,
+                              uintptr_t out0, uintptr_t out1, uintptr_t out2,
+                              uintptr_t scratch_inv_rms, uintptr_t scratch_gate_h,
+                              int tokens, float eps, uintptr_t stream);
+void fused_router_topk8_f32(uintptr_t x, uintptr_t w, uintptr_t bias,
+                            uintptr_t out_ids, uintptr_t out_weights, uintptr_t scratch_logits,
+                            int tokens, float scale, uintptr_t stream);
 cudaError_t inkling_write_kv(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, uintptr_t, uintptr_t);
 cudaError_t inkling_prepare_mask(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, uintptr_t, uintptr_t, int);
 cudaError_t inkling_gather_kv(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, uintptr_t, uintptr_t);
@@ -202,6 +221,20 @@ public:
                                    visit_idx, pred_dst_visit, pred_dst_layer,
                                    pred_ids, prefetch_k, tail_pred_ids);
     }
+    void cached_experts_raw(int layer_idx, int tokens,
+                            uintptr_t x_ptr, uintptr_t ids_ptr, uintptr_t routing_ptr,
+                            uintptr_t out_ptr, float gate_cap, float up_cap,
+                            uintptr_t stream_ptr,
+                            int visit_idx = -1,
+                            int pred_dst_visit = -1, int pred_dst_layer = -1,
+                            uintptr_t pred_ids_ptr = 0, int num_pred = 0, int prefetch_k = 0,
+                            uintptr_t tail_pred_ids_ptr = 0, int tail_cands = 0) {
+        if (!ops) throw std::runtime_error("Cached experts require a weights-only model");
+        ops->cached_experts_raw(layer_idx, tokens, x_ptr, ids_ptr, routing_ptr, out_ptr,
+                                gate_cap, up_cap, stream_ptr, visit_idx, pred_dst_visit,
+                                pred_dst_layer, pred_ids_ptr, num_pred, prefetch_k,
+                                tail_pred_ids_ptr, tail_cands);
+    }
     bool has_expert_cache() const { return ops && ops->has_expert_cache(); }
     void expert_cache_step() { if (ops) ops->expert_cache_step(); }
     void expert_cache_touch(int layer_idx, py::object ids_cpu) { if (ops) ops->expert_cache_touch(layer_idx, ids_cpu); }
@@ -334,6 +367,11 @@ PYBIND11_MODULE(_inkling, m) {
         auto status = inkling_prepare_mask_batch(logits, sinks, output, extent, padded, heads, tokens, base_pos, stream, position, window);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
+    m.def("_rollback_conv_batch", &rollback_conv_batch);
+    m.def("_fused_attn_res_f32", &fused_attn_res_f32);
+    m.def("_fused_message_gate_1_f32", &fused_message_gate_1_f32);
+    m.def("_fused_message_gate_3_f32", &fused_message_gate_3_f32);
+    m.def("_fused_router_topk8_f32", &fused_router_topk8_f32);
     py::class_<Forward>(m, "Forward")
         .def(py::init<const std::string &, bool, bool, bool, bool, int, int, bool>(),
              py::arg("path"), py::arg("diagnostic"), py::arg("weights_only") = false,
@@ -349,6 +387,15 @@ PYBIND11_MODULE(_inkling, m) {
              py::arg("pred_dst_visit") = -1, py::arg("pred_dst_layer") = -1,
              py::arg("pred_ids") = py::none(), py::arg("prefetch_k") = 0,
              py::arg("tail_pred_ids") = py::none())
+        .def("cached_experts_raw", &Forward::cached_experts_raw,
+             py::arg("layer_idx"), py::arg("tokens"),
+             py::arg("x_ptr"), py::arg("ids_ptr"), py::arg("routing_ptr"),
+             py::arg("out_ptr"), py::arg("gate_cap"), py::arg("up_cap"),
+             py::arg("stream_ptr"),
+             py::arg("visit_idx") = -1,
+             py::arg("pred_dst_visit") = -1, py::arg("pred_dst_layer") = -1,
+             py::arg("pred_ids_ptr") = 0, py::arg("num_pred") = 0, py::arg("prefetch_k") = 0,
+             py::arg("tail_pred_ids_ptr") = 0, py::arg("tail_cands") = 0)
         .def("has_expert_cache", &Forward::has_expert_cache)
         .def("expert_cache_step", &Forward::expert_cache_step)
         .def("expert_cache_touch", &Forward::expert_cache_touch)
