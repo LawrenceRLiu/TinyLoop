@@ -40,6 +40,10 @@ cudaError_t inkling_combine_experts(const float * down, const int * ids, const f
                                     int tokens, cudaStream_t stream);
 cudaError_t inkling_add_f32(float * dst, const float * src, int count, cudaStream_t stream);
 
+void fast_parallel_memcpy_pair(void * dst,
+                               const void * src1, size_t n1,
+                               const void * src2, size_t n2);
+
 void cpu_moe_nvfp4_grouped(
     const void * w1_base, size_t w1_stride,
     const void * w2_base, size_t w2_stride,
@@ -238,6 +242,73 @@ private:
     std::atomic<bool> promo_stop{false};
     std::atomic<bool> cpu_miss_active{false};
     std::thread promo_thread;
+
+    // Lazy-allocated batched prefill MoE buffers (~24 MiB VRAM, ~12.5 MiB pinned host RAM).
+    static constexpr int MAX_PF_TOKENS = 512;
+    static constexpr int MAX_PF_ITEMS = 1024;
+    static constexpr int MAX_PF_MISS_ITEMS = MAX_PF_TOKENS * TOP_K;
+    static constexpr int MAX_PF_MISS_TILES = (MAX_PF_MISS_ITEMS / 8) + NUM_EXPERTS;
+    bool pf_inited = false;
+    size_t pf_stage_bytes = 0;
+    void * d_pf_q8_x = nullptr;
+    float * d_pf_gu = nullptr;
+    void * d_pf_q8_act = nullptr;
+    float * d_pf_miss_gu = nullptr;
+    void * d_pf_miss_q8_act = nullptr;
+    float * d_pf_down = nullptr;
+    float * d_pf_hit_scales = nullptr;
+    PrefillTile * d_pf_hit_tiles = nullptr;
+    float * d_pf_miss_scales = nullptr;
+    PrefillTile * d_pf_miss_tiles = nullptr;
+    uint8_t * d_pf_stage[2] = {nullptr, nullptr};
+    int32_t * h_pf_ids = nullptr;
+    float * h_pf_routing = nullptr;
+    float * h_pf_hit_scales = nullptr;
+    PrefillTile * h_pf_hit_tiles = nullptr;
+    float * h_pf_miss_scales = nullptr;
+    PrefillTile * h_pf_miss_tiles = nullptr;
+    uint8_t * h_pf_stage[2] = {nullptr, nullptr};
+    cudaStream_t pf_copy_stream = nullptr;
+    cudaStream_t pf_miss_stream = nullptr;
+    cudaEvent_t pf_x_ready = nullptr;
+    cudaEvent_t pf_hit_h2d_done = nullptr;
+    cudaEvent_t pf_miss_done = nullptr;
+    cudaEvent_t pf_h2d_done[2] = {nullptr, nullptr};
+    cudaEvent_t pf_compute_done[2] = {nullptr, nullptr};
+
+    void ensure_prefill_buffers() {
+        if (pf_inited) return;
+        pf_stage_bytes = std::max(slabs[0].w1_stride + slabs[0].w2_stride,
+                                  slabs[1].w1_stride + slabs[1].w2_stride);
+        check(cudaMalloc(&d_pf_q8_x, MAX_PF_TOKENS * (WIDTH / 32) * 36));
+        check(cudaMalloc(&d_pf_gu, MAX_PF_ITEMS * 2 * INTER * sizeof(float)));
+        check(cudaMalloc(&d_pf_q8_act, MAX_PF_ITEMS * (INTER / 32) * 36));
+        check(cudaMalloc(&d_pf_miss_gu, MAX_PF_TOKENS * 2 * INTER * sizeof(float)));
+        check(cudaMalloc(&d_pf_miss_q8_act, MAX_PF_TOKENS * (INTER / 32) * 36));
+        check(cudaMalloc(&d_pf_down, MAX_PF_TOKENS * TOP_K * WIDTH * sizeof(float)));
+        check(cudaMalloc(&d_pf_hit_scales, MAX_PF_MISS_ITEMS * sizeof(float)));
+        check(cudaMalloc(&d_pf_hit_tiles, MAX_PF_MISS_TILES * sizeof(PrefillTile)));
+        check(cudaMalloc(&d_pf_miss_scales, MAX_PF_MISS_ITEMS * sizeof(float)));
+        check(cudaMalloc(&d_pf_miss_tiles, MAX_PF_MISS_TILES * sizeof(PrefillTile)));
+        check(cudaMallocHost(&h_pf_ids, MAX_PF_TOKENS * TOP_K * sizeof(int32_t)));
+        check(cudaMallocHost(&h_pf_routing, MAX_PF_TOKENS * TOP_K * sizeof(float)));
+        check(cudaMallocHost(&h_pf_hit_scales, MAX_PF_MISS_ITEMS * sizeof(float)));
+        check(cudaMallocHost(&h_pf_hit_tiles, MAX_PF_MISS_TILES * sizeof(PrefillTile)));
+        check(cudaMallocHost(&h_pf_miss_scales, MAX_PF_MISS_ITEMS * sizeof(float)));
+        check(cudaMallocHost(&h_pf_miss_tiles, MAX_PF_MISS_TILES * sizeof(PrefillTile)));
+        check(cudaStreamCreateWithFlags(&pf_copy_stream, cudaStreamNonBlocking));
+        check(cudaStreamCreateWithFlags(&pf_miss_stream, cudaStreamNonBlocking));
+        check(cudaEventCreateWithFlags(&pf_x_ready, cudaEventDisableTiming));
+        check(cudaEventCreateWithFlags(&pf_hit_h2d_done, cudaEventDisableTiming));
+        check(cudaEventCreateWithFlags(&pf_miss_done, cudaEventDisableTiming));
+        for (int b = 0; b < 2; ++b) {
+            check(cudaMalloc(&d_pf_stage[b], pf_stage_bytes));
+            check(cudaMallocHost(&h_pf_stage[b], pf_stage_bytes));
+            check(cudaEventCreateWithFlags(&pf_h2d_done[b], cudaEventDisableTiming));
+            check(cudaEventCreateWithFlags(&pf_compute_done[b], cudaEventDisableTiming));
+        }
+        pf_inited = true;
+    }
 
     uint64_t step_id = 1;
     Stats stats;
@@ -694,6 +765,37 @@ public:
             promo_thread.join();
         }
         if (h_promo_buf) cudaFreeHost(h_promo_buf);
+        if (pf_inited) {
+            cudaStreamSynchronize(pf_copy_stream);
+            cudaStreamSynchronize(pf_miss_stream);
+            for (int b = 0; b < 2; ++b) {
+                if (pf_h2d_done[b]) cudaEventDestroy(pf_h2d_done[b]);
+                if (pf_compute_done[b]) cudaEventDestroy(pf_compute_done[b]);
+                if (d_pf_stage[b]) cudaFree(d_pf_stage[b]);
+                if (h_pf_stage[b]) cudaFreeHost(h_pf_stage[b]);
+            }
+            if (pf_x_ready) cudaEventDestroy(pf_x_ready);
+            if (pf_hit_h2d_done) cudaEventDestroy(pf_hit_h2d_done);
+            if (pf_miss_done) cudaEventDestroy(pf_miss_done);
+            if (pf_copy_stream) cudaStreamDestroy(pf_copy_stream);
+            if (pf_miss_stream) cudaStreamDestroy(pf_miss_stream);
+            if (d_pf_q8_x) cudaFree(d_pf_q8_x);
+            if (d_pf_gu) cudaFree(d_pf_gu);
+            if (d_pf_q8_act) cudaFree(d_pf_q8_act);
+            if (d_pf_miss_gu) cudaFree(d_pf_miss_gu);
+            if (d_pf_miss_q8_act) cudaFree(d_pf_miss_q8_act);
+            if (d_pf_down) cudaFree(d_pf_down);
+            if (d_pf_hit_scales) cudaFree(d_pf_hit_scales);
+            if (d_pf_hit_tiles) cudaFree(d_pf_hit_tiles);
+            if (d_pf_miss_scales) cudaFree(d_pf_miss_scales);
+            if (d_pf_miss_tiles) cudaFree(d_pf_miss_tiles);
+            if (h_pf_ids) cudaFreeHost(h_pf_ids);
+            if (h_pf_routing) cudaFreeHost(h_pf_routing);
+            if (h_pf_hit_scales) cudaFreeHost(h_pf_hit_scales);
+            if (h_pf_hit_tiles) cudaFreeHost(h_pf_hit_tiles);
+            if (h_pf_miss_scales) cudaFreeHost(h_pf_miss_scales);
+            if (h_pf_miss_tiles) cudaFreeHost(h_pf_miss_tiles);
+        }
         if (copy_stream) cudaStreamSynchronize(copy_stream);
         if (d2h_stream) cudaStreamSynchronize(d2h_stream);
         for (void * ptr : pinned_host_spans) {
@@ -778,6 +880,320 @@ public:
 
     Stats get_stats() const {
         return stats;
+    }
+
+    void forward_prefill(int layer_idx, int tokens,
+                         const float * d_x, const int32_t * d_orig_ids, const float * d_orig_routing,
+                         float * d_output, float gate_cap, float up_cap,
+                         cudaStream_t stream) {
+        if (layer_idx < 0 || layer_idx >= NUM_LAYERS || tokens < 1 || tokens > MAX_PF_TOKENS)
+            throw std::invalid_argument("Invalid ExpertCache::forward_prefill arguments");
+        ensure_prefill_buffers();
+        cpu_miss_active.store(true, std::memory_order_relaxed);
+
+        auto & layer = layers[layer_idx];
+        auto & slab = slabs[layer.slab_idx];
+        const int total_slots = tokens * TOP_K;
+
+        check(inkling_quantize_q8_1_rows(d_x, d_pf_q8_x, WIDTH, tokens, stream));
+        check(cudaMemcpyAsync(h_pf_ids, d_orig_ids, total_slots * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost, stream));
+        check(cudaMemcpyAsync(h_pf_routing, d_orig_routing, total_slots * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        check(cudaEventRecord(router_ready, stream));
+        const auto t_sync0 = std::chrono::steady_clock::now();
+        check(cudaEventSynchronize(router_ready));
+        stats.router_sync_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_sync0).count();
+
+        // Bucket all (tokens * 8) assignments by expert id 0..127.
+        uint16_t exp_tok_pool[MAX_PF_TOKENS * TOP_K];
+        uint8_t exp_k_pool[MAX_PF_TOKENS * TOP_K];
+        float exp_rt_pool[MAX_PF_TOKENS * TOP_K];
+        int exp_count[NUM_EXPERTS] = {};
+        for (int i = 0; i < total_slots; ++i) {
+            exp_count[h_pf_ids[i]]++;
+        }
+        int exp_off[NUM_EXPERTS];
+        int cursor = 0;
+        for (int e = 0; e < NUM_EXPERTS; ++e) {
+            exp_off[e] = cursor;
+            cursor += exp_count[e];
+            exp_count[e] = 0;
+        }
+        for (int t = 0; t < tokens; ++t) {
+            for (int k = 0; k < TOP_K; ++k) {
+                const int idx = t * TOP_K + k;
+                const int e = h_pf_ids[idx];
+                const int pos = exp_off[e] + exp_count[e]++;
+                exp_tok_pool[pos] = static_cast<uint16_t>(t);
+                exp_k_pool[pos] = static_cast<uint8_t>(k);
+                exp_rt_pool[pos] = h_pf_routing[idx];
+            }
+        }
+
+        int gpu_exps[NUM_EXPERTS];
+        int gpu_slots[NUM_EXPERTS];
+        int n_gpu_exps = 0;
+        int miss_exps[NUM_EXPERTS];
+        int n_miss_exps = 0;
+        int hit_assign = 0, miss_assign = 0;
+        for (int e = 0; e < NUM_EXPERTS; ++e) {
+            const int cnt = exp_count[e];
+            if (cnt == 0) continue;
+            layer.score[e] += static_cast<float>(cnt) * layer.weight_per_hit;
+            int sl = layer.slot_of[e];
+            if (sl >= 0 && slab.promoting[sl].load(std::memory_order_acquire)) sl = -1;
+            if (sl >= 0) {
+                auto & slot = slab.slots[sl];
+                slot.last_step = step_id;
+                if (slot.copy_pending) {
+                    if (cudaEventQuery(slot.copy_done) == cudaSuccess) {
+                        slot.copy_pending = false;
+                    } else {
+                        check(cudaStreamWaitEvent(stream, slot.copy_done, 0));
+                    }
+                }
+                gpu_exps[n_gpu_exps] = e;
+                gpu_slots[n_gpu_exps] = sl;
+                ++n_gpu_exps;
+                hit_assign += cnt;
+            } else {
+                miss_exps[n_miss_exps++] = e;
+                miss_assign += cnt;
+            }
+        }
+
+        stats.total_assignments += total_slots;
+        stats.gpu_hits += hit_assign;
+        stats.unique_gpu_groups += n_gpu_exps;
+        stats.cpu_misses += miss_assign;
+        stats.cpu_unique_misses += n_miss_exps;
+        stats.total_layers += 1;
+        if (n_miss_exps == 0) stats.zero_miss_layers += 1;
+
+        auto launch_pf = [&](ggml_type wtype, const void * w_data, const void * y_q8,
+                             float * dst, const PrefillTile * tiles, int n_tiles,
+                             int nrows, int ncols, size_t stride_bytes, bool is_w1,
+                             cudaStream_t run_stream) {
+            if (wtype == GGML_TYPE_NVFP4) {
+                check(inkling_prefill_moe_nvfp4(
+                    w_data, y_q8, dst, tiles, n_tiles, nrows, ncols, stride_bytes, is_w1, run_stream));
+            } else if (wtype == GGML_TYPE_Q5_K) {
+                check(inkling_prefill_moe_q5_k(
+                    w_data, y_q8, dst, tiles, n_tiles, nrows, ncols, stride_bytes, is_w1, run_stream));
+            } else if (wtype == GGML_TYPE_Q8_0) {
+                check(inkling_prefill_moe_q8_0(
+                    w_data, y_q8, dst, tiles, n_tiles, nrows, ncols, stride_bytes, is_w1, run_stream));
+            } else {
+                throw std::runtime_error("Unsupported slab weight type for prefill MoE");
+            }
+        };
+
+        bool h2d_in_flight[2] = {false, false};
+        bool hit_h2d_in_flight = false;
+
+        // Phase A: Launch ALL cached GPU experts asynchronously on `stream` with ZERO CPU sync!
+        // Phase B executes concurrently on `pf_copy_stream` + `pf_miss_stream` (atomicAdd into d_output).
+        if (n_gpu_exps > 0) {
+            const auto t_gl0 = std::chrono::steady_clock::now();
+            int batch_tile_off[16];
+            int batch_n_tiles[16];
+            int batch_item_off[16];
+            int batch_n_items[16];
+            int n_batches = 0;
+            int total_h_tiles = 0;
+            int total_h_items = 0;
+            int gi = 0;
+            while (gi < n_gpu_exps) {
+                batch_tile_off[n_batches] = total_h_tiles;
+                batch_item_off[n_batches] = total_h_items;
+                int local_items = 0;
+                while (gi < n_gpu_exps) {
+                    const int e = gpu_exps[gi];
+                    const int sl = gpu_slots[gi];
+                    const int cnt = exp_count[e];
+                    if (local_items > 0 && local_items + cnt > MAX_PF_ITEMS) {
+                        break;
+                    }
+                    const float up_sc = layer.up_scale_host[e];
+                    const float dn_sc = layer.down_scale_host[e];
+                    const int base = exp_off[e];
+                    for (int off = 0; off < cnt; off += 8) {
+                        const int c = std::min(8, cnt - off);
+                        PrefillTile & tile = h_pf_hit_tiles[total_h_tiles++];
+                        tile.slot = sl;
+                        tile.count = c;
+                        tile.dst_off = local_items;
+                        for (int j = 0; j < c; ++j) {
+                            tile.tok_idx[j] = exp_tok_pool[base + off + j];
+                            tile.slot_k[j] = exp_k_pool[base + off + j];
+                            tile.routing[j] = dn_sc * exp_rt_pool[base + off + j];
+                            h_pf_hit_scales[total_h_items + local_items + j] = up_sc;
+                        }
+                        local_items += c;
+                    }
+                    ++gi;
+                }
+                batch_n_tiles[n_batches] = total_h_tiles - batch_tile_off[n_batches];
+                batch_n_items[n_batches] = local_items;
+                total_h_items += local_items;
+                ++n_batches;
+            }
+            check(cudaMemcpyAsync(d_pf_hit_tiles, h_pf_hit_tiles,
+                                  total_h_tiles * sizeof(PrefillTile),
+                                  cudaMemcpyHostToDevice, stream));
+            check(cudaMemcpyAsync(d_pf_hit_scales, h_pf_hit_scales,
+                                  total_h_items * sizeof(float),
+                                  cudaMemcpyHostToDevice, stream));
+            check(cudaEventRecord(pf_hit_h2d_done, stream));
+            hit_h2d_in_flight = true;
+            for (int k = 0; k < n_batches; ++k) {
+                launch_pf(slab.w1_type, slab.w1->data, d_pf_q8_x, d_pf_gu,
+                          d_pf_hit_tiles + batch_tile_off[k], batch_n_tiles[k],
+                          2 * INTER, WIDTH, slab.w1_stride, true, stream);
+                check(inkling_prefill_act_q8_1(d_pf_gu, d_pf_hit_scales + batch_item_off[k],
+                                               d_pf_q8_act, batch_n_items[k],
+                                               INTER, gate_cap, up_cap, stream));
+                launch_pf(slab.w2_type, slab.w2->data, d_pf_q8_act, d_pf_down,
+                          d_pf_hit_tiles + batch_tile_off[k], batch_n_tiles[k],
+                          WIDTH, INTER, slab.w2_stride, false, stream);
+            }
+            const uint64_t seq = layer_done_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+            check(cudaEventRecord(layer_done_events[seq & (LAYER_EVENT_RING - 1)], stream));
+            for (int i = 0; i < n_gpu_exps; ++i) {
+                slab.slots[gpu_slots[i]].last_use_seq = seq;
+            }
+            stats.gpu_launch_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_gl0).count();
+        }
+
+        // Phase B: Double-buffered PCIe 4.0 GPU streaming on `pf_copy_stream` + `pf_miss_stream`,
+        // running CONCURRENTLY with Phase A on `stream`! Uses AVX2 non-temporal streaming stores.
+        if (n_miss_exps > 0) {
+            const auto t_m0 = std::chrono::steady_clock::now();
+            const size_t exp_bytes = slab.w1_stride + slab.w2_stride;
+            const bool zero_copy = !pinned_host_spans.empty();
+
+            int miss_tile_off[NUM_EXPERTS];
+            int miss_n_tiles[NUM_EXPERTS];
+            int miss_item_off[NUM_EXPERTS];
+            int miss_n_items[NUM_EXPERTS];
+            int total_m_tiles = 0;
+            int total_m_items = 0;
+            for (int i = 0; i < n_miss_exps; ++i) {
+                const int e = miss_exps[i];
+                const int cnt = exp_count[e];
+                const float up_sc = layer.up_scale_host[e];
+                const float dn_sc = layer.down_scale_host[e];
+                const int base = exp_off[e];
+                miss_tile_off[i] = total_m_tiles;
+                miss_item_off[i] = total_m_items;
+                int local_items = 0;
+                for (int off = 0; off < cnt; off += 8) {
+                    const int c = std::min(8, cnt - off);
+                    PrefillTile & tile = h_pf_miss_tiles[total_m_tiles++];
+                    tile.slot = 0;
+                    tile.count = c;
+                    tile.dst_off = local_items;
+                    for (int j = 0; j < c; ++j) {
+                        tile.tok_idx[j] = exp_tok_pool[base + off + j];
+                        tile.slot_k[j] = exp_k_pool[base + off + j];
+                        tile.routing[j] = dn_sc * exp_rt_pool[base + off + j];
+                        h_pf_miss_scales[total_m_items + local_items + j] = up_sc;
+                    }
+                    local_items += c;
+                }
+                miss_n_tiles[i] = total_m_tiles - miss_tile_off[i];
+                miss_n_items[i] = local_items;
+                total_m_items += local_items;
+            }
+            check(cudaMemcpyAsync(d_pf_miss_tiles, h_pf_miss_tiles,
+                                  total_m_tiles * sizeof(PrefillTile),
+                                  cudaMemcpyHostToDevice, pf_miss_stream));
+            check(cudaMemcpyAsync(d_pf_miss_scales, h_pf_miss_scales,
+                                  total_m_items * sizeof(float),
+                                  cudaMemcpyHostToDevice, pf_miss_stream));
+
+            bool stage_compute_busy[2] = {false, false};
+            for (int i = 0; i < n_miss_exps; ++i) {
+                const int e = miss_exps[i];
+                const int b = i & 1;
+                const uint8_t * src_w1 = static_cast<const uint8_t *>(layer.w1_cpu->data) +
+                                         static_cast<size_t>(e) * layer.w1_stride;
+                const uint8_t * src_w2 = static_cast<const uint8_t *>(layer.w2_cpu->data) +
+                                         static_cast<size_t>(e) * layer.w2_stride;
+
+                if (zero_copy) {
+                    if (stage_compute_busy[b]) {
+                        check(cudaStreamWaitEvent(pf_copy_stream, pf_compute_done[b], 0));
+                    }
+                    check(cudaMemcpyAsync(d_pf_stage[b], src_w1, slab.w1_stride,
+                                          cudaMemcpyHostToDevice, pf_copy_stream));
+                    check(cudaMemcpyAsync(d_pf_stage[b] + slab.w1_stride, src_w2, slab.w2_stride,
+                                          cudaMemcpyHostToDevice, pf_copy_stream));
+                } else {
+                    if (h2d_in_flight[b]) {
+                        check(cudaEventSynchronize(pf_h2d_done[b]));
+                        h2d_in_flight[b] = false;
+                    }
+                    fast_parallel_memcpy_pair(h_pf_stage[b], src_w1, slab.w1_stride,
+                                              src_w2, slab.w2_stride);
+                    if (stage_compute_busy[b]) {
+                        check(cudaStreamWaitEvent(pf_copy_stream, pf_compute_done[b], 0));
+                    }
+                    check(cudaMemcpyAsync(d_pf_stage[b], h_pf_stage[b], exp_bytes,
+                                          cudaMemcpyHostToDevice, pf_copy_stream));
+                }
+                check(cudaEventRecord(pf_h2d_done[b], pf_copy_stream));
+                h2d_in_flight[b] = true;
+
+                check(cudaStreamWaitEvent(pf_miss_stream, pf_h2d_done[b], 0));
+                launch_pf(slab.w1_type, d_pf_stage[b], d_pf_q8_x, d_pf_miss_gu,
+                          d_pf_miss_tiles + miss_tile_off[i], miss_n_tiles[i],
+                          2 * INTER, WIDTH, slab.w1_stride, true, pf_miss_stream);
+                check(inkling_prefill_act_q8_1(d_pf_miss_gu, d_pf_miss_scales + miss_item_off[i],
+                                               d_pf_miss_q8_act, miss_n_items[i],
+                                               INTER, gate_cap, up_cap, pf_miss_stream));
+                launch_pf(slab.w2_type, d_pf_stage[b] + slab.w1_stride, d_pf_miss_q8_act, d_pf_down,
+                          d_pf_miss_tiles + miss_tile_off[i], miss_n_tiles[i],
+                          WIDTH, INTER, slab.w2_stride, false, pf_miss_stream);
+                check(cudaEventRecord(pf_compute_done[b], pf_miss_stream));
+                stage_compute_busy[b] = true;
+            }
+            check(cudaEventRecord(pf_miss_done, pf_miss_stream));
+            check(cudaStreamWaitEvent(stream, pf_miss_done, 0));
+            for (int b = 0; b < 2; ++b) {
+                if (h2d_in_flight[b]) check(cudaEventSynchronize(pf_h2d_done[b]));
+            }
+            check(cudaEventSynchronize(pf_miss_done));
+            stats.cpu_miss_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_m0).count();
+
+            // Promote up to 4 hottest missed experts from this chunk to pre-warm decode cache.
+            std::array<int, 4> top_e{-1, -1, -1, -1};
+            std::array<int, 4> top_c{0, 0, 0, 0};
+            for (int i = 0; i < n_miss_exps; ++i) {
+                const int e = miss_exps[i];
+                const int c = exp_count[e];
+                for (int k = 0; k < 4; ++k) {
+                    if (c > top_c[k]) {
+                        for (int j = 3; j > k; --j) { top_c[j] = top_c[j - 1]; top_e[j] = top_e[j - 1]; }
+                        top_c[k] = c; top_e[k] = e;
+                        break;
+                    }
+                }
+            }
+            for (int k = 0; k < 4 && top_e[k] >= 0; ++k) {
+                try_promote(layer_idx, top_e[k]);
+            }
+        }
+        check(inkling_prefill_reduce_slots(d_pf_down, d_output, tokens, WIDTH, stream));
+        if (hit_h2d_in_flight) {
+            check(cudaEventSynchronize(pf_hit_h2d_done));
+        }
+
+        cpu_miss_active.store(false, std::memory_order_relaxed);
     }
 
     void forward(int layer_idx, int tokens,

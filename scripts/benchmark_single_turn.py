@@ -195,6 +195,7 @@ class LocalEngine(ChatEngine):
             spec_conf=args.spec_conf,
             expert_cache_mib=args.expert_cache_mib,
             prefetch_k=args.prefetch_k,
+            prefix_cache_mib=args.prefix_cache_mib,
         )
 
     def events(self, payload):
@@ -486,6 +487,12 @@ def parse_args():
         default=0,
         help="Predicted uncached experts to prefetch per layer into ping-pong staging (requires --expert-cache-mib > 0)",
     )
+    parser.add_argument(
+        "--prefix-cache-mib",
+        type=int,
+        default=0,
+        help="Pinned host-RAM prefix cache budget in MiB (0 keeps single-turn benchmark cold across repetitions)",
+    )
     args = parser.parse_args()
     if args.warmup_requests < 0 or args.warmup_tokens < 1 or args.steady_after < 0:
         parser.error(
@@ -583,6 +590,8 @@ def parse_args():
                 args.server_config += f", dynamic expert cache {args.expert_cache_mib} MiB"
             if args.prefetch_k:
                 args.server_config += f", predictor prefetch_k {args.prefetch_k}"
+            if args.prefix_cache_mib:
+                args.server_config += f", prefix cache {args.prefix_cache_mib} MiB"
     elif not args.server_config:
         parser.error("--server-config is required for external engines")
     if args.engine_revision is None:

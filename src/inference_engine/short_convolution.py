@@ -39,7 +39,7 @@ def forward(
         not args
         and hidden_states.ndim == 3
         and hidden_states.shape[0] == 1
-        and 1 <= hidden_states.shape[1] <= 8
+        and 1 <= hidden_states.shape[1] <= 512
         and hidden_states.is_cuda
         and hidden_states.dtype == torch.float32
         and hidden_states.is_contiguous()
@@ -48,9 +48,24 @@ def forward(
         and cache is not None
     ):
         layer = module.layer_idx + kwargs.get("cache_offset", 0)
-        state = cache.get_conv_state(layer, state_idx=module.conv_idx)
         tokens = hidden_states.shape[1]
         channels = hidden_states.shape[-1]
+        state = cache.get_conv_state(layer, state_idx=module.conv_idx)
+        if (
+            state is None
+            and launch_batch is not None
+            and not cache.is_recording_past(layer)
+        ):
+            cache_layer = cache.layers[layer]
+            state = torch.zeros(
+                (1, channels, 4), dtype=torch.float32, device=hidden_states.device
+            )
+            cache_layer.conv_states[module.conv_idx] = state
+            cache_layer.is_conv_states_initialized[module.conv_idx] = True
+            cache_layer.has_previous_state[module.conv_idx] = True
+            cache_layer.conv_kernel_size[module.conv_idx] = 4
+            cache_layer.device = hidden_states.device
+            cache_layer.dtype = torch.float32
         if (
             state is not None
             and not cache.is_recording_past(layer)
@@ -59,7 +74,7 @@ def forward(
             and state.shape == (1, channels, 4)
             and state.is_contiguous()
         ):
-            recording = getattr(cache, "recording_conv_snapshots", False)
+            recording = getattr(cache, "recording_conv_snapshots", False) and tokens <= 8
             if tokens == 1 and not recording:
                 return short_conv4(launch, hidden_states, state, module.conv1d.weight)
             if launch_batch is not None:

@@ -337,6 +337,8 @@ class TransformersForward:
         )
 
     def begin_decode(self):
+        if hasattr(self.cache, "_prefill_mask_buf"):
+            self.cache._prefill_mask_buf = None
         if hasattr(self.cache, "slots"):
             self.cache.enabled = True
         torch.cuda.empty_cache()

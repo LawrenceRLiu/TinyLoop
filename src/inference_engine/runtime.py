@@ -111,6 +111,7 @@ class Runtime:
         spec_conf=0.0,
         expert_cache_mib=0,
         prefetch_k=0,
+        prefix_cache_mib=None,
     ):
         if spec_draft < 0 or spec_draft > 7:
             raise ValueError(f"spec_draft must be in 0..7, got {spec_draft}")
@@ -126,12 +127,22 @@ class Runtime:
             raise ValueError(f"prefetch_k must be in 0..8, got {prefetch_k}")
         if prefetch_k and expert_cache_mib <= 0:
             raise ValueError("Predictor prefetching requires dynamic expert cache (--expert-cache-mib > 0)")
+        if prefix_cache_mib is None:
+            prefix_cache_mib = (
+                4096 if (backend == "transformers" and not diagnostic and expert_cache_mib > 0) else 0
+            )
+        if prefix_cache_mib < 0:
+            raise ValueError(f"prefix_cache_mib must be nonnegative, got {prefix_cache_mib}")
         self.spec_draft = spec_draft
         self.spec_conf = spec_conf
         self.expert_cache_mib = expert_cache_mib
         self.prefetch_k = prefetch_k
+        self.prefix_cache_mib = prefix_cache_mib
         self.drafter = None
         self.predictor = None
+        self.prefix_cache = None
+        self._live_tokens = []
+        self._last_prefill_info = {}
         self.decode_settings = resolve_decode_settings(
             backend=backend,
             diagnostic=diagnostic,
@@ -181,7 +192,7 @@ class Runtime:
                     self.forward.model,
                     module._prepare_attention_mask if static_kv else None,
                     module._prepare_attention_mask_batch
-                    if (static_kv and spec_draft > 0)
+                    if (static_kv and (spec_draft > 0 or expert_cache_mib > 0))
                     else None,
                 )
                 if static_kv:
@@ -206,7 +217,9 @@ class Runtime:
                 install_short_convolution(
                     self.forward.model,
                     module._short_conv4,
-                    module._short_conv4_batch if spec_draft > 0 else None,
+                    module._short_conv4_batch
+                    if (spec_draft > 0 or expert_cache_mib > 0)
+                    else None,
                 )
             if self.decode_settings["rms_norm"] == "fused":
                 from .rms_norm import install_rms_norm
@@ -244,6 +257,10 @@ class Runtime:
 
                 self.forward.enable_dspark_taps()
                 self.drafter = DSparkDrafter(self.forward.store, self.forward.model)
+            if prefix_cache_mib > 0:
+                from .prefix_cache import PrefixCache
+
+                self.prefix_cache = PrefixCache(budget_mib=prefix_cache_mib)
         elif backend == "ggml":
             self.forward = module.Forward(str(CHECKPOINT), diagnostic)
         else:
@@ -280,25 +297,202 @@ class Runtime:
             + self.forward.tokenize(suffix, True)
         )
 
-    def prefill(self, tokens, *, chat=True):
-        # Match the reference server's prefill shapes. Its recurrent checkpoint
-        # boundaries affect quantized batch kernels even when reuse is disabled.
-        if self.drafter is not None:
-            self.drafter.reset()
-        ends = {len(tokens), len(tokens) - 4, len(tokens) - 68}
-        if chat:
-            ends.add(tokens.index(self.user_header))
-        start = 0
-        for end in sorted(pos for pos in ends if pos > 0):
-            while start < end:
-                stop = min(start + self.prefill_chunk, end)
-                self.forward.decode(tokens[start:stop], stop == len(tokens))
+    def prompt_messages(self, messages, effort="medium"):
+        """Render multi-turn chat messages cleanly with literal-content tokenization safety."""
+        placeholders = []
+        templated = []
+        for idx, msg in enumerate(messages):
+            copy_msg = dict(msg)
+            content = copy_msg.get("content")
+            if isinstance(content, str):
+                slot = f"__INKLING_MSG_CONTENT_{idx}__"
+                placeholders.append((slot, content))
+                copy_msg["content"] = slot
+            templated.append(copy_msg)
+        rendered = self.template.render(
+            messages=templated,
+            reasoning_effort=effort,
+            add_generation_prompt=True,
+        )
+        tokens = []
+        rest = rendered
+        for slot, content in placeholders:
+            before, rest = rest.split(slot, 1)
+            if before:
+                tokens.extend(self.forward.tokenize(before, True))
+            if content:
+                tokens.extend(self.forward.tokenize(content, False))
+        if rest:
+            tokens.extend(self.forward.tokenize(rest, True))
+        return tokens
+
+    def _prefill_chunks(self, tokens, start, total, *, chat=True, sys_checkpoint=None):
+        if self.expert_cache_mib > 0:
+            # Adaptive chunks: 512 up to 4K (~470-485 tok/s), 256 for 4K-6K, 128 beyond 6K (fits 8K+ at 6.5 GiB).
+            while start < total:
+                chunk = 512 if start <= 3584 else (256 if start <= 5888 else 128)
+                stop = min(start + chunk, total)
+                if sys_checkpoint is not None and start < sys_checkpoint < stop:
+                    stop = sys_checkpoint
+                self.forward.decode(tokens[start:stop], stop == total)
                 if self.drafter is not None:
                     self.drafter.inject(self.forward.last_feats, start)
                 start = stop
+                if (
+                    sys_checkpoint is not None
+                    and start == sys_checkpoint
+                    and self.prefix_cache is not None
+                ):
+                    self.prefix_cache.capture(
+                        tokens[:start], self.forward.cache, self.drafter
+                    )
+                if start < total and start >= 1024:
+                    if start >= 4096 and hasattr(self.forward.cache, "_prefill_mask_buf"):
+                        self.forward.cache._prefill_mask_buf = None
+                    import torch
+
+                    torch.cuda.empty_cache()
+        else:
+            # Match the reference server's prefill shapes. Its recurrent checkpoint
+            # boundaries affect quantized batch kernels even when reuse is disabled.
+            ends = {total, total - 4, total - 68}
+            if chat and self.user_header in tokens:
+                ends.add(tokens.index(self.user_header))
+            if sys_checkpoint is not None:
+                ends.add(sys_checkpoint)
+            for end in sorted(pos for pos in ends if pos > start):
+                while start < end:
+                    stop = min(start + self.prefill_chunk, end)
+                    self.forward.decode(tokens[start:stop], stop == total)
+                    if self.drafter is not None:
+                        self.drafter.inject(self.forward.last_feats, start)
+                    start = stop
+                if (
+                    sys_checkpoint is not None
+                    and start == sys_checkpoint
+                    and self.prefix_cache is not None
+                ):
+                    self.prefix_cache.capture(
+                        tokens[:start], self.forward.cache, self.drafter
+                    )
+
+    def prefill(self, tokens, *, chat=True, manage_reset=False):
+        total = len(tokens)
+        pc = self.prefix_cache
+        source = "cold"
+        reused = 0
+        restore_ms = 0.0
+        start = 0
+
+        if pc is None:
+            if manage_reset:
+                self.forward.reset()
+                if self.drafter is not None:
+                    self.drafter.reset()
+            elif self.drafter is not None:
+                self.drafter.reset()
+            self._prefill_chunks(tokens, 0, total, chat=chat)
+            self._live_tokens = list(tokens)
+            begin_decode = getattr(self.forward, "begin_decode", None)
+            if begin_decode is not None:
+                begin_decode()
+            self._last_prefill_info = {
+                "source": "cold",
+                "reused_tokens": 0,
+                "computed_tokens": total,
+                "restore_ms": 0.0,
+            }
+            return
+
+        pc.total_prompt_tokens += total
+        cache = getattr(self.forward, "cache", None)
+        live_len = len(self._live_tokens)
+        cache_seen = cache.get_seq_length() if cache is not None else 0
+        dspark_ok = self.drafter is None or self.drafter.ctx_len == live_len
+
+        # Level 1: In-place VRAM continuation (0 ms transfer!)
+        if (
+            manage_reset
+            and live_len > 0
+            and cache_seen == live_len
+            and dspark_ok
+            and total >= live_len
+            and tokens[:live_len] == self._live_tokens
+            and (live_len < total or self.forward.last is not None)
+        ):
+            pc.hits_vram += 1
+            pc.cached_tokens_reused += live_len
+            source = "vram"
+            reused = live_len
+            start = live_len
+            if start < total and hasattr(cache, "materialize_to_prefill"):
+                t_mat = perf_counter()
+                cache.materialize_to_prefill()
+                restore_ms = (perf_counter() - t_mat) * 1000.0
+        else:
+            if manage_reset:
+                # Preserve outgoing live session in host-RAM LRU before resetting VRAM.
+                if (
+                    live_len >= 64
+                    and cache is not None
+                    and cache_seen == live_len
+                    and dspark_ok
+                    and not pc.has(self._live_tokens)
+                ):
+                    pc.capture(self._live_tokens, cache, self.drafter)
+                self.forward.reset()
+                if self.drafter is not None:
+                    self.drafter.reset()
+                cache = getattr(self.forward, "cache", None)
+            elif self.drafter is not None:
+                self.drafter.reset()
+
+            # Level 2: Pinned host-RAM LRU snapshot restore (~12 ms at 4K tokens)
+            if cache is not None and cache.get_seq_length() == 0:
+                snap = pc.match(tokens, allow_exact=True)
+                if snap is not None:
+                    before_r = pc.restore_ms
+                    restored_logits = pc.restore(
+                        snap,
+                        cache,
+                        self.drafter,
+                        config=getattr(getattr(self.forward, "model", None), "config", None),
+                    )
+                    restore_ms = pc.restore_ms - before_r
+                    pc.hits_ram += 1
+                    pc.cached_tokens_reused += snap.n_tokens
+                    source = "ram"
+                    reused = snap.n_tokens
+                    start = snap.n_tokens
+                    if start == total:
+                        self.forward.last = restored_logits
+                else:
+                    pc.misses += 1
+            else:
+                pc.misses += 1
+
+        if start < total:
+            sys_checkpoint = None
+            if chat and start == 0 and self.user_header in tokens:
+                sys_end = tokens.index(self.user_header)
+                if 32 <= sys_end < total and not pc.has(tokens[:sys_end]):
+                    sys_checkpoint = sys_end
+            self._prefill_chunks(
+                tokens, start, total, chat=chat, sys_checkpoint=sys_checkpoint
+            )
+            if total >= 64 and cache is not None:
+                pc.capture(tokens, cache, self.drafter, last_logits=self.forward.last)
+
+        self._live_tokens = list(tokens)
         begin_decode = getattr(self.forward, "begin_decode", None)
         if begin_decode is not None:
             begin_decode()
+        self._last_prefill_info = {
+            "source": source,
+            "reused_tokens": reused,
+            "computed_tokens": total - start,
+            "restore_ms": round(restore_ms, 2),
+        }
 
     def _emit_token(self, token, channel, decoder):
         events = []
@@ -317,11 +511,9 @@ class Runtime:
     def _stream_speculative(self, tokens, max_tokens, *, steady_after=0, temperature=1.0):
         import torch
 
-        self.drafter.reset()
-        self.forward.reset()
         initial = self.cpu_times()
         start = perf_counter()
-        self.prefill(tokens)
+        self.prefill(tokens, manage_reset=True)
         prefilled = perf_counter()
         after_prefill = self.cpu_times()
         if hasattr(self.forward, "store") and self.forward.store.has_expert_cache():
@@ -404,6 +596,8 @@ class Runtime:
                 n_keep = accepted + 1
                 self.forward.rollback_to(pos0 + n_keep, n_keep - 1, block_len)
                 self.drafter.inject(verify_feats[:n_keep], pos0)
+                self._live_tokens.extend([anchor, *draft_tokens[:accepted]])
+                self.forward.last = None
                 torch.cuda.synchronize()
                 decode_s += perf_counter() - before
 
@@ -450,6 +644,8 @@ class Runtime:
         cache_stats = {}
         if hasattr(self.forward, "store") and self.forward.store.has_expert_cache():
             cache_stats["expert_cache"] = self.forward.store.expert_cache_stats()
+        if self._last_prefill_info:
+            cache_stats["prefix_cache"] = dict(self._last_prefill_info)
         yield {
             "choices": [{"delta": {}, "finish_reason": finish}],
             "usage": {"prompt_tokens": len(tokens), "completion_tokens": count},
@@ -468,8 +664,7 @@ class Runtime:
             },
         }
 
-    def stream(self, text, max_tokens, effort="medium", *, steady_after=0, temperature=1.0):
-        tokens = self.prompt_tokens(text, effort)
+    def stream_tokens(self, tokens, max_tokens, *, steady_after=0, temperature=1.0):
         if not 0 < max_tokens <= 12288 - len(tokens):
             raise ValueError(
                 "The prompt and generation budget must fit the 12288-token context"
@@ -479,10 +674,9 @@ class Runtime:
                 tokens, max_tokens, steady_after=steady_after, temperature=temperature
             )
             return
-        self.forward.reset()
         initial = self.cpu_times()
         start = perf_counter()
-        self.prefill(tokens)
+        self.prefill(tokens, manage_reset=True)
         prefilled = perf_counter()
         after_prefill = self.cpu_times()
         if hasattr(self.forward, "store") and self.forward.store.has_expert_cache():
@@ -494,7 +688,7 @@ class Runtime:
         decode_s = 0.0
         skipped_s = 0.0
         for count in range(1, max_tokens + 1):
-            token = self.forward.sample()
+            token = self.forward.sample(temperature)
             if self.forward.is_end(token):
                 finish = "stop"
                 break
@@ -511,6 +705,7 @@ class Runtime:
             if count < max_tokens:
                 before = perf_counter()
                 self.forward.decode([token])
+                self._live_tokens.append(token)
                 decode_s += perf_counter() - before
                 steps += 1
                 if steps <= steady_after:
@@ -526,6 +721,8 @@ class Runtime:
         cache_stats = {}
         if hasattr(self.forward, "store") and self.forward.store.has_expert_cache():
             cache_stats["expert_cache"] = self.forward.store.expert_cache_stats()
+        if self._last_prefill_info:
+            cache_stats["prefix_cache"] = dict(self._last_prefill_info)
         yield {
             "choices": [{"delta": {}, "finish_reason": finish}],
             "usage": {"prompt_tokens": len(tokens), "completion_tokens": count},
@@ -540,6 +737,20 @@ class Runtime:
                 "predicted_per_second": steps / decode_s if steps else None,
             },
         }
+
+    def stream(self, text, max_tokens, effort="medium", *, steady_after=0, temperature=1.0):
+        tokens = self.prompt_tokens(text, effort)
+        yield from self.stream_tokens(
+            tokens, max_tokens, steady_after=steady_after, temperature=temperature
+        )
+
+    def stream_messages(
+        self, messages, max_tokens, effort="medium", *, steady_after=0, temperature=1.0
+    ):
+        tokens = self.prompt_messages(messages, effort)
+        yield from self.stream_tokens(
+            tokens, max_tokens, steady_after=steady_after, temperature=temperature
+        )
 
     def cpu_times(self):
         if self.counter is None:

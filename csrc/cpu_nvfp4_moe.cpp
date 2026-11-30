@@ -176,6 +176,37 @@ struct UniqueExpertGroup {
 
 }  // namespace
 
+void fast_parallel_memcpy_pair(void * dst,
+                               const void * src1, size_t n1,
+                               const void * src2, size_t n2) {
+    auto * d1 = static_cast<uint8_t *>(dst);
+    auto * d2 = d1 + n1;
+    const auto * s1 = static_cast<const uint8_t *>(src1);
+    const auto * s2 = static_cast<const uint8_t *>(src2);
+    const size_t total = n1 + n2;
+    if (total < 262144) {
+        std::memcpy(d1, s1, n1);
+        std::memcpy(d2, s2, n2);
+        return;
+    }
+    // Keep pinned bounce buffer warm in 32 MiB L3 cache for coherent PCIe DMA snooping.
+    constexpr int NT = 4;
+    const size_t c1 = (n1 + NT - 1) / NT;
+    const size_t c2 = (n2 + NT - 1) / NT;
+    #pragma omp parallel num_threads(NT)
+    {
+        const int tid = omp_get_thread_num();
+        const size_t off1 = static_cast<size_t>(tid) * c1;
+        if (off1 < n1) {
+            std::memcpy(d1 + off1, s1 + off1, std::min(c1, n1 - off1));
+        }
+        const size_t off2 = static_cast<size_t>(tid) * c2;
+        if (off2 < n2) {
+            std::memcpy(d2 + off2, s2 + off2, std::min(c2, n2 - off2));
+        }
+    }
+}
+
 void cpu_moe_nvfp4_grouped(
     const void * w1_base, size_t w1_stride,
     const void * w2_base, size_t w2_stride,

@@ -3,6 +3,7 @@
 from functools import partial
 
 import torch
+from torch.nn import functional as F
 
 from .attention import flash
 
@@ -22,7 +23,10 @@ def kv_projection(projection, values, source, cache, conv_mask, cache_offset, kw
 
 def relative_logits(bias, values, position_ids):
     states = values.reshape(*values.shape[:-1], bias.num_heads, -1)
-    return (bias.norm(states, position_ids) @ bias.proj).transpose(1, 2)
+    normed = bias.norm(states, position_ids)
+    if values.shape[1] > 8:
+        return normed.transpose(1, 2) @ bias.proj
+    return (normed @ bias.proj).transpose(1, 2)
 
 
 def prepared_attention(attn, q, k, v, slot, logits, sinks, distance, causal, position):
@@ -62,10 +66,25 @@ def prepared_attention(attn, q, k, v, slot, logits, sinks, distance, causal, pos
     )
 
 
-def prepared_attention_batch(attn, q, k, v, logits, sinks, position_ids, graph_position):
+def prepared_attention_batch(
+    attn, q, k, v, logits, sinks, position_ids, graph_position, cache=None
+):
     tokens = q.shape[2]
     padded = k.shape[-2]
-    mask = q.new_empty((1, attn.num_heads, tokens, padded), dtype=torch.float16)
+    needed = attn.num_heads * tokens * padded
+    if graph_position is None and cache is not None:
+        buf = getattr(cache, "_prefill_mask_buf", None)
+        if buf is None or buf.numel() < needed:
+            had_old = buf is not None
+            cache._prefill_mask_buf = None
+            buf = None
+            if had_old:
+                torch.cuda.empty_cache()
+            buf = torch.empty((needed,), dtype=torch.float16, device=q.device)
+            cache._prefill_mask_buf = buf
+        mask = buf[:needed].view(1, attn.num_heads, tokens, padded)
+    else:
+        mask = q.new_empty((1, attn.num_heads, tokens, padded), dtype=torch.float16)
     logits = logits.contiguous()
     sinks = sinks.contiguous()
     base_pos = 0 if graph_position is not None else int(position_ids[0, 0].item())
@@ -82,6 +101,7 @@ def prepared_attention_batch(attn, q, k, v, logits, sinks, position_ids, graph_p
         graph_position.data_ptr() if graph_position is not None else 0,
         attn.sliding_window or 0,
     )
+    del logits
     return attn.packed_store.attention(
         q.contiguous(), k, v, mask, attn.zero_sinks, attn.scaling
     )
@@ -158,6 +178,30 @@ def decode_attention(
                 attention_mask,
                 cache.graph_position,
             )
+    elif tokens > 1 and attn.prepare_decode_mask_batch is not None:
+        # Prefill fast path: fused FP16 mask directly into ggml Flash Attention (zero FP32 [H,Q,K] blowup!).
+        pos0 = int(position[0, 0].item())
+        window = attn.sliding_window or 0
+        start_abs = (pos0 - window + 1) if (window > 0 and pos0 >= window) else 0
+        visible = pos0 + tokens - start_abs
+        if k.shape[-2] == visible:
+            pad = -visible % 256
+            k_h = k.half() if k.dtype != torch.float16 else k
+            v_h = v.half() if v.dtype != torch.float16 else v
+            if pad:
+                k_h = F.pad(k_h, (0, 0, 0, pad))
+                v_h = F.pad(v_h, (0, 0, 0, pad))
+            output = prepared_attention_batch(
+                attn,
+                q,
+                k_h.contiguous(),
+                v_h.contiguous(),
+                logits,
+                sinks,
+                position,
+                None,
+                cache=cache,
+            )
     if output is None:
         indices = relative_distance.clamp(0, rb.rel_extent - 1)
         bias = logits.gather(-1, indices.expand(*logits.shape[:2], -1, -1))
@@ -185,7 +229,11 @@ def forward(attn, fallback, hidden_states, *args, **kwargs):
         not args
         and hidden_states.ndim == 3
         and hidden_states.shape[0] == 1
-        and (tokens == 1 or (2 <= tokens <= 8 and getattr(cache, "enabled", False)))
+        and (
+            tokens == 1
+            or (2 <= tokens <= 8 and getattr(cache, "enabled", False))
+            or (2 <= tokens <= 512 and attn.prepare_decode_mask_batch is not None)
+        )
         and hidden_states.dtype == torch.float32
         and hidden_states.is_cuda
         and hidden_states.is_contiguous()

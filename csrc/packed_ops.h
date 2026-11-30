@@ -25,6 +25,9 @@ struct ggml_cuda_mm_fusion_args_host;
 void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context &, const ggml_tensor *,
                             const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
                             const ggml_cuda_mm_fusion_args_host *);
+void ggml_cuda_mul_mat_q(ggml_backend_cuda_context &, const ggml_tensor *,
+                        const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
+                        const ggml_cuda_mm_fusion_args_host *);
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context &, const ggml_tensor *,
                             const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
                             const ggml_cuda_mm_fusion_args_host *);
@@ -212,6 +215,11 @@ public:
         if (!tail_pred_ids.is_none() && tokens <= ExpertCache::MAX_TOKENS) {
             tail_ptr = static_cast<const int32_t *>(data(tail_pred_ids, true, "torch.int32"));
             tail_cands = tail_pred_ids.attr("numel")().cast<int>() / 6;
+        }
+        if (tokens > ExpertCache::MAX_TOKENS) {
+            expert_cache->forward_prefill(
+                layer_idx, tokens, x_ptr, id_ptr, rt_ptr, out_ptr, gate_cap, up_cap, stream);
+            return output;
         }
         for (int off = 0; off < tokens; off += ExpertCache::MAX_TOKENS) {
             const int chunk = std::min(ExpertCache::MAX_TOKENS, tokens - off);
@@ -469,18 +477,44 @@ public:
         }
 
         const bool is_dspark = name.rfind("dspark.", 0) == 0;
-        const bool direct_q8 = shared_q8 && device && !routed &&
+        const bool direct_q8_vec = shared_q8 && device && !routed &&
                                (shape[0] == 1 || ((recording_loop || is_dspark) && shape[0] <= 8)) &&
                                w->type == GGML_TYPE_Q8_0 && name != "output.weight";
-        if (direct_q8 || recording_loop) {
+        const bool direct_q8_mmq = shared_q8 && expert_cache != nullptr && device && !routed &&
+                               !recording_loop && shape[0] > 8 && w->type == GGML_TYPE_Q8_0 &&
+                               name != "output.weight";
+        const bool direct_bf16_pf = shared_q8 && expert_cache != nullptr && device && !routed &&
+                               !recording_loop && shape[0] > 8 && w->type == GGML_TYPE_BF16 &&
+                               w->ne[1] <= 64 && name != "output.weight";
+        if (direct_q8_vec || direct_q8_mmq || direct_bf16_pf || recording_loop) {
             // The small BF16 sink projection uses the same MMVF kernel as ggml's
             // normal path. Call it directly to avoid a nested graph launch.
-            if (!direct_q8 && (!device || routed || shape[0] > 8 ||
+            if (!direct_q8_vec && !direct_q8_mmq && !direct_bf16_pf && (!device || routed || shape[0] > 8 ||
                 !ggml_cuda_should_use_mmvf(w, compute_capability, warp_size, 1)))
                 throw std::runtime_error("No capture-safe projection for " + name);
             // The native kernels read and write the Torch allocations directly. The
             // completion wait on the caller stream protects allocator lifetime.
             auto output = x.attr("new_empty")(py::make_tuple(shape[0], 1, w->ne[1]));
+            auto stream = torch_stream();
+            if (direct_bf16_pf) {
+                auto * out_base = static_cast<float *>(data(output, true, "torch.float32"));
+                auto * in_base = static_cast<float *>(input_data);
+                begin_native(stream);
+                for (int64_t off = 0; off < shape[0]; off += 8) {
+                    const int64_t chunk = std::min<int64_t>(8, shape[0] - off);
+                    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{
+                        ggml_init({3 * ggml_tensor_overhead(), nullptr, true}), ggml_free};
+                    if (!ctx) throw std::runtime_error("Cannot allocate BF16 projection descriptors");
+                    auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, shape[2], chunk);
+                    auto * result = ggml_mul_mat(ctx.get(), w, input);
+                    input->data = in_base + off * shape[2];
+                    result->data = out_base + off * w->ne[1];
+                    ggml_cuda_mul_mat_vec_f(*static_cast<ggml_backend_cuda_context *>(gpu->context),
+                                           w, input, nullptr, result, nullptr);
+                }
+                end_native(stream);
+                return output;
+            }
             std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{
                 ggml_init({3 * ggml_tensor_overhead(), nullptr, true}), ggml_free};
             if (!ctx) throw std::runtime_error("Cannot allocate shared projection descriptors");
@@ -488,9 +522,13 @@ public:
             auto * result = ggml_mul_mat(ctx.get(), w, input);
             input->data = input_data;
             result->data = data(output, true, "torch.float32");
-            auto stream = torch_stream();
-            if (direct_q8) {
+            if (direct_q8_vec) {
                 matvec(w, input, nullptr, result, stream);
+            } else if (direct_q8_mmq) {
+                begin_native(stream);
+                ggml_cuda_mul_mat_q(*static_cast<ggml_backend_cuda_context *>(gpu->context),
+                                    w, input, nullptr, result, nullptr);
+                end_native(stream);
             } else {
                 begin_native(stream);
                 ggml_cuda_mul_mat_vec_f(*static_cast<ggml_backend_cuda_context *>(gpu->context),

@@ -142,6 +142,57 @@ class DecodeKV(HalfKV):
     def advance_slot(self, layer_idx, seen, tokens=1):
         return self.advance_slot_to(layer_idx, seen + tokens)
 
+    def materialize_to_prefill(self):
+        """Convert active decode ring slots back to chronological prefill DynamicCache tensors."""
+        if not self.slots:
+            self.enabled = False
+            self.graph_position = None
+            return
+        for layer_idx, slot in list(self.slots.items()):
+            layer = self.layers[layer_idx]
+            seen = layer.get_seq_length()
+            if seen <= 0:
+                continue
+            window = layer.sliding_window if layer.is_sliding else 0
+            if window:
+                mirror = self._mirror(window)
+                keep = min(seen, window - 1)
+                r_start = (seen - keep) % mirror
+                if r_start + keep <= mirror:
+                    k_mat = slot.keys[..., r_start : r_start + keep, :].contiguous().clone()
+                    v_mat = slot.values[..., r_start : r_start + keep, :].contiguous().clone()
+                else:
+                    first = mirror - r_start
+                    tail = keep - first
+                    k_mat = torch.cat(
+                        [slot.keys[..., r_start:mirror, :], slot.keys[..., :tail, :]],
+                        dim=-2,
+                    ).contiguous()
+                    v_mat = torch.cat(
+                        [slot.values[..., r_start:mirror, :], slot.values[..., :tail, :]],
+                        dim=-2,
+                    ).contiguous()
+                layer.keys = k_mat
+                layer.values = v_mat
+                layer.cumulative_length = seen
+            else:
+                layer.keys = slot.keys[..., :seen, :].contiguous().clone()
+                layer.values = slot.values[..., :seen, :].contiguous().clone()
+            layer.is_initialized = True
+        self.slots.clear()
+        self._gather_bufs.clear()
+        self.loop_plan = None
+        self.attention_plans.clear()
+        self.fused_plans.clear()
+        self.fused_warmed.clear()
+        self.loop_warmup = 0
+        self._rollback_table = None
+        self.conv_snapshots.clear()
+        self.recording_conv_snapshots = False
+        self.enabled = False
+        self.graph_position = None
+        torch.cuda.empty_cache()
+
     def rollback_to(self, new_seen, keep_index, block_tokens):
         for layer_idx in self.slots:
             self.advance_slot_to(layer_idx, new_seen)

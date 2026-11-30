@@ -47,6 +47,12 @@ def main():
         default=0,
         help="Predicted uncached experts to prefetch per layer into ping-pong staging (requires --expert-cache-mib > 0)",
     )
+    parser.add_argument(
+        "--prefix-cache-mib",
+        type=int,
+        default=None,
+        help="Pinned host-RAM prefix cache budget in MiB (default: 4096 when --expert-cache-mib > 0, 0 disables)",
+    )
     args = parser.parse_args()
     spec_draft = args.spec_draft
     if spec_draft is None:
@@ -62,6 +68,7 @@ def main():
         spec_conf=args.spec_conf,
         expert_cache_mib=args.expert_cache_mib,
         prefetch_k=args.prefetch_k,
+        prefix_cache_mib=args.prefix_cache_mib,
     )
     for event in runtime.stream(args.prompt, args.max_tokens, args.reasoning_effort):
         delta = event["choices"][0]["delta"]

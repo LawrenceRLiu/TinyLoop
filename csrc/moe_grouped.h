@@ -33,6 +33,34 @@ cudaError_t inkling_grouped_moe_q5_k(const void * w, const void * y_q8_1, float 
                                      int max_group_count, int nrows, int ncols,
                                      size_t expert_stride_bytes, bool broadcast_tok,
                                      cudaStream_t stream);
+struct PrefillTile {
+    int32_t slot;        // slab slot index (0 when streaming a single staged expert)
+    int32_t count;       // 1..8 assignments in this tile
+    int32_t dst_off;     // contiguous offset in [0 .. batch_items - 1]
+    uint16_t tok_idx[8]; // token index in [0 .. 511]
+    uint8_t slot_k[8];   // router slot index k in [0 .. 7] for deterministic reduce
+    float routing[8];    // down_scale[e] * routing_weight for direct w2 store
+};
+
+cudaError_t inkling_prefill_reduce_slots(const float * down_slots, float * output,
+                                         int tokens, int width, cudaStream_t stream);
+
+cudaError_t inkling_prefill_act_q8_1(const float * gate_up, const float * up_scales_per_item,
+                                     void * y_q8_1, int num_items, int inter,
+                                     float gate_cap, float up_cap, cudaStream_t stream);
+cudaError_t inkling_prefill_moe_nvfp4(const void * w, const void * y_q8_1, float * dst,
+                                      const PrefillTile * d_tiles, int num_tiles,
+                                      int nrows, int ncols, size_t expert_stride_bytes,
+                                      bool is_w1, cudaStream_t stream);
+cudaError_t inkling_prefill_moe_q5_k(const void * w, const void * y_q8_1, float * dst,
+                                     const PrefillTile * d_tiles, int num_tiles,
+                                     int nrows, int ncols, size_t expert_stride_bytes,
+                                     bool is_w1, cudaStream_t stream);
+cudaError_t inkling_prefill_moe_q8_0(const void * w, const void * y_q8_1, float * dst,
+                                     const PrefillTile * d_tiles, int num_tiles,
+                                     int nrows, int ncols, size_t expert_stride_bytes,
+                                     bool is_w1, cudaStream_t stream);
+
 cudaError_t inkling_grouped_moe_q8_0(const void * w, const void * y_q8_1, float * dst,
                                      const GroupedMoePlan * d_plan, int num_groups,
                                      int max_group_count, int nrows, int ncols,
