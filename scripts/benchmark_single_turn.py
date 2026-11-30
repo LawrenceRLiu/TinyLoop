@@ -16,7 +16,11 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from inference_engine.checkpoint import CHECKPOINT, IDENTITY, SHA256, verify
-from inference_engine.runtime import GRAPH_SCOPES, resolve_decode_settings
+from inference_engine.runtime import (
+    GRAPH_SCOPES,
+    KV_CACHE_TYPES,
+    resolve_decode_settings,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "experiment_results"
@@ -196,6 +200,7 @@ class LocalEngine(ChatEngine):
             expert_cache_mib=args.expert_cache_mib,
             prefetch_k=args.prefetch_k,
             prefix_cache_mib=args.prefix_cache_mib,
+            kv_cache_type=args.kv_cache_type,
         )
 
     def events(self, payload):
@@ -493,6 +498,12 @@ def parse_args():
         default=0,
         help="Pinned host-RAM prefix cache budget in MiB (0 keeps single-turn benchmark cold across repetitions)",
     )
+    parser.add_argument(
+        "--kv-cache-type",
+        choices=KV_CACHE_TYPES,
+        default="f16",
+        help="KV cache precision/quantization type for the custom engine (default: f16)",
+    )
     args = parser.parse_args()
     if args.warmup_requests < 0 or args.warmup_tokens < 1 or args.steady_after < 0:
         parser.error(
@@ -574,7 +585,8 @@ def parse_args():
             from transformers import __version__
 
             args.engine_revision += " / transformers " + __version__
-            args.server_config = "Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8"
+            kv_label = "Q8_0 KV" if args.kv_cache_type == "q8_0" else "FP16 KV"
+            args.server_config = f"Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, {kv_label}, threads 8"
             args.server_config += (
                 f", execution {args.execution}, attention {args.attention}, "
                 f"short convolution {args.short_conv}, RMSNorm {args.rms_norm}, "

@@ -7,7 +7,12 @@ from time import perf_counter
 
 import torch
 
-from .dspark import DSPARK_BLOCK_SIZE, DSPARK_NUM_LAYERS
+from .dspark import (
+    DSPARK_BLOCK_SIZE,
+    DSPARK_NUM_LAYERS,
+    DSPARK_SWA_PATTERN,
+    DSPARK_SWA_RING,
+)
 
 
 @dataclass
@@ -21,6 +26,8 @@ class PrefixSnapshot:
     dspark_meta: tuple[int, list[tuple[int, int, tuple[int, ...]]], tuple[int, tuple[int, ...]] | None] | None
     logits_meta: tuple[int, tuple[int, ...]] | None
     nbytes: int
+    u8_slab: torch.Tensor | None = None
+    kv_dtype: torch.dtype = torch.float16
 
 
 class PrefixCache:
@@ -99,22 +106,30 @@ class PrefixCache:
         if hasattr(cache, "slots") and cache.slots:
             cache.materialize_to_prefill()
 
-        # First pass: collect tensors & compute exact flat slab sizes (only 2 pin_memory allocs!).
+        # First pass: collect tensors & compute exact flat slab sizes (minimal pin_memory allocs).
         kv_tensors: list[tuple[int, torch.Tensor, torch.Tensor, int, bool]] = []
         conv_tensors: list[tuple[int, int, torch.Tensor]] = []
+        u8_elems = 0
         fp16_elems = 0
         fp32_elems = 0
+        kv_dtype = torch.float16
 
         for layer_idx, layer in enumerate(cache.layers):
             if getattr(layer, "is_initialized", False) and layer.keys is not None and layer.values is not None:
-                k = layer.keys if layer.keys.dtype == torch.float16 else layer.keys.half()
-                v = layer.values if layer.values.dtype == torch.float16 else layer.values.half()
-                k = k.contiguous()
-                v = v.contiguous()
+                if layer.keys.dtype == torch.uint8:
+                    kv_dtype = torch.uint8
+                    k = layer.keys.contiguous()
+                    v = layer.values.contiguous()
+                    u8_elems += k.numel() + v.numel()
+                else:
+                    k = layer.keys if layer.keys.dtype == torch.float16 else layer.keys.half()
+                    v = layer.values if layer.values.dtype == torch.float16 else layer.values.half()
+                    k = k.contiguous()
+                    v = v.contiguous()
+                    fp16_elems += k.numel() + v.numel()
                 seen = layer.get_seq_length()
                 is_sliding = bool(getattr(layer, "is_sliding", False))
                 kv_tensors.append((layer_idx, k, v, seen, is_sliding))
-                fp16_elems += k.numel() + v.numel()
             conv_states = getattr(layer, "conv_states", None)
             has_prev = getattr(layer, "has_previous_state", None)
             if conv_states is not None and has_prev is not None:
@@ -130,8 +145,9 @@ class PrefixCache:
         if drafter is not None and drafter.ctx_len > 0 and drafter.k_cache[0] is not None:
             dspark_ctx = drafter.ctx_len
             for il in range(DSPARK_NUM_LAYERS):
-                dk = drafter.k_cache[il][:, :, :dspark_ctx, :].contiguous()
-                dv = drafter.v_cache[il][:, :, :dspark_ctx, :].contiguous()
+                keep = min(dspark_ctx, DSPARK_SWA_RING) if DSPARK_SWA_PATTERN[il] else dspark_ctx
+                dk = drafter.k_cache[il][:, :, :keep, :].contiguous()
+                dv = drafter.v_cache[il][:, :, :keep, :].contiguous()
                 dspark_kv.append((dk, dv))
                 fp16_elems += dk.numel() + dv.numel()
             if drafter.last_f_rnn is not None:
@@ -143,24 +159,34 @@ class PrefixCache:
             logits_c = last_logits.float().contiguous()
             fp32_elems += logits_c.numel()
 
-        nbytes = fp16_elems * 2 + fp32_elems * 4
+        nbytes = u8_elems + fp16_elems * 2 + fp32_elems * 4
         if nbytes == 0 or not self._evict_for(nbytes):
             return None
 
+        u8_slab = torch.empty((u8_elems,), dtype=torch.uint8, pin_memory=True) if u8_elems > 0 else None
         fp16_slab = torch.empty((max(1, fp16_elems),), dtype=torch.float16, pin_memory=True)
         fp32_slab = torch.empty((max(1, fp32_elems),), dtype=torch.float32, pin_memory=True)
 
         kv_meta = []
+        off8 = 0
         off16 = 0
         for layer_idx, k, v, seen, is_sliding in kv_tensors:
             kn = k.numel()
             vn = v.numel()
-            fp16_slab[off16 : off16 + kn].copy_(k.view(-1), non_blocking=True)
-            k_off = off16
-            off16 += kn
-            fp16_slab[off16 : off16 + vn].copy_(v.view(-1), non_blocking=True)
-            v_off = off16
-            off16 += vn
+            if k.dtype == torch.uint8:
+                u8_slab[off8 : off8 + kn].copy_(k.view(-1), non_blocking=True)
+                k_off = off8
+                off8 += kn
+                u8_slab[off8 : off8 + vn].copy_(v.view(-1), non_blocking=True)
+                v_off = off8
+                off8 += vn
+            else:
+                fp16_slab[off16 : off16 + kn].copy_(k.view(-1), non_blocking=True)
+                k_off = off16
+                off16 += kn
+                fp16_slab[off16 : off16 + vn].copy_(v.view(-1), non_blocking=True)
+                v_off = off16
+                off16 += vn
             kv_meta.append((layer_idx, k_off, v_off, tuple(k.shape), seen, is_sliding))
 
         conv_meta = []
@@ -210,6 +236,8 @@ class PrefixCache:
             dspark_meta=dspark_meta,
             logits_meta=logits_meta,
             nbytes=nbytes,
+            u8_slab=u8_slab,
+            kv_dtype=kv_dtype,
         )
         self.entries[key] = snap
         self.used_bytes += nbytes
@@ -258,18 +286,19 @@ class PrefixCache:
             layer.device = dev
             layer.dtype = torch.float32
 
+        kv_slab = snap.u8_slab if snap.kv_dtype == torch.uint8 else fp16_slab
         for layer_idx, k_off, v_off, shape, seen, is_sliding in snap.kv_meta:
             numel = 1
             for d in shape:
                 numel *= d
-            k_gpu = fp16_slab[k_off : k_off + numel].view(shape).to(dev, non_blocking=True)
-            v_gpu = fp16_slab[v_off : v_off + numel].view(shape).to(dev, non_blocking=True)
+            k_gpu = kv_slab[k_off : k_off + numel].view(shape).to(dev, non_blocking=True)
+            v_gpu = kv_slab[v_off : v_off + numel].view(shape).to(dev, non_blocking=True)
             layer = cache.layers[layer_idx]
             layer.keys = k_gpu
             layer.values = v_gpu
             layer.is_initialized = True
             layer.device = dev
-            layer.dtype = torch.float16
+            layer.dtype = snap.kv_dtype
             if is_sliding:
                 layer.cumulative_length = seen
                 if hasattr(layer, "_sliding_window_tensor"):
@@ -283,10 +312,11 @@ class PrefixCache:
                 numel = 1
                 for d in shape:
                     numel *= d
-                drafter.k_cache[il][:, :, :dspark_ctx, :].copy_(
+                keep = shape[2]
+                drafter.k_cache[il][:, :, :keep, :].copy_(
                     fp16_slab[k_off : k_off + numel].view(shape), non_blocking=True
                 )
-                drafter.v_cache[il][:, :, :dspark_ctx, :].copy_(
+                drafter.v_cache[il][:, :, :keep, :].copy_(
                     fp16_slab[v_off : v_off + numel].view(shape), non_blocking=True
                 )
             drafter.ctx_len = dspark_ctx

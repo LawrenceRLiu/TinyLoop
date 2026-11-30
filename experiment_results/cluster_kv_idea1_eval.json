@@ -1,0 +1,334 @@
+{
+  "LongBench-8K": {
+    "oracle_decode_tok_s": 33.55187555427338,
+    "oracle_free_vram_mib": 1103.5,
+    "ablations": [
+      {
+        "label": "k=512  dot  cold=True",
+        "n_eval": 64,
+        "matches": 64,
+        "agreement_p": 1.0,
+        "exp_accept_len": Infinity,
+        "mean_kl": 0.003876491762552224,
+        "median_kl": 0.0002546683535911143,
+        "mean_cos": 0.9993162490427494,
+        "decode_tok_s": 8.735659899864505,
+        "build_ms": 1167.0042269979604,
+        "free_vram_mib": 1235.5,
+        "lru_hit_rate": 0.855621337890625,
+        "fetched_mib": 295.6875,
+        "fetch_ms_per_tok": 2.4073380002391787,
+        "avg_clusters_per_head": 228.90625,
+        "splits": 314,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=512  dot  cold=False",
+        "n_eval": 64,
+        "matches": 63,
+        "agreement_p": 0.984375,
+        "exp_accept_len": 64.0,
+        "mean_kl": 0.005567287047037501,
+        "median_kl": 0.0006979464669711888,
+        "mean_cos": 0.9986478928476572,
+        "decode_tok_s": 8.83760940659121,
+        "build_ms": 693.7323469974217,
+        "free_vram_mib": 1235.5,
+        "lru_hit_rate": 0.855255126953125,
+        "fetched_mib": 296.4375,
+        "fetch_ms_per_tok": 2.462893750703188,
+        "avg_clusters_per_head": 228.90625,
+        "splits": 314,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=1024 dot  cold=True",
+        "n_eval": 64,
+        "matches": 63,
+        "agreement_p": 0.984375,
+        "exp_accept_len": 64.0,
+        "mean_kl": 0.002645357534673381,
+        "median_kl": 0.0001015884117805399,
+        "mean_cos": 0.9995103478431702,
+        "decode_tok_s": 8.348914095304453,
+        "build_ms": 696.2816390005173,
+        "free_vram_mib": 1215.5,
+        "lru_hit_rate": 0.8060684204101562,
+        "fetched_mib": 794.34375,
+        "fetch_ms_per_tok": 6.278301906945671,
+        "avg_clusters_per_head": 228.90625,
+        "splits": 314,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=1024 dot  cold=False",
+        "n_eval": 64,
+        "matches": 63,
+        "agreement_p": 0.984375,
+        "exp_accept_len": 64.0,
+        "mean_kl": 0.0031705957312446794,
+        "median_kl": 0.0003518849262036383,
+        "mean_cos": 0.9992187833413482,
+        "decode_tok_s": 8.386549124840291,
+        "build_ms": 697.6937090003048,
+        "free_vram_mib": 1215.5,
+        "lru_hit_rate": 0.8072967529296875,
+        "fetched_mib": 789.3125,
+        "fetch_ms_per_tok": 6.276123248994736,
+        "avg_clusters_per_head": 228.90625,
+        "splits": 314,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=1024 mass cold=True",
+        "n_eval": 64,
+        "matches": 63,
+        "agreement_p": 0.984375,
+        "exp_accept_len": 64.0,
+        "mean_kl": 0.0029976344777229097,
+        "median_kl": 0.00017677235882729292,
+        "mean_cos": 0.9994559464976192,
+        "decode_tok_s": 8.332494879290088,
+        "build_ms": 695.666389001417,
+        "free_vram_mib": 1215.5,
+        "lru_hit_rate": 0.8215408325195312,
+        "fetched_mib": 730.96875,
+        "fetch_ms_per_tok": 5.814488234136661,
+        "avg_clusters_per_head": 228.90625,
+        "splits": 314,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=1024 dot  a=0.25 cold=True",
+        "n_eval": 64,
+        "matches": 63,
+        "agreement_p": 0.984375,
+        "exp_accept_len": 64.0,
+        "mean_kl": 0.002410166414143993,
+        "median_kl": 0.00017675585695542395,
+        "mean_cos": 0.999508049339056,
+        "decode_tok_s": 8.275054379431827,
+        "build_ms": 699.6695220004767,
+        "free_vram_mib": 1215.5,
+        "lru_hit_rate": 0.7949600219726562,
+        "fetched_mib": 839.84375,
+        "fetch_ms_per_tok": 6.633383219082134,
+        "avg_clusters_per_head": 228.90625,
+        "splits": 314,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=2048 dot  cold=True",
+        "n_eval": 64,
+        "matches": 63,
+        "agreement_p": 0.984375,
+        "exp_accept_len": 64.0,
+        "mean_kl": 0.0011260709847319586,
+        "median_kl": 0.0001579188392497599,
+        "mean_cos": 0.9996714275330305,
+        "decode_tok_s": 7.706115372752452,
+        "build_ms": 695.3366290035774,
+        "free_vram_mib": 1131.5,
+        "lru_hit_rate": 0.8137550354003906,
+        "fetched_mib": 1525.71875,
+        "fetch_ms_per_tok": 11.967482608611135,
+        "avg_clusters_per_head": 228.90625,
+        "splits": 314,
+        "online_inserts": 4032
+      }
+    ]
+  },
+  "LongBench-16K": {
+    "oracle_decode_tok_s": 26.865986269597645,
+    "oracle_free_vram_mib": 881.5,
+    "ablations": [
+      {
+        "label": "k=512  dot  cold=True",
+        "n_eval": 64,
+        "matches": 62,
+        "agreement_p": 0.96875,
+        "exp_accept_len": 32.0,
+        "mean_kl": 0.00828525393991981,
+        "median_kl": 0.000815579027403146,
+        "mean_cos": 0.9994817161932588,
+        "decode_tok_s": 8.672433949606692,
+        "build_ms": 2419.6374189996277,
+        "free_vram_mib": 1231.5,
+        "lru_hit_rate": 0.8772735595703125,
+        "fetched_mib": 251.34375,
+        "fetch_ms_per_tok": 2.0814743286337034,
+        "avg_clusters_per_head": 489.8125,
+        "splits": 628,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=512  dot  cold=False",
+        "n_eval": 64,
+        "matches": 61,
+        "agreement_p": 0.953125,
+        "exp_accept_len": 21.333333333333332,
+        "mean_kl": 0.018644280587740286,
+        "median_kl": 0.004718823358416557,
+        "mean_cos": 0.9988926677033305,
+        "decode_tok_s": 8.844960422436559,
+        "build_ms": 1484.891546999279,
+        "free_vram_mib": 1231.5,
+        "lru_hit_rate": 0.8663330078125,
+        "fetched_mib": 273.75,
+        "fetch_ms_per_tok": 2.2858176409954467,
+        "avg_clusters_per_head": 489.8125,
+        "splits": 628,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=1024 dot  cold=True",
+        "n_eval": 64,
+        "matches": 64,
+        "agreement_p": 1.0,
+        "exp_accept_len": Infinity,
+        "mean_kl": 0.003401737164078403,
+        "median_kl": 0.000874299556016922,
+        "mean_cos": 0.9997018994763494,
+        "decode_tok_s": 8.420013249632147,
+        "build_ms": 1493.9590229987516,
+        "free_vram_mib": 1211.5,
+        "lru_hit_rate": 0.8412322998046875,
+        "fetched_mib": 650.3125,
+        "fetch_ms_per_tok": 5.248174046755594,
+        "avg_clusters_per_head": 489.8125,
+        "splits": 628,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=1024 dot  cold=False",
+        "n_eval": 64,
+        "matches": 60,
+        "agreement_p": 0.9375,
+        "exp_accept_len": 16.0,
+        "mean_kl": 0.007373735101987404,
+        "median_kl": 0.0031704623252153397,
+        "mean_cos": 0.9993034116923809,
+        "decode_tok_s": 8.48580424532131,
+        "build_ms": 1488.5264559998177,
+        "free_vram_mib": 1211.5,
+        "lru_hit_rate": 0.8333740234375,
+        "fetched_mib": 682.5,
+        "fetch_ms_per_tok": 5.533264092377976,
+        "avg_clusters_per_head": 489.8125,
+        "splits": 628,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=1024 mass cold=True",
+        "n_eval": 64,
+        "matches": 62,
+        "agreement_p": 0.96875,
+        "exp_accept_len": 32.0,
+        "mean_kl": 0.0036145555057010142,
+        "median_kl": 0.0008880854584276676,
+        "mean_cos": 0.999686187133193,
+        "decode_tok_s": 8.30203650636443,
+        "build_ms": 1488.8658529962413,
+        "free_vram_mib": 1211.5,
+        "lru_hit_rate": 0.84735107421875,
+        "fetched_mib": 625.25,
+        "fetch_ms_per_tok": 5.098509078948155,
+        "avg_clusters_per_head": 489.8125,
+        "splits": 628,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=1024 dot  a=0.25 cold=True",
+        "n_eval": 64,
+        "matches": 64,
+        "agreement_p": 1.0,
+        "exp_accept_len": Infinity,
+        "mean_kl": 0.003196203980352032,
+        "median_kl": 0.0011481569381430745,
+        "mean_cos": 0.9996861414983869,
+        "decode_tok_s": 8.390276928002052,
+        "build_ms": 1498.6906129997806,
+        "free_vram_mib": 1211.5,
+        "lru_hit_rate": 0.8568954467773438,
+        "fetched_mib": 586.15625,
+        "fetch_ms_per_tok": 4.680952234139113,
+        "avg_clusters_per_head": 489.8125,
+        "splits": 628,
+        "online_inserts": 4032
+      },
+      {
+        "label": "k=2048 dot  cold=True",
+        "n_eval": 64,
+        "matches": 64,
+        "agreement_p": 1.0,
+        "exp_accept_len": Infinity,
+        "mean_kl": 0.002198306131408619,
+        "median_kl": 0.000692634261213243,
+        "mean_cos": 0.9997410466894507,
+        "decode_tok_s": 7.835336554179694,
+        "build_ms": 1482.026240999403,
+        "free_vram_mib": 1133.5,
+        "lru_hit_rate": 0.8339805603027344,
+        "fetched_mib": 1360.03125,
+        "fetch_ms_per_tok": 10.827600999391507,
+        "avg_clusters_per_head": 489.8125,
+        "splits": 628,
+        "online_inserts": 4032
+      }
+    ]
+  },
+  "NIAH-16K": {
+    "depth_20": {
+      "oracle": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey for project Orion. The"
+      },
+      "k=512  dot  cold=True": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey for project Orion. The"
+      },
+      "k=1024 dot  cold=True": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey for project Orion. The"
+      },
+      "k=1024 dot  cold=False": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey from internal log. This is"
+      },
+      "k=1024 mass cold=True": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey for project Orion. The"
+      },
+      "k=2048 dot  cold=True": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey for project Orion. The"
+      }
+    },
+    "depth_50": {
+      "oracle": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey for project Orion. The"
+      },
+      "k=512  dot  cold=True": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey for project Orion. The"
+      },
+      "k=1024 dot  cold=True": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey for project Orion. The"
+      },
+      "k=1024 dot  cold=False": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey for project Orion. The"
+      },
+      "k=1024 mass cold=True": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for secret verification passkey for project Orion. The"
+      },
+      "k=2048 dot  cold=True": {
+        "hit": false,
+        "out": "<|message_model|><|content_thinking|>The user asks for a secret verification passkey for project Orion."
+      }
+    }
+  }
+}

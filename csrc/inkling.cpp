@@ -47,6 +47,13 @@ cudaError_t inkling_gather_kv(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, i
 cudaError_t inkling_write_kv_batch(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, int, uintptr_t, uintptr_t);
 cudaError_t inkling_gather_kv_batch(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, int, int, uintptr_t, uintptr_t);
 cudaError_t inkling_prepare_mask_batch(uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, uintptr_t, uintptr_t, int);
+cudaError_t inkling_quantize_kv_q8(uintptr_t, uintptr_t, int, int, int, uintptr_t);
+cudaError_t inkling_write_kv_q8(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, uintptr_t, uintptr_t);
+cudaError_t inkling_write_kv_batch_q8(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, int, uintptr_t, uintptr_t);
+cudaError_t inkling_gather_kv_q8(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, uintptr_t, uintptr_t);
+cudaError_t inkling_gather_kv_batch_q8(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, int, int, uintptr_t, uintptr_t);
+cudaError_t inkling_dequantize_kv_q8_f16(uintptr_t, uintptr_t, int, int, int, int, int, uintptr_t);
+cudaError_t inkling_prepare_near_bias_batch(uintptr_t, uintptr_t, int, int, int, int, int, int, int, uintptr_t);
 template <typename T, void (*Free)(T *)>
 using Handle = std::unique_ptr<T, decltype(Free)>;
 
@@ -354,6 +361,34 @@ PYBIND11_MODULE(_inkling, m) {
         auto status = inkling_gather_kv_batch(keys, values, dst_keys, dst_values, width, heads, src_pitch, dst_pitch, window, mirror, count, stream, position);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
+    m.def("_quantize_kv_q8", [](uintptr_t src, uintptr_t dst, int head_width, int heads,
+                                int tokens, uintptr_t stream) {
+        auto status = inkling_quantize_kv_q8(src, dst, head_width, heads, tokens, stream);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
+    m.def("_write_kv_q8", [](uintptr_t k, uintptr_t v, uintptr_t keys, uintptr_t values,
+                             int width, int heads, int pitch, int index, int mirror,
+                             uintptr_t stream, uintptr_t position) {
+        auto status = inkling_write_kv_q8(k, v, keys, values, width, heads, pitch, index, mirror, stream, position);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
+    m.def("_write_kv_batch_q8", [](uintptr_t k, uintptr_t v, uintptr_t keys, uintptr_t values,
+                                   int width, int heads, int pitch, int base_pos, int mirror,
+                                   int tokens, uintptr_t stream, uintptr_t position) {
+        auto status = inkling_write_kv_batch_q8(k, v, keys, values, width, heads, pitch, base_pos, mirror, tokens, stream, position);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
+    m.def("_gather_kv_q8", [](uintptr_t keys, uintptr_t values, uintptr_t dst_keys, uintptr_t dst_values,
+                              int width, int heads, int window, uintptr_t stream, uintptr_t position) {
+        auto status = inkling_gather_kv_q8(keys, values, dst_keys, dst_values, width, heads, window, stream, position);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
+    m.def("_gather_kv_batch_q8", [](uintptr_t keys, uintptr_t values, uintptr_t dst_keys, uintptr_t dst_values,
+                                    int width, int heads, int src_pitch, int dst_pitch,
+                                    int window, int mirror, int count, uintptr_t stream, uintptr_t position) {
+        auto status = inkling_gather_kv_batch_q8(keys, values, dst_keys, dst_values, width, heads, src_pitch, dst_pitch, window, mirror, count, stream, position);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
     m.def("_prepare_attention_mask", [](uintptr_t logits, uintptr_t sinks, uintptr_t distance,
                            uintptr_t causal, uintptr_t output, int extent, int visible, int padded,
                            int heads, uintptr_t stream, uintptr_t position, int window) {
@@ -365,6 +400,17 @@ PYBIND11_MODULE(_inkling, m) {
                                               int extent, int padded, int heads, int tokens,
                                               int base_pos, uintptr_t stream, uintptr_t position, int window) {
         auto status = inkling_prepare_mask_batch(logits, sinks, output, extent, padded, heads, tokens, base_pos, stream, position, window);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
+    m.def("_dequantize_kv_q8_f16", [](uintptr_t src, uintptr_t dst, int width, int heads,
+                                      int src_pitch, int tok_start, int count, uintptr_t stream) {
+        auto status = inkling_dequantize_kv_q8_f16(src, dst, width, heads, src_pitch, tok_start, count, stream);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
+    m.def("_prepare_near_bias_batch", [](uintptr_t logits, uintptr_t output, int extent,
+                                         int near_valid, int near_pad, int heads, int tokens,
+                                         int pos0, int split, uintptr_t stream) {
+        auto status = inkling_prepare_near_bias_batch(logits, output, extent, near_valid, near_pad, heads, tokens, pos0, split, stream);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
     m.def("_rollback_conv_batch", &rollback_conv_batch);

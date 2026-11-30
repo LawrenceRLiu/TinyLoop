@@ -44,6 +44,7 @@ def run_inkling_longbench(args) -> dict:
         expert_cache_mib=args.expert_cache_mib,
         spec_draft=args.spec_draft,
         prefix_cache_mib=0,
+        kv_cache_type=args.kv_cache_type,
     )
     recs = load_jsonl(LONGBENCH_PATH)
     buckets = sorted({r["target_tokens"] for r in recs})
@@ -111,6 +112,7 @@ def run_inkling_longbench(args) -> dict:
             "expert_cache_mib": args.expert_cache_mib,
             "spec_draft": args.spec_draft,
             "prefix_cache_mib": 0,
+            "kv_cache_type": args.kv_cache_type,
         },
         "warmup_ms": round(warmup_ms, 2),
         "summary_by_bucket": summary,
@@ -127,6 +129,7 @@ def run_inkling_swe_agent(args) -> dict:
         expert_cache_mib=args.expert_cache_mib,
         spec_draft=args.spec_draft,
         prefix_cache_mib=args.prefix_cache_mib,
+        kv_cache_type=args.kv_cache_type,
     )
 
     # Warmup (discarded)
@@ -251,6 +254,7 @@ def run_inkling_swe_agent(args) -> dict:
             "expert_cache_mib": args.expert_cache_mib,
             "spec_draft": args.spec_draft,
             "prefix_cache_mib": args.prefix_cache_mib,
+            "kv_cache_type": args.kv_cache_type,
         },
         "warmup_ms": round(warmup_ms, 2),
         "cold": cold,
@@ -307,8 +311,8 @@ def run_llama_longbench(args) -> dict:
         "--fit", "off",
         "--no-op-offload",
         "--flash-attn", "on",
-        "--cache-type-k", "f16",
-        "--cache-type-v", "f16",
+        "--cache-type-k", args.kv_cache_type,
+        "--cache-type-v", args.kv_cache_type,
         "--cache-ram", "0",
         "--no-cache-prompt",
         "--no-context-shift",
@@ -396,6 +400,7 @@ def main():
     parser.add_argument("--expert-cache-mib", type=int, default=6500)
     parser.add_argument("--spec-draft", type=int, default=3)
     parser.add_argument("--prefix-cache-mib", type=int, default=4096)
+    parser.add_argument("--kv-cache-type", choices=["f16", "q8_0"], default="f16")
     parser.add_argument("--buckets", default=None, help="Comma-separated LongBench buckets (e.g. 512,2048,4096,8192)")
     parser.add_argument("--limit-per-bucket", type=int, default=3)
     parser.add_argument("--output", type=Path, default=None)

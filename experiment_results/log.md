@@ -1101,3 +1101,59 @@ All runs below executed on the exact code committed in `b9a8a10` (`21/21 pytest 
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `d19cdec9` (`4f016b7`) | 81.96 | 82.61 (86.70) | 81.94 | 72.90 | 2,104 ms | 1,867 ms | 100% |
 | `1801a329` (`b9a8a10`) | **83.16** | **84.02 (89.20)** | **83.18** | **78.15 (+7.2%)** | **1,009 ms (2.09×)** | **888 ms (2.10×)** | **100%** |
+
+### Summary — Phase 3: Q8_0 KV Cache (Stage 1A) + O(1)-Mask Far/Near Flash Attention (Stage 1B) + ClusterKV Prototype (Stage 2 / Idea 1)
+
+Hardware: RTX 3080 10 GiB (SM 8.6) + Ryzen 7 5800X (30 GiB RAM), concurrency 1, pinned `Inkling-2-Mini-UD-Q4_K_M.gguf` (`8078d149`). User explicitly authorized Q8_0 KV cache and sparse cluster KV experiments while preserving the FP16 KV default for all existing parity tests.
+
+#### 1. Stage 1A: Q8_0 KV Cache + Ringed DSpark SWA + Q8_0 PrefixCache (`tests/test_q8_kv.py`)
+
+- Added CUDA kernels `_quantize_kv_q8`, `_write_kv_q8`, `_write_kv_batch_q8`, `_gather_kv_q8`, `_gather_kv_batch_q8` (exact ggml `block_q8_0`: 34 B/32 elems = 136 B/head-token) and wired `GGML_TYPE_Q8_0` directly into `ggml_flash_attn_ext` (`PackedOps::attention`).
+- Ring-buffered DSpark's 2 SWA layers (`il in {0, 2}`, cap `1,040` tokens), cutting DSpark KV growth from `12 → 4 MiB / 1K` (`-124 MiB` at 16K).
+- Added `u8_slab` Q8_0 snapshot support to `PrefixCache` and lifted `max_ctx` to `65,536` for `--kv-cache-type q8_0` (`12,288` for `f16`).
+- **KV VRAM reduction**: **-46.9%** (`4K: 287.8 → 152.9 MiB`, `8K: 415.8 → 220.9 MiB`, `16K: 356.9 MiB` with `506 MiB` free VRAM & finite DSpark `N=4` verify).
+- **Parity vs F16 KV**: **8/8 top-1 match** across short & 4K LongBench-v2 prefill, `Q=1` decode, and `N=4` DSpark verify (`short`: `cos = 0.9999`, `KL <= 0.0014`; `4K`: `cos = 0.9963–0.9989`, `KL = 0.00012–0.052`).
+- **Q8_0 `PrefixCache` restore across SWA wrap (`P = 512, 1024, 1280`)**: **bitwise `0.0`** max logit diff and `0.0` DSpark `f_rnn` diff.
+
+#### 2. Stage 1B: O(1)-Mask Exact Far/Near Flash Attention (`packed_attention.py`, `attention_decode.cu`)
+
+- Exploits Inkling-2-Mini's `rel_extent = 1024` (zero relative bias and strictly past for all keys at distance `>= 1024`):
+  - **Far (`0 .. pos0 - 1024`)**: 2K-chunked `_dequantize_kv_q8_f16` (`<= 16 MiB` scratch) + unmasked native GQA `_scaled_dot_product_flash_attention` (`0` mask bytes!) with online LSE merge.
+  - **Near (`pos0 - 1024 .. visible`)**: bounded FP16 bias via `_prepare_near_bias_batch` (`<= 36 MiB` forever) + `_scaled_dot_product_efficient_attention(..., compute_log_sumexp=True)`.
+  - **Exact 3-way LSE merge (`Far + Near + virtual sink_proj`)** in FP32, eliminating the `[1, 24, Q, K]` attention mask wall and restoring `chunk = 512` prefill through 16K+.
+- **Numerical accuracy vs Exact FP32 reference** (Layer 5, `pos0 = 2048, vis = 2560`, same Q8_0 KV):
+  - `Far/Near`: **`max = 0.00541`, `mean = 7.3e-5`** (**31× more accurate** than single-pass `ggml_flash_attn_ext`, which had `max = 0.168`, `mean = 6.1e-4` from baking `bias - sink` up to `13.8` into FP16!).
+- **Dense Q8_0 Prefill Sweep** (`expert_cache_mib=6000`, `spec_draft=3`, `prefix_cache_mib=0`, LongBench-v2):
+
+| Context `L` | Prefill Time | Throughput | Free VRAM | Notes |
+|---:|---:|---:|---:|---|
+| **8,192** | **18,458 ms** | **443.8 tok/s** | 755 MiB | **+34.9%** vs Phase 2 `329.0 tok/s` (**3.22×** vs `llama.cpp`) |
+| **16,384** | **37,485 ms** | **437.1 tok/s** | 455 MiB | Virtually flat throughput from 8K → 16K |
+| **24,576** | **67,030 ms** | **366.6 tok/s** | 471 MiB | `chunk = 256` above 16K to bound HF causal/rel mask |
+
+#### 3. Stage 2 / Idea 1 Prototype: `ClusterKV` — Local 1K + VRAM LRU Hot Clusters + Cold Cluster Summaries
+
+- Architecture ([cluster_kv.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/cluster_kv.py)): exploits Inkling-2-Mini's **no-RoPE (`rope_dim = 0`)** position-invariant far keys on the 8 full-attention layers (`5, 11, 17, 23, 29, 35, 41, 47`).
+  - Dense **Local 1,024** ring in VRAM (exact `relative_position_bias`, rollback-safe deferred eviction).
+  - Per-KV-head GPU Euclidean K-means (`target_cluster_size = 32`, local 2-means split to `B_max = 64`, cold-pair cosine merge at hard `C_max` cap) → `228.9` clusters/head at 8K (`314` splits), `489.8` clusters/head at 16K (`628` splits).
+  - Exact far KV packed by cluster in pinned Host RAM + fixed VRAM LRU hot cluster cache (`lru_slots = 64` slabs/head) + exact **4-way LSE merge (`Local + Far-Hot + Far-Cold (k_centroid, v_mean, +log n_c) + Virtual Sink`)**.
+- **Teacher-forced agreement vs Exact Q8_0 Oracle** (`64` decode steps, [cluster_kv_idea1_eval.json](cluster_kv_idea1_eval.json)):
+
+| Prompt / Config (`Local 1K + Far top-k`) | Top-1 Agreement $p$ | Mean KL | Cos Sim | LRU Hit % | Fetch ms/tok | Free VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| **LongBench-8K — Exact Q8_0 Oracle** | 100.0% (64/64) | 0.0000 | 1.00000 | — | — | 1,104 MiB |
+| 8K `k=512` `dot` **`cold=True`** | **100.0% (64/64)** | 0.0039 | 0.99932 | 85.6% | 2.41 ms | **1,236 MiB** |
+| 8K `k=512` `dot` `cold=False` | 98.4% (63/64) | 0.0056 | 0.99865 | 85.5% | 2.46 ms | 1,236 MiB |
+| 8K `k=1024` `dot` **`cold=True`** | 98.4% (63/64) | 0.0026 | 0.99951 | 80.6% | 6.28 ms | 1,216 MiB |
+| 8K `k=2048` `dot` **`cold=True`** | 98.4% (63/64) | **0.0011** | **0.99967** | 81.4% | 11.97 ms | 1,132 MiB |
+| **LongBench-16K — Exact Q8_0 Oracle** | 100.0% (64/64) | 0.0000 | 1.00000 | — | — | 882 MiB |
+| 16K `k=512` `dot` **`cold=True`** (3.3% far) | 96.9% (62/64) | 0.0083 | 0.99948 | **87.7%** | **2.08 ms** | **1,232 MiB** |
+| 16K `k=512` `dot` `cold=False` | 95.3% (61/64) | 0.0186 | 0.99889 | 86.6% | 2.29 ms | 1,232 MiB |
+| **16K `k=1024` `dot` `cold=True` (6.7% far)** | **100.0% (64/64)** | **0.0034** | **0.99970** | **84.1%** | 5.25 ms | **1,212 MiB** |
+| 16K `k=1024` `dot` `cold=False` | 93.8% (60/64) | 0.0074 | 0.99930 | 83.3% | 5.53 ms | 1,212 MiB |
+| 16K `k=1024` `mass` `cold=True` | 96.9% (62/64) | 0.0036 | 0.99969 | 84.7% | 5.10 ms | 1,212 MiB |
+| 16K `k=1024` `dot` `α=0.25` `cold=True` | **100.0% (64/64)** | **0.0032** | **0.99969** | **85.7%** | 4.68 ms | **1,212 MiB** |
+| 16K `k=2048` `dot` **`cold=True`** | **100.0% (64/64)** | **0.0022** | **0.99974** | 83.4% | 10.83 ms | 1,134 MiB |
+
+- **16K Needle-in-a-Haystack Retrieval** (6-digit passkey at 20%, 50%, 80% depths with direct-answer assistant prefix): **3/3 (100%) exact passkey recall** across Oracle and every ClusterKV config (`k=512`, `1024`, `2048`), matching Oracle verbatim.
+- **Prototype decode speed note**: ungraphed prototype ran at `8.4–8.8 tok/s` vs Oracle `26.9 tok/s` strictly because `loop_graph` was bypassed (~80 ms/tok Python dispatch across 48 layers; PCIe fetch itself was only `2.1–5.2 ms/tok` before Q8_0 Host packing or C++ batching).

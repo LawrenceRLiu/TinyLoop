@@ -3,6 +3,7 @@
 import gc
 import re
 import sys
+from functools import partial
 
 import torch
 from torch import nn
@@ -12,11 +13,41 @@ from .checkpoint import CHECKPOINT, ROOT
 
 
 class HalfKV(DynamicCache):
-    def __init__(self, config, fp16_output=False):
+    def __init__(
+        self, config, fp16_output=False, *, kv_cache_type="f16", quantize_q8=None
+    ):
         super().__init__(config=config)
+        if kv_cache_type not in ("f16", "q8_0"):
+            raise ValueError(f"Unsupported kv_cache_type: {kv_cache_type}")
         self.fp16_output = fp16_output
+        self.kv_cache_type = kv_cache_type
+        self.quantize_q8 = quantize_q8
+
+    def _quantize_q8(self, x):
+        if self.quantize_q8 is None:
+            raise RuntimeError("Q8_0 KV cache requires native _quantize_kv_q8")
+        xc = x.float().contiguous()
+        batch, heads, tokens, width = xc.shape
+        if batch != 1 or width % 32 != 0 or not xc.is_cuda:
+            raise ValueError(
+                f"Incompatible tensor for Q8_0 KV quantization: {xc.shape}"
+            )
+        out = xc.new_empty((1, heads, tokens, (width // 32) * 34), dtype=torch.uint8)
+        self.quantize_q8(
+            xc.data_ptr(),
+            out.data_ptr(),
+            width,
+            heads,
+            tokens,
+            torch.cuda.current_stream(xc.device).cuda_stream,
+        )
+        return out
 
     def update(self, key_states, value_states, layer_idx, **kwargs):
+        if self.kv_cache_type == "q8_0":
+            k_q8 = self._quantize_q8(key_states)
+            v_q8 = self._quantize_q8(value_states)
+            return super().update(k_q8, v_q8, layer_idx, **kwargs)
         key, value = super().update(
             key_states.half(), value_states.half(), layer_idx, **kwargs
         )
@@ -258,14 +289,26 @@ def load_model(store):
 
 class TransformersForward:
     def __init__(
-        self, store, execution="eager", attention="flash", graph_scope="module"
+        self,
+        store,
+        execution="eager",
+        attention="flash",
+        graph_scope="module",
+        *,
+        kv_cache_type="f16",
+        quantize_q8=None,
     ):
         from .attention import install_attention
 
         self.attention = attention
+        self.kv_cache_type = kv_cache_type
         self.store = store
         self.loop_graph = None
-        self.cache_factory = HalfKV
+        self.cache_factory = (
+            partial(HalfKV, kv_cache_type=kv_cache_type, quantize_q8=quantize_q8)
+            if kv_cache_type != "f16"
+            else HalfKV
+        )
         self.cache = None
         self.dspark_taps = None
         self.last_feats = None
@@ -325,6 +368,8 @@ class TransformersForward:
                 self.cache.conv_snapshots.clear()
             if hasattr(self.cache, "slots"):
                 self.cache.slots.clear()
+            if getattr(self.cache, "cluster_kv", None) is not None:
+                self.cache.cluster_kv.reset()
         self.cache = None
         self.last = None
         self.last_feats = None
@@ -339,6 +384,10 @@ class TransformersForward:
     def begin_decode(self):
         if hasattr(self.cache, "_prefill_mask_buf"):
             self.cache._prefill_mask_buf = None
+        if hasattr(self.cache, "_far_kv_buf"):
+            self.cache._far_kv_buf = None
+        if getattr(self.cache, "cluster_kv", None) is not None:
+            self.cache.cluster_kv.build_from_cache(self.cache)
         if hasattr(self.cache, "slots"):
             self.cache.enabled = True
         torch.cuda.empty_cache()
@@ -363,7 +412,16 @@ class TransformersForward:
         if self.store.has_expert_cache():
             self.store.expert_cache_step()
         cache_enabled = getattr(self.cache, "enabled", False)
-        if self.loop_graph is not None and cache_enabled and 1 <= len(tokens) <= 8:
+        cluster_active = (
+            getattr(self.cache, "cluster_kv", None) is not None
+            and self.cache.cluster_kv.active
+        )
+        if (
+            self.loop_graph is not None
+            and cache_enabled
+            and not cluster_active
+            and 1 <= len(tokens) <= 8
+        ):
             self.loop_graph.begin(self.cache)
             if want_logits:
                 fused = self.loop_graph.run_fused_verify(
@@ -412,7 +470,16 @@ class TransformersForward:
             self.store.expert_cache_step()
         if hasattr(self.cache, "recording_conv_snapshots"):
             self.cache.recording_conv_snapshots = len(tokens) > 1
-        if self.loop_graph is not None and cache_enabled and 1 <= len(tokens) <= 8:
+        cluster_active = (
+            getattr(self.cache, "cluster_kv", None) is not None
+            and self.cache.cluster_kv.active
+        )
+        if (
+            self.loop_graph is not None
+            and cache_enabled
+            and not cluster_active
+            and 1 <= len(tokens) <= 8
+        ):
             self.loop_graph.begin(self.cache)
             try:
                 fused = self.loop_graph.run_fused_verify(

@@ -19,6 +19,8 @@ DSPARK_ROPE_BASE = 1_000_000.0
 DSPARK_RMS_EPS = 1e-6
 DSPARK_SWA_PATTERN = (True, False, True)
 DSPARK_SWA_WINDOW = 1025
+DSPARK_SWA_RING = DSPARK_SWA_WINDOW - 1
+DSPARK_SWA_CAP = DSPARK_SWA_RING + 16
 DSPARK_SOFTCAP = 30.0
 DSPARK_BLOCK_SIZE = 8
 DSPARK_VOCAB = 200058
@@ -59,7 +61,7 @@ def _pack_q8_0(w_cpu: torch.Tensor) -> bytes:
 class DSparkDrafter:
     """3-layer DFlash block drafter with Inkling-2-Mini's Markov RNN head."""
 
-    def __init__(self, store, target_model, path=DSPARK_CHECKPOINT, max_ctx=12288):
+    def __init__(self, store, target_model, path=DSPARK_CHECKPOINT, max_ctx=65536):
         verify_dspark(path)
         sys.path.insert(0, str(ROOT / "baselines/llama.cpp/gguf-py"))
         from gguf import GGUFReader
@@ -142,15 +144,17 @@ class DSparkDrafter:
         self.joint_proj_w = _bf16_tensor(tensors["joint_proj.weight"], "cuda")  # [768, 5120]
         self.joint_proj_b = _f32_tensor(tensors["joint_proj.bias"])  # [768]
 
-        # Precompute NeoX RoPE cos/sin table for positions [0, max_ctx + 16).
-        inv_freq = 1.0 / (
+        # Lazy NeoX RoPE cos/sin table growing up to max_ctx + 16 (avoids preallocating 32 MiB at short ctx).
+        self._rope_inv_freq = 1.0 / (
             DSPARK_ROPE_BASE
-            ** (torch.arange(0, DSPARK_HEAD_DIM, 2, device="cuda", dtype=torch.float32) / DSPARK_HEAD_DIM)
+            ** (
+                torch.arange(0, DSPARK_HEAD_DIM, 2, device="cuda", dtype=torch.float32)
+                / DSPARK_HEAD_DIM
+            )
         )
-        positions = torch.arange(max_ctx + 16, device="cuda", dtype=torch.float32)
-        freqs = torch.outer(positions, inv_freq)  # [max_ctx+16, 64]
-        self.rope_cos = freqs.cos().unsqueeze(1)  # [pos, 1, 64]
-        self.rope_sin = freqs.sin().unsqueeze(1)  # [pos, 1, 64]
+        self.rope_cos = None
+        self.rope_sin = None
+        self._ensure_rope_capacity(min(max_ctx + 16, 4096))
 
         self._graph_stream = torch.cuda.Stream()
         self._graph_pool = torch.cuda.graph_pool_handle()
@@ -159,8 +163,19 @@ class DSparkDrafter:
         self._markov_plan = None
         self.reset()
 
+    def _ensure_rope_capacity(self, needed: int):
+        cur = 0 if self.rope_cos is None else self.rope_cos.shape[0]
+        if needed <= cur:
+            return
+        new_len = max(needed, min(self.max_ctx + 16, max(4096, cur * 2)))
+        positions = torch.arange(new_len, device="cuda", dtype=torch.float32)
+        freqs = torch.outer(positions, self._rope_inv_freq)  # [new_len, 64]
+        self.rope_cos = freqs.cos().unsqueeze(1)  # [pos, 1, 64]
+        self.rope_sin = freqs.sin().unsqueeze(1)  # [pos, 1, 64]
+
     def reset(self):
-        # Lazy-growing FP16 KV caches for the 3 DSpark layers: [1, 8, cap, 128].
+        # SWA layers (0, 2) use fixed-capacity ring buffers [1, 8, DSPARK_SWA_CAP, 128];
+        # full-attention layer (1) lazily grows [1, 8, cap, 128].
         self.k_cache = [None] * DSPARK_NUM_LAYERS
         self.v_cache = [None] * DSPARK_NUM_LAYERS
         self._bb_plans.clear()
@@ -170,21 +185,64 @@ class DSparkDrafter:
             torch.cuda.empty_cache()
 
     def _ensure_kv_capacity(self, needed: int):
-        cur_cap = 0 if self.k_cache[0] is None else self.k_cache[0].shape[2]
+        for il in range(DSPARK_NUM_LAYERS):
+            if DSPARK_SWA_PATTERN[il] and self.k_cache[il] is None:
+                self.k_cache[il] = torch.zeros(
+                    (1, DSPARK_KV_HEADS, DSPARK_SWA_CAP, DSPARK_HEAD_DIM),
+                    dtype=torch.float16,
+                    device="cuda",
+                )
+                self.v_cache[il] = torch.zeros(
+                    (1, DSPARK_KV_HEADS, DSPARK_SWA_CAP, DSPARK_HEAD_DIM),
+                    dtype=torch.float16,
+                    device="cuda",
+                )
+        cur_cap = 0 if self.k_cache[1] is None else self.k_cache[1].shape[2]
         if needed <= cur_cap:
             return
         self._bb_plans.clear()
         new_cap = min(self.max_ctx + 16, ((needed + 511) // 512) * 512)
         for il in range(DSPARK_NUM_LAYERS):
+            if DSPARK_SWA_PATTERN[il]:
+                continue
             # Zero-initialized so masked tail slots in graphed SDPA never hold NaN garbage.
-            new_k = torch.zeros((1, DSPARK_KV_HEADS, new_cap, DSPARK_HEAD_DIM), dtype=torch.float16, device="cuda")
+            new_k = torch.zeros(
+                (1, DSPARK_KV_HEADS, new_cap, DSPARK_HEAD_DIM),
+                dtype=torch.float16,
+                device="cuda",
+            )
             if self.ctx_len > 0 and self.k_cache[il] is not None:
                 new_k[:, :, : self.ctx_len, :].copy_(self.k_cache[il][:, :, : self.ctx_len, :])
             self.k_cache[il] = new_k
-            new_v = torch.zeros((1, DSPARK_KV_HEADS, new_cap, DSPARK_HEAD_DIM), dtype=torch.float16, device="cuda")
+            new_v = torch.zeros(
+                (1, DSPARK_KV_HEADS, new_cap, DSPARK_HEAD_DIM),
+                dtype=torch.float16,
+                device="cuda",
+            )
             if self.ctx_len > 0 and self.v_cache[il] is not None:
                 new_v[:, :, : self.ctx_len, :].copy_(self.v_cache[il][:, :, : self.ctx_len, :])
             self.v_cache[il] = new_v
+
+    def _write_kv_layer(self, il: int, k_src: torch.Tensor, v_src: torch.Tensor, pos_start: int):
+        t_len = k_src.shape[1]
+        if not DSPARK_SWA_PATTERN[il]:
+            self.k_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(k_src)
+            self.v_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(v_src)
+            return
+        if t_len > DSPARK_SWA_RING:
+            skip = t_len - DSPARK_SWA_RING
+            k_src = k_src[:, skip:, :]
+            v_src = v_src[:, skip:, :]
+            pos_start += skip
+            t_len = DSPARK_SWA_RING
+        start = pos_start % DSPARK_SWA_RING
+        first = min(t_len, DSPARK_SWA_RING - start)
+        self.k_cache[il][0, :, start : start + first, :].copy_(k_src[:, :first, :])
+        self.v_cache[il][0, :, start : start + first, :].copy_(v_src[:, :first, :])
+        if first < t_len:
+            tail = t_len - first
+            self.k_cache[il][0, :, :tail, :].copy_(k_src[:, first:, :])
+            self.v_cache[il][0, :, :tail, :].copy_(v_src[:, first:, :])
 
     @staticmethod
     def _apply_rope_cs(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -258,6 +316,7 @@ class DSparkDrafter:
         t_len = feats.shape[0]
         if t_len == 0:
             return
+        self._ensure_rope_capacity(pos_start + t_len)
         self._ensure_kv_capacity(pos_start + t_len + DSPARK_BLOCK_SIZE)
         if t_len <= DSPARK_BLOCK_SIZE:
             g, feats_buf, cos_buf, sin_buf, f_rnn_out, k_outs, v_outs = self._get_inject_plan(t_len)
@@ -267,8 +326,7 @@ class DSparkDrafter:
             g.replay()
             self.last_f_rnn = f_rnn_out
             for il in range(DSPARK_NUM_LAYERS):
-                self.k_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(k_outs[il])
-                self.v_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(v_outs[il])
+                self._write_kv_layer(il, k_outs[il], v_outs[il], pos_start)
             self.ctx_len = pos_start + t_len
             return
 
@@ -283,8 +341,7 @@ class DSparkDrafter:
             k = _rms_norm(k.view(t_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM), lw["attn_k_ctx_norm"])
             k = self._apply_rope_neox(k, pos_start)
             v = v.view(t_len, DSPARK_KV_HEADS, DSPARK_HEAD_DIM)
-            self.k_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(k.transpose(0, 1).half())
-            self.v_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(v.transpose(0, 1).half())
+            self._write_kv_layer(il, k.transpose(0, 1).half(), v.transpose(0, 1).half(), pos_start)
         self.ctx_len = pos_start + t_len
 
     def _anchor_embed_raw(self, token_id: int) -> torch.Tensor:
@@ -307,6 +364,7 @@ class DSparkDrafter:
         inp = torch.cat([anchor, self.mask_embd[:n_draft]], dim=0)  # [B, 2304]
         scale = 1.0 / math.sqrt(DSPARK_HEAD_DIM)
         tail_start = kv_len - block_len
+        tail_start_swa = DSPARK_SWA_CAP - block_len
         for il, lw in enumerate(self.layer_weights):
             h = _rms_norm(inp, lw["attn_norm"])
             qkv = self._q8_proj(lw["attn_qkv"], h)
@@ -317,12 +375,19 @@ class DSparkDrafter:
             q = self._apply_rope_cs(q, cos_buf, sin_buf)
             k_blk = self._apply_rope_cs(k_blk, cos_buf, sin_buf)
 
-            self.k_cache[il][0, :, tail_start:kv_len, :].copy_(k_blk.transpose(0, 1).half())
-            self.v_cache[il][0, :, tail_start:kv_len, :].copy_(v_blk.transpose(0, 1).half())
-            k_slice = self.k_cache[il][:, :, :kv_len, :]
-            v_slice = self.v_cache[il][:, :, :kv_len, :]
+            if DSPARK_SWA_PATTERN[il]:
+                self.k_cache[il][0, :, tail_start_swa:DSPARK_SWA_CAP, :].copy_(k_blk.transpose(0, 1).half())
+                self.v_cache[il][0, :, tail_start_swa:DSPARK_SWA_CAP, :].copy_(v_blk.transpose(0, 1).half())
+                k_slice = self.k_cache[il]
+                v_slice = self.v_cache[il]
+                mask = mask_swa
+            else:
+                self.k_cache[il][0, :, tail_start:kv_len, :].copy_(k_blk.transpose(0, 1).half())
+                self.v_cache[il][0, :, tail_start:kv_len, :].copy_(v_blk.transpose(0, 1).half())
+                k_slice = self.k_cache[il][:, :, :kv_len, :]
+                v_slice = self.v_cache[il][:, :, :kv_len, :]
+                mask = mask_full
             q_half = q.transpose(0, 1).unsqueeze(0).half()
-            mask = mask_swa if DSPARK_SWA_PATTERN[il] else mask_full
             attn = F.scaled_dot_product_attention(
                 q_half, k_slice, v_slice, attn_mask=mask, is_causal=False, scale=scale, enable_gqa=True
             )
@@ -347,7 +412,7 @@ class DSparkDrafter:
         cos_buf = torch.ones((block_len, 1, DSPARK_HEAD_DIM // 2), dtype=torch.float32, device="cuda")
         sin_buf = torch.zeros((block_len, 1, DSPARK_HEAD_DIM // 2), dtype=torch.float32, device="cuda")
         mask_full = torch.zeros((1, 1, 1, kv_len), dtype=torch.float16, device="cuda")
-        mask_swa = torch.zeros((1, 1, 1, kv_len), dtype=torch.float16, device="cuda")
+        mask_swa = torch.zeros((1, 1, 1, DSPARK_SWA_CAP), dtype=torch.float16, device="cuda")
         draft_hidden_out = torch.empty((n_draft, DSPARK_HIDDEN), dtype=torch.float32, device="cuda")
         self._run_bb_body(
             anchor_buf, cos_buf, sin_buf, mask_full, mask_swa, draft_hidden_out, n_draft, kv_len
@@ -428,8 +493,9 @@ class DSparkDrafter:
             raise RuntimeError(f"DSpark context out of sync: pos0={pos0}, ctx_len={self.ctx_len}")
 
         block_len = 1 + n_draft
+        self._ensure_rope_capacity(pos0 + block_len)
         self._ensure_kv_capacity(pos0 + block_len)
-        kv_len = self.k_cache[0].shape[2]
+        kv_len = self.k_cache[1].shape[2]
         g_bb, anchor_buf, cos_buf, sin_buf, mask_full, mask_swa, draft_hidden = self._get_bb_plan(
             n_draft, kv_len
         )
@@ -439,15 +505,16 @@ class DSparkDrafter:
         sin_buf.copy_(self.rope_sin[pos0 : pos0 + block_len])
 
         tail_start = kv_len - block_len
-        swa_lo = max(0, pos0 - (DSPARK_SWA_WINDOW - 1))
+        tail_start_swa = DSPARK_SWA_CAP - block_len
+        swa_valid = min(pos0, DSPARK_SWA_RING)
         mask_full.fill_(float("-inf"))
         if pos0 > 0:
             mask_full[..., :pos0].zero_()
         mask_full[..., tail_start:].zero_()
         mask_swa.fill_(float("-inf"))
-        if pos0 > swa_lo:
-            mask_swa[..., swa_lo:pos0].zero_()
-        mask_swa[..., tail_start:].zero_()
+        if swa_valid > 0:
+            mask_swa[..., :swa_valid].zero_()
+        mask_swa[..., tail_start_swa:].zero_()
 
         g_bb.replay()
         # Shared target lm_head on positions 1..n_draft only (slot 0 is anchor, not drafted).

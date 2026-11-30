@@ -34,6 +34,7 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context &, const ggml_tensor *,
 bool ggml_cuda_should_use_mmvf(const ggml_tensor *, int, int, int64_t);
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context &, ggml_tensor *);
 bool ggml_cuda_flash_attn_ext_supported(int, const ggml_tensor *);
+size_t ggml_cuda_flash_attn_ext_get_alloc_size(int, const ggml_tensor *);
 cudaError_t inkling_activate_experts(const float *, const int *, const float *, float *, int, int, float, float, cudaStream_t);
 cudaError_t inkling_combine_experts(const float *, const int *, const float *, const float *, float *, int, int, cudaStream_t);
 
@@ -380,25 +381,49 @@ public:
         std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{
             ggml_init({8 * ggml_tensor_overhead(), nullptr, true}), ggml_free};
         if (!ctx) throw std::runtime_error("Cannot allocate attention descriptors");
-        auto from_torch = [&](py::object x, bool fp32, bool kv = false) {
+        auto from_torch = [&](py::object x, bool fp32) {
             auto shape = x.attr("shape").cast<std::vector<int64_t>>();
-            if (shape.size() != 4 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0 || shape[3] <= 0) throw std::invalid_argument("Expected BS=1 attention");
+            if (shape.size() != 4 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0 || shape[3] <= 0)
+                throw std::invalid_argument("Expected BS=1 attention");
             auto t = ggml_new_tensor_4d(ctx.get(), fp32 ? GGML_TYPE_F32 : GGML_TYPE_F16,
                                         shape[3], shape[2], shape[1], shape[0]);
-            if (kv) {
-                auto strides = x.attr("stride")().cast<std::vector<int64_t>>();
-                if (strides[3] != 1 || strides[2] != shape[3] ||
-                    strides[1] < shape[3] * shape[2] || !x.attr("is_cuda").cast<bool>() ||
-                    py::str(x.attr("dtype")).cast<std::string>() != "torch.float16")
-                    throw std::invalid_argument("Expected head-major FP16 attention cache");
-                for (int d = 1; d < 4; ++d) t->nb[d] = strides[3 - d] * sizeof(uint16_t);
-                t->data = reinterpret_cast<void *>(x.attr("data_ptr")().cast<uintptr_t>());
-            } else {
-                t->data = data(x, true, fp32 ? "torch.float32" : "torch.float16");
-            }
+            t->data = data(x, true, fp32 ? "torch.float32" : "torch.float16");
             return t;
         };
-        auto qt = from_torch(q, true), kt = from_torch(k, false, true), vt = from_torch(v, false, true);
+        auto qt = from_torch(q, true);
+        const int64_t head_dim = qt->ne[0];
+        auto from_kv = [&](py::object x) {
+            auto shape = x.attr("shape").cast<std::vector<int64_t>>();
+            if (shape.size() != 4 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0 || shape[3] <= 0)
+                throw std::invalid_argument("Expected BS=1 attention");
+            auto strides = x.attr("stride")().cast<std::vector<int64_t>>();
+            const bool is_cuda = x.attr("is_cuda").cast<bool>();
+            const std::string dtype_str = py::str(x.attr("dtype")).cast<std::string>();
+            if (!is_cuda || strides[3] != 1 || strides[2] != shape[3] ||
+                strides[1] < shape[3] * shape[2])
+                throw std::invalid_argument("Expected head-major FP16 or Q8_0 attention cache");
+            ggml_tensor * t = nullptr;
+            if (dtype_str == "torch.float16") {
+                t = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16,
+                                       shape[3], shape[2], shape[1], shape[0]);
+                for (int d = 1; d < 4; ++d) t->nb[d] = strides[3 - d] * sizeof(uint16_t);
+            } else if (dtype_str == "torch.uint8") {
+                if (head_dim % 32 != 0 || shape[3] != (head_dim / 32) * 34 ||
+                    strides[1] % 34 != 0 || strides[0] % 34 != 0)
+                    throw std::invalid_argument("Incompatible Q8_0 attention cache shape or strides");
+                t = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_Q8_0,
+                                       head_dim, shape[2], shape[1], shape[0]);
+                t->nb[0] = 34;
+                t->nb[1] = strides[2];
+                t->nb[2] = strides[1];
+                t->nb[3] = strides[0];
+            } else {
+                throw std::invalid_argument("Expected head-major FP16 or Q8_0 attention cache");
+            }
+            t->data = reinterpret_cast<void *>(x.attr("data_ptr")().cast<uintptr_t>());
+            return t;
+        };
+        auto kt = from_kv(k), vt = from_kv(v);
         auto mt = from_torch(mask, false);
         if (kt->ne[0] != qt->ne[0] || !ggml_are_same_shape(kt, vt) || qt->ne[2] % kt->ne[2] ||
             kt->ne[1] % 256 || mt->ne[0] != kt->ne[1] || mt->ne[1] != qt->ne[1] ||
@@ -410,17 +435,39 @@ public:
         auto out = ggml_flash_attn_ext(ctx.get(), qt, kt, vt, mt, scale, 0.f, 0.f);
         ggml_flash_attn_ext_add_sinks(out, st);
         ggml_prec_set_acc(out, GGML_PREC_F32);
-        auto y = q.attr("new_empty")(py::make_tuple(1, qt->ne[1], qt->ne[2], qt->ne[0]));
-        out->data = data(y, true, "torch.float32");
         if (!ggml_cuda_flash_attn_ext_supported(0, out))
             throw std::invalid_argument("Unsupported Flash Attention shape on this GPU");
+        const size_t y_nbytes = ggml_nbytes(out);
+        out->data = nullptr;
+        const size_t alloc_bytes = ggml_cuda_flash_attn_ext_get_alloc_size(0, out);
         prepare_events();
         auto stream = reinterpret_cast<cudaStream_t>(current_stream().attr("cuda_stream").cast<uintptr_t>());
+        if (alloc_bytes <= y_nbytes) {
+            auto y = q.attr("new_empty")(py::make_tuple(1, qt->ne[1], qt->ne[2], qt->ne[0]));
+            out->data = data(y, true, "torch.float32");
+            check(cudaEventRecord(reinterpret_cast<cudaEvent_t>(ready->context), stream));
+            ggml_backend_event_wait(gpu.get(), ready.get());
+            ggml_cuda_flash_attn_ext(*static_cast<ggml_backend_cuda_context *>(gpu->context), out);
+            ggml_backend_event_record(done.get(), gpu.get());
+            check(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(done->context), 0));
+            return y;
+        }
+        // Quantized K/V with Q > 1 (e.g. MMA F16 kernel) requires trailing scratch right after
+        // out->data + y_nbytes for on-the-fly F16 K/V dequantization. Allocate temporary uint8
+        // scratch, run FA, copy only y_nbytes into `y`, and let scratch free immediately.
+        auto torch_u8 = py::module_::import("torch").attr("uint8");
+        auto scratch = q.attr("new_empty")(
+            py::make_tuple(static_cast<int64_t>(alloc_bytes + 128)), py::arg("dtype") = torch_u8);
+        void * scratch_ptr = reinterpret_cast<void *>(scratch.attr("data_ptr")().cast<uintptr_t>());
+        out->data = scratch_ptr;
         check(cudaEventRecord(reinterpret_cast<cudaEvent_t>(ready->context), stream));
         ggml_backend_event_wait(gpu.get(), ready.get());
         ggml_cuda_flash_attn_ext(*static_cast<ggml_backend_cuda_context *>(gpu->context), out);
         ggml_backend_event_record(done.get(), gpu.get());
         check(cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(done->context), 0));
+        auto y = q.attr("new_empty")(py::make_tuple(1, qt->ne[1], qt->ne[2], qt->ne[0]));
+        check(cudaMemcpyAsync(data(y, true, "torch.float32"), scratch_ptr, y_nbytes,
+                              cudaMemcpyDeviceToDevice, stream));
         return y;
     }
 

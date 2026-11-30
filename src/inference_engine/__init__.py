@@ -6,6 +6,7 @@ def main():
         DECODE_PATHS,
         EXECUTION_MODES,
         GRAPH_SCOPES,
+        KV_CACHE_TYPES,
         RMS_NORM_MODES,
         SHORT_CONV_MODES,
         Runtime,
@@ -53,6 +54,12 @@ def main():
         default=None,
         help="Pinned host-RAM prefix cache budget in MiB (default: 4096 when --expert-cache-mib > 0, 0 disables)",
     )
+    parser.add_argument(
+        "--kv-cache-type",
+        choices=KV_CACHE_TYPES,
+        default="f16",
+        help="KV cache precision/quantization type (default: f16)",
+    )
     args = parser.parse_args()
     spec_draft = args.spec_draft
     if spec_draft is None:
@@ -69,6 +76,7 @@ def main():
         expert_cache_mib=args.expert_cache_mib,
         prefetch_k=args.prefetch_k,
         prefix_cache_mib=args.prefix_cache_mib,
+        kv_cache_type=args.kv_cache_type,
     )
     for event in runtime.stream(args.prompt, args.max_tokens, args.reasoning_effort):
         delta = event["choices"][0]["delta"]

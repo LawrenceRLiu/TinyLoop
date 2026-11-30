@@ -17,6 +17,7 @@ class CacheSlot:
     values: torch.Tensor
     start: int = 0
     visible: int = 0
+    head_dim: int = 128
 
     def padded(self):
         stop = self.start + padded_keys(self.visible)
@@ -54,8 +55,27 @@ class DecodeKV(HalfKV):
         gather_batch=None,
         rollback_conv=None,
         spec_ring_pad=0,
+        kv_cache_type="f16",
+        quantize_q8=None,
+        max_ctx=None,
+        cluster_kv_cfg=None,
+        dequantize_q8_f16=None,
     ):
-        super().__init__(config, fp16_output=fp16_output)
+        super().__init__(
+            config,
+            fp16_output=fp16_output,
+            kv_cache_type=kv_cache_type,
+            quantize_q8=quantize_q8,
+        )
+        self.is_q8 = kv_cache_type == "q8_0"
+        self.max_ctx = max_ctx if max_ctx is not None else (65536 if self.is_q8 else 12288)
+        self.cluster_kv = None
+        if cluster_kv_cfg is not None:
+            from .cluster_kv import ClusterKVManager
+
+            self.cluster_kv = ClusterKVManager(
+                cluster_kv_cfg, dequantize_q8_f16=dequantize_q8_f16
+            )
         self.write = launch
         self.gather = gather
         self.write_batch = write_batch
@@ -87,13 +107,13 @@ class DecodeKV(HalfKV):
         return -mirror if (mirror and self.spec_ring_pad > 0) else mirror
 
     def write_slot(self, key, value, slot, index, mirror):
-        _, heads, pitch, width = slot.keys.shape
+        _, heads, pitch, _ = slot.keys.shape
         self.write(
             key.data_ptr(),
             value.data_ptr(),
             slot.keys.data_ptr(),
             slot.values.data_ptr(),
-            width,
+            slot.head_dim,
             heads,
             pitch,
             index,
@@ -103,13 +123,13 @@ class DecodeKV(HalfKV):
         )
 
     def write_slot_batch(self, key, value, slot, base_pos, mirror, tokens):
-        _, heads, pitch, width = slot.keys.shape
+        _, heads, pitch, _ = slot.keys.shape
         self.write_batch(
             key.data_ptr(),
             value.data_ptr(),
             slot.keys.data_ptr(),
             slot.values.data_ptr(),
-            width,
+            slot.head_dim,
             heads,
             pitch,
             base_pos,
@@ -193,9 +213,29 @@ class DecodeKV(HalfKV):
         self.graph_position = None
         torch.cuda.empty_cache()
 
+    def get_seq_length(self, layer_idx=0):
+        if (
+            self.cluster_kv is not None
+            and self.cluster_kv.active
+            and layer_idx in self.cluster_kv.layers
+        ):
+            return self.cluster_kv.layers[layer_idx].seen
+        return super().get_seq_length(layer_idx)
+
+    def get_mask_sizes(self, query_length, layer_idx):
+        if (
+            self.cluster_kv is not None
+            and self.cluster_kv.active
+            and layer_idx in self.cluster_kv.layers
+        ):
+            return self.cluster_kv.layers[layer_idx].seen + query_length, 0
+        return super().get_mask_sizes(query_length, layer_idx)
+
     def rollback_to(self, new_seen, keep_index, block_tokens):
         for layer_idx in self.slots:
             self.advance_slot_to(layer_idx, new_seen)
+        if self.cluster_kv is not None and self.cluster_kv.active:
+            self.cluster_kv.rollback_to(new_seen)
         if keep_index + 1 < block_tokens and self.conv_snapshots:
             if self.rollback_conv is not None:
                 n_snaps = len(self.conv_snapshots)
@@ -249,16 +289,16 @@ class DecodeKV(HalfKV):
         if not wrapped and width <= slot.keys.shape[-2]:
             return slot.keys[..., :width, :], slot.values[..., :width, :]
 
-        _, heads, src_pitch, head_width = slot.keys.shape
+        _, heads, src_pitch, row_width = slot.keys.shape
         if tokens == 1 and self.spec_ring_pad == 0:
-            keys = slot.keys.new_empty((1, heads, window, head_width))
+            keys = slot.keys.new_empty((1, heads, window, row_width))
             values = torch.empty_like(keys)
             self.gather(
                 slot.keys.data_ptr(),
                 slot.values.data_ptr(),
                 keys.data_ptr(),
                 values.data_ptr(),
-                head_width,
+                slot.head_dim,
                 heads,
                 window,
                 torch.cuda.current_stream(keys.device).cuda_stream,
@@ -268,10 +308,10 @@ class DecodeKV(HalfKV):
 
         mirror = self._mirror(window)
         count = (window + tokens - 1) if wrapped else min(mirror, width)
-        buf_key = (heads, width, head_width)
+        buf_key = (heads, width, row_width, slot.keys.dtype)
         buf = self._gather_bufs.get(buf_key)
         if buf is None:
-            keys = slot.keys.new_zeros((1, heads, width, head_width))
+            keys = slot.keys.new_zeros((1, heads, width, row_width))
             values = torch.zeros_like(keys)
             buf = self._gather_bufs[buf_key] = (keys, values)
         keys, values = buf
@@ -285,7 +325,7 @@ class DecodeKV(HalfKV):
             slot.values.data_ptr(),
             keys.data_ptr(),
             values.data_ptr(),
-            head_width,
+            slot.head_dim,
             heads,
             src_pitch,
             width,
@@ -298,6 +338,19 @@ class DecodeKV(HalfKV):
         return keys, values
 
     def update(self, key_states, value_states, layer_idx, **kwargs):
+        if (
+            self.enabled
+            and self.cluster_kv is not None
+            and self.cluster_kv.active
+            and layer_idx in self.cluster_kv.layers
+        ):
+            lckv = self.cluster_kv.layers[layer_idx]
+            pos = kwargs.get("position_ids")
+            if pos is None and isinstance(kwargs.get("kwargs"), dict):
+                pos = kwargs["kwargs"].get("position_ids")
+            pos0 = int(pos[0, 0].item()) if pos is not None else lckv.seen
+            lckv.append_local(key_states, value_states, pos0)
+            return key_states, value_states
         layer = self.layers[layer_idx]
         tokens = key_states.shape[-2]
         if self.graph_position is not None:
@@ -332,7 +385,14 @@ class DecodeKV(HalfKV):
 
         seen = layer.get_seq_length()
         if not layer.is_initialized:
-            layer.lazy_initialization(key_states.half(), value_states.half())
+            if self.is_q8:
+                empty_q8 = key_states.new_empty(
+                    (*key_states.shape[:-1], (key_states.shape[-1] // 32) * 34),
+                    dtype=torch.uint8,
+                )
+                layer.lazy_initialization(empty_q8, empty_q8)
+            else:
+                layer.lazy_initialization(key_states.half(), value_states.half())
         window = layer.sliding_window if layer.is_sliding else 0
         mirror = self._mirror(window)
         slot = self.slots.get(layer_idx)
@@ -358,15 +418,17 @@ class DecodeKV(HalfKV):
             if window:
                 capacity = 2 * mirror if mirrored else mirror
             elif self.spec_ring_pad > 0:
-                capacity = min(12288, ((needed_padded + 511) // 512) * 512)
+                capacity = min(self.max_ctx, ((needed_padded + 511) // 512) * 512)
             else:
                 capacity = max(
                     needed_padded,
-                    min(12288, max(256, 1 << (seen + tokens - 1).bit_length())),
+                    min(self.max_ctx, max(256, 1 << (seen + tokens - 1).bit_length())),
                 )
             batch, heads, _, width = key_states.shape
+            row_width = (width // 32) * 34 if self.is_q8 else width
+            slot_dtype = torch.uint8 if self.is_q8 else torch.float16
             keys = key_states.new_zeros(
-                (batch, heads, capacity, width), dtype=torch.float16
+                (batch, heads, capacity, row_width), dtype=slot_dtype
             )
             if seen:
                 seed_ring(keys, layer.keys, seen, mirror, mirrored=mirrored)
@@ -375,7 +437,7 @@ class DecodeKV(HalfKV):
             values = torch.zeros_like(keys)
             if seen:
                 seed_ring(values, layer.values, seen, mirror, mirrored=mirrored)
-            slot = self.slots[layer_idx] = CacheSlot(keys, values)
+            slot = self.slots[layer_idx] = CacheSlot(keys, values, head_dim=width)
 
         if tokens == 1 and self.spec_ring_pad == 0:
             self.write_slot(

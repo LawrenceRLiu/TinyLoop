@@ -17,6 +17,7 @@ RMS_NORM_MODES = ("torch", "fused")
 LOOP_GRAPH_SCOPES = ("first-loop", "all-loops", "all-loops-attention")
 GRAPH_SCOPES = ("module", "experts", *LOOP_GRAPH_SCOPES)
 DECODE_PATHS = ("torch", "packed", "shared", "attention", "native-moe")
+KV_CACHE_TYPES = ("f16", "q8_0")
 
 
 def resolve_decode_settings(
@@ -112,6 +113,9 @@ class Runtime:
         expert_cache_mib=0,
         prefetch_k=0,
         prefix_cache_mib=None,
+        kv_cache_type="f16",
+        max_ctx=None,
+        cluster_kv_cfg=None,
     ):
         if spec_draft < 0 or spec_draft > 7:
             raise ValueError(f"spec_draft must be in 0..7, got {spec_draft}")
@@ -127,6 +131,10 @@ class Runtime:
             raise ValueError(f"prefetch_k must be in 0..8, got {prefetch_k}")
         if prefetch_k and expert_cache_mib <= 0:
             raise ValueError("Predictor prefetching requires dynamic expert cache (--expert-cache-mib > 0)")
+        if kv_cache_type not in KV_CACHE_TYPES:
+            raise ValueError(f"Unsupported kv_cache_type: {kv_cache_type}")
+        if max_ctx is not None and max_ctx <= 0:
+            raise ValueError(f"max_ctx must be positive, got {max_ctx}")
         if prefix_cache_mib is None:
             prefix_cache_mib = (
                 4096 if (backend == "transformers" and not diagnostic and expert_cache_mib > 0) else 0
@@ -138,6 +146,12 @@ class Runtime:
         self.expert_cache_mib = expert_cache_mib
         self.prefetch_k = prefetch_k
         self.prefix_cache_mib = prefix_cache_mib
+        self.kv_cache_type = kv_cache_type
+        self.max_ctx = (
+            max_ctx
+            if max_ctx is not None
+            else (65536 if kv_cache_type == "q8_0" else 12288)
+        )
         self.drafter = None
         self.predictor = None
         self.prefix_cache = None
@@ -155,6 +169,14 @@ class Runtime:
         )
         attention = self.decode_settings["attention"]
         decode_path = self.decode_settings["decode_path"]
+        if kv_cache_type != "f16" and (
+            backend != "transformers" or diagnostic or attention != "flash"
+        ):
+            raise ValueError(
+                f"KV cache type {kv_cache_type} requires transformers backend with flash attention"
+            )
+        if backend == "ggml":
+            self.max_ctx = 12288
         self.prefill_chunk = (
             64 if backend == "transformers" and attention == "flash" else 512
         )
@@ -168,6 +190,7 @@ class Runtime:
         if backend == "transformers" and not diagnostic:
             from .transformers_forward import TransformersForward
 
+            is_q8 = kv_cache_type == "q8_0"
             self.forward = TransformersForward(
                 module.Forward(
                     str(CHECKPOINT),
@@ -182,6 +205,8 @@ class Runtime:
                 self.decode_settings["execution"],
                 attention,
                 graph_scope=self.decode_settings["graph_scope"] or "module",
+                kv_cache_type=kv_cache_type,
+                quantize_q8=module._quantize_kv_q8 if is_q8 else None,
             )
             if decode_path != "torch":
                 from .decode_kv import DecodeKV
@@ -194,18 +219,39 @@ class Runtime:
                     module._prepare_attention_mask_batch
                     if (static_kv and (spec_draft > 0 or expert_cache_mib > 0))
                     else None,
+                    module._prepare_near_bias_batch
+                    if (static_kv and expert_cache_mib > 0)
+                    else None,
+                    module._dequantize_kv_q8_f16
+                    if (static_kv and expert_cache_mib > 0)
+                    else None,
                 )
                 if static_kv:
                     self.forward.cache_factory = partial(
                         DecodeKV,
-                        launch=module._write_kv,
-                        gather=module._gather_kv,
-                        write_batch=module._write_kv_batch if spec_draft > 0 else None,
-                        gather_batch=module._gather_kv_batch if spec_draft > 0 else None,
+                        launch=module._write_kv_q8 if is_q8 else module._write_kv,
+                        gather=module._gather_kv_q8 if is_q8 else module._gather_kv,
+                        write_batch=(
+                            module._write_kv_batch_q8 if is_q8 else module._write_kv_batch
+                        )
+                        if spec_draft > 0
+                        else None,
+                        gather_batch=(
+                            module._gather_kv_batch_q8
+                            if is_q8
+                            else module._gather_kv_batch
+                        )
+                        if spec_draft > 0
+                        else None,
                         rollback_conv=module._rollback_conv_batch
                         if spec_draft > 0
                         else None,
                         spec_ring_pad=16 if spec_draft > 0 else 0,
+                        kv_cache_type=kv_cache_type,
+                        quantize_q8=module._quantize_kv_q8 if is_q8 else None,
+                        max_ctx=self.max_ctx,
+                        cluster_kv_cfg=cluster_kv_cfg,
+                        dequantize_q8_f16=module._dequantize_kv_q8_f16 if is_q8 else None,
                     )
                     self.forward.reset()
                 if decode_path == "native-moe":
@@ -256,7 +302,9 @@ class Runtime:
                 from .dspark import DSparkDrafter
 
                 self.forward.enable_dspark_taps()
-                self.drafter = DSparkDrafter(self.forward.store, self.forward.model)
+                self.drafter = DSparkDrafter(
+                    self.forward.store, self.forward.model, max_ctx=self.max_ctx
+                )
             if prefix_cache_mib > 0:
                 from .prefix_cache import PrefixCache
 
@@ -328,9 +376,10 @@ class Runtime:
 
     def _prefill_chunks(self, tokens, start, total, *, chat=True, sys_checkpoint=None):
         if self.expert_cache_mib > 0:
-            # Adaptive chunks: 512 up to 4K (~470-485 tok/s), 256 for 4K-6K, 128 beyond 6K (fits 8K+ at 6.5 GiB).
+            # With O(1)-mask Far/Near Flash Attention, chunk=512 fits cleanly all the way to 16K+
+            # (256 beyond 16K bounds HF's [1,1,Q,K] relative_distance/causal_mask temporaries).
             while start < total:
-                chunk = 512 if start <= 3584 else (256 if start <= 5888 else 128)
+                chunk = 512 if start < 16384 else 256
                 stop = min(start + chunk, total)
                 if sys_checkpoint is not None and start < sys_checkpoint < stop:
                     stop = sys_checkpoint
@@ -542,7 +591,7 @@ class Runtime:
             pos0 = len(tokens)
             max_draft = self.spec_draft
             while count < max_tokens:
-                if pos0 + 1 + max_draft > 12288:
+                if pos0 + 1 + max_draft > self.max_ctx:
                     break
                 before = perf_counter()
                 draft_tokens, draft_probs = self.drafter.draft(
@@ -665,9 +714,9 @@ class Runtime:
         }
 
     def stream_tokens(self, tokens, max_tokens, *, steady_after=0, temperature=1.0):
-        if not 0 < max_tokens <= 12288 - len(tokens):
+        if not 0 < max_tokens <= self.max_ctx - len(tokens):
             raise ValueError(
-                "The prompt and generation budget must fit the 12288-token context"
+                f"The prompt and generation budget must fit the {self.max_ctx}-token context"
             )
         if self.drafter is not None:
             yield from self._stream_speculative(

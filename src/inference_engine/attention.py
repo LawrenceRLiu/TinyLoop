@@ -32,7 +32,8 @@ def flash(module, q, k, v, attention_mask, *, scaling, position_bias, sinks, **k
     pad = -k.shape[-2] % 256
 
     def pad_kv(x):
-        x = x.half()
+        if x.dtype != torch.uint8:
+            x = x.half()
         return (F.pad(x, (0, 0, 0, pad)) if pad else x).contiguous()
 
     mask = mask.half()
