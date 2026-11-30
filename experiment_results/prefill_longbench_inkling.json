@@ -1,0 +1,160 @@
+{
+  "suite": "longbench",
+  "engine": "inkling",
+  "config": {
+    "expert_cache_mib": 6500,
+    "spec_draft": 3,
+    "prefix_cache_mib": 0
+  },
+  "warmup_ms": 933.15,
+  "summary_by_bucket": {
+    "512": {
+      "count": 3,
+      "mean_ttft_ms": 1100.16,
+      "pooled_prefill_tok_s": 465.39,
+      "min_free_vram_mib": 721.2
+    },
+    "2048": {
+      "count": 3,
+      "mean_ttft_ms": 4301.04,
+      "pooled_prefill_tok_s": 476.16,
+      "min_free_vram_mib": 323.2
+    },
+    "4096": {
+      "count": 3,
+      "mean_ttft_ms": 8976.17,
+      "pooled_prefill_tok_s": 456.32,
+      "min_free_vram_mib": 227.2
+    },
+    "8192": {
+      "count": 3,
+      "mean_ttft_ms": 24902.43,
+      "pooled_prefill_tok_s": 328.96,
+      "min_free_vram_mib": 303.2
+    }
+  },
+  "requests": [
+    {
+      "id": "lbv2_512_0",
+      "bucket": 512,
+      "prompt_tokens": 512,
+      "ttft_ms": 1131.48,
+      "prefill_tok_s": 452.5,
+      "miss_stream_ms": 893.05,
+      "top1": 149876,
+      "free_vram_mib": 721.2
+    },
+    {
+      "id": "lbv2_512_1",
+      "bucket": 512,
+      "prompt_tokens": 512,
+      "ttft_ms": 1080.78,
+      "prefill_tok_s": 473.73,
+      "miss_stream_ms": 838.72,
+      "top1": 197017,
+      "free_vram_mib": 721.2
+    },
+    {
+      "id": "lbv2_512_2",
+      "bucket": 512,
+      "prompt_tokens": 512,
+      "ttft_ms": 1088.22,
+      "prefill_tok_s": 470.49,
+      "miss_stream_ms": 850.82,
+      "top1": 75397,
+      "free_vram_mib": 721.2
+    },
+    {
+      "id": "lbv2_2048_0",
+      "bucket": 2048,
+      "prompt_tokens": 2048,
+      "ttft_ms": 4249.12,
+      "prefill_tok_s": 481.98,
+      "miss_stream_ms": 3311.4,
+      "top1": 220,
+      "free_vram_mib": 323.2
+    },
+    {
+      "id": "lbv2_2048_1",
+      "bucket": 2048,
+      "prompt_tokens": 2048,
+      "ttft_ms": 4320.08,
+      "prefill_tok_s": 474.07,
+      "miss_stream_ms": 3379.65,
+      "top1": 158158,
+      "free_vram_mib": 323.2
+    },
+    {
+      "id": "lbv2_2048_2",
+      "bucket": 2048,
+      "prompt_tokens": 2048,
+      "ttft_ms": 4333.91,
+      "prefill_tok_s": 472.55,
+      "miss_stream_ms": 3396.8,
+      "top1": 11,
+      "free_vram_mib": 323.2
+    },
+    {
+      "id": "lbv2_4096_0",
+      "bucket": 4096,
+      "prompt_tokens": 4096,
+      "ttft_ms": 8773.83,
+      "prefill_tok_s": 466.84,
+      "miss_stream_ms": 6852.19,
+      "top1": 149861,
+      "free_vram_mib": 227.2
+    },
+    {
+      "id": "lbv2_4096_1",
+      "bucket": 4096,
+      "prompt_tokens": 4096,
+      "ttft_ms": 9035.68,
+      "prefill_tok_s": 453.31,
+      "miss_stream_ms": 7115.94,
+      "top1": 1937,
+      "free_vram_mib": 227.2
+    },
+    {
+      "id": "lbv2_4096_2",
+      "bucket": 4096,
+      "prompt_tokens": 4096,
+      "ttft_ms": 9118.99,
+      "prefill_tok_s": 449.17,
+      "miss_stream_ms": 7196.48,
+      "top1": 220,
+      "free_vram_mib": 227.2
+    },
+    {
+      "id": "lbv2_8192_0",
+      "bucket": 8192,
+      "prompt_tokens": 8192,
+      "ttft_ms": 23691.58,
+      "prefill_tok_s": 345.78,
+      "miss_stream_ms": 18077.78,
+      "top1": 82,
+      "free_vram_mib": 303.2
+    },
+    {
+      "id": "lbv2_8192_1",
+      "bucket": 8192,
+      "prompt_tokens": 8192,
+      "ttft_ms": 25506.45,
+      "prefill_tok_s": 321.17,
+      "miss_stream_ms": 19641.3,
+      "top1": 198,
+      "free_vram_mib": 303.2
+    },
+    {
+      "id": "lbv2_8192_2",
+      "bucket": 8192,
+      "prompt_tokens": 8192,
+      "ttft_ms": 25509.26,
+      "prefill_tok_s": 321.14,
+      "miss_stream_ms": 19771.77,
+      "top1": 220,
+      "free_vram_mib": 303.2
+    }
+  ],
+  "timestamp_utc": "2026-11-30T03:45:17.429596+00:00",
+  "source_commit": "7a837cd061f14ba8c1bebe970d73dee4aee70bd6"
+}

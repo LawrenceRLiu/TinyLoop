@@ -1053,3 +1053,51 @@ All four runs above ran with the exact code committed in `4f016b7` (benchmark sc
 | `8ba41299` | 6.5 GiB, `sd=7, sc=0.65` | **78.64** | **79.51** (83.34) | **79.28** | **70.82** | 2137 ms | 1861 ms | 88.9% / 100% | **+20.64 (+35.6%)** |
 | `bb4de007` | 4.5 GiB, `sd=7, sc=0.65` | **60.52** | **61.27** (64.72) | **61.06** | **54.69** | 2581 ms | 2282 ms | 66.7% / 100% | **+12.70 (+26.6%)** |
 | `e7800c02` | 6.5 GiB, `sd=0` (pure AR) | **60.12** | **60.17** (60.70) | **59.15** | **54.08** | 2353 ms | 2077 ms | 77.8% / 100% | ~+35% (beats old spec!) |
+
+## 20261130T040228Z-inkling-1801a329
+
+- Status: completed
+- Source commit: `7a837cd061f14ba8c1bebe970d73dee4aee70bd6`
+- Engine: inkling · 7a837cd061f14ba8c1bebe970d73dee4aee70bd6 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 3 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 3, dynamic expert cache 6500 MiB
+- Experiment notes: Phase 2 prefill optimization (batched PCIe MoE + prefill FlashAttn/ShortConv + direct MMQ) regression check
+- [Detailed stats](20261130T040228Z-inkling-1801a329/stats.json)
+- Mean throughput: 78.15 output tok/s
+- pass@1: 66.7% (3 problems)
+- pass@3: 100.0% (3 problems)
+
+### Summary — Commit `b9a8a10` (Batched PCIe Prefill MoE + Prefill FlashAttn/ShortConv + Direct MMQ + Lossless 2-Level Hybrid Prefix Caching)
+
+All runs below executed on the exact code committed in `b9a8a10` (`21/21 pytest --gpu-parity`, `1/1 ctest`, `ruff` clean) on RTX 3080 10 GiB + Ryzen 7 5800X at concurrency 1 with recorded & discarded warm-up.
+
+#### 1. Cold Long-Context Prefill — `zai-org/LongBench-v2` (3 prompts/bucket, `prefix_cache_mib=0`)
+
+- Inkling (`expert_cache_mib=6500`, `spec_draft=3`): [prefill_longbench_inkling.json](prefill_longbench_inkling.json)
+- Pinned `llama.cpp` tuned 12-loop server (`f5e6915`, `--no-cache-prompt --cache-ram 0`): [prefill_longbench_llamacpp.json](prefill_longbench_llamacpp.json)
+
+| Context Bucket | Pinned `llama.cpp` TTFT (tok/s) | Inkling TTFT (tok/s) | Speedup | Inkling Min Free VRAM |
+|---:|---:|---:|---:|---:|
+| 512 tok | 3,705.8 ms (138.2 tok/s) | **1,100.2 ms (465.4 tok/s)** | **3.37×** | 721 MiB |
+| 2,048 tok | 14,474.1 ms (141.5 tok/s) | **4,301.0 ms (476.2 tok/s)** | **3.37×** | 323 MiB |
+| 4,096 tok | 29,591.2 ms (138.4 tok/s) | **8,976.2 ms (456.3 tok/s)** | **3.30×** | 227 MiB |
+| 8,192 tok | 59,270.5 ms (138.2 tok/s) | **24,902.4 ms (329.0 tok/s)** | **2.38×** | 303 MiB |
+
+#### 2. Multi-Turn Agentic Trajectories — `nebius/SWE-agent-trajectories` (4 trajectories × 7 turns = 28 turns, 79,796 total prompt tokens)
+
+- Results: [prefill_swe_agent_inkling.json](prefill_swe_agent_inkling.json) (`expert_cache_mib=6500`, `spec_draft=3`, `prefix_cache_mib=4096`)
+
+| Mode | Turn Hit Rate | Token Reuse | Mean TTFT (All / T2+) | Effective Prefill (All / T2+) | Mean Restore | Top-1 Parity vs Cold |
+|---|---:|---:|---:|---:|---:|---:|
+| Cold (`prefix_cache=0`) | 0.0% | 0.0% | 6,984.6 / 7,713.5 ms | 408.0 / 409.1 tok/s | 0.0 ms | baseline |
+| Warm Sequential (Level-1 VRAM) | 85.7% (24/28) | 74.6% | **2,246.6 / 2,163.6 ms** | **1,268.5 / 1,458.5 tok/s** (**3.57× T2+**) | 0.0 ms | **28 / 28 (100%)** |
+| Warm 4-Way Interleaved (Level-2 Host-RAM LRU) | 85.7% (24/28) | 74.6% | **2,336.3 / 2,291.6 ms** | **1,219.8 / 1,377.0 tok/s** (**3.37× T2+**) | **21.3 ms** | **28 / 28 (100%)** |
+
+#### 3. AIME 2026 Single-Turn Regression Check (`1801a329` vs `d19cdec9`, 3 problems × 3 reps, `max_tokens=2048`, `6.5 GiB`, `sd=3`, cold)
+
+| Run | Pooled Steady | Mean Steady (p90) | Full Decode | Agg E2E | TTFT | Prefill | Pass@3 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `d19cdec9` (`4f016b7`) | 81.96 | 82.61 (86.70) | 81.94 | 72.90 | 2,104 ms | 1,867 ms | 100% |
+| `1801a329` (`b9a8a10`) | **83.16** | **84.02 (89.20)** | **83.18** | **78.15 (+7.2%)** | **1,009 ms (2.09×)** | **888 ms (2.10×)** | **100%** |

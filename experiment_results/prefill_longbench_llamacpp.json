@@ -1,0 +1,131 @@
+{
+  "suite": "longbench",
+  "engine": "llama.cpp",
+  "config": {
+    "cmd": "/home/lawrence-liu/projects/inference-engine/baselines/llama.cpp/build/bin/llama-server -m /home/lawrence-liu/projects/inference-engine/baselines/models/Inkling-2-Mini-UD-Q4_K_M.gguf --host 127.0.0.1 --port 18089 --parallel 1 --ctx-size 12288 --batch-size 512 --ubatch-size 64 --n-gpu-layers 99 --fit off --no-op-offload --flash-attn on --cache-type-k f16 --cache-type-v f16 --cache-ram 0 --no-cache-prompt --no-context-shift --no-webui --threads 8 --threads-batch 8 --override-tensor ^blk\\.([0-5]|1[89]|2[0-3])\\.ffn_(up|down|gate|gate_up)_(ch|)exps=CPU"
+  },
+  "warmup_ms": 609.84,
+  "summary_by_bucket": {
+    "512": {
+      "count": 3,
+      "mean_ttft_ms": 3705.78,
+      "pooled_prefill_tok_s": 138.16
+    },
+    "2048": {
+      "count": 3,
+      "mean_ttft_ms": 14474.08,
+      "pooled_prefill_tok_s": 141.49
+    },
+    "4096": {
+      "count": 3,
+      "mean_ttft_ms": 29591.23,
+      "pooled_prefill_tok_s": 138.42
+    },
+    "8192": {
+      "count": 3,
+      "mean_ttft_ms": 59270.47,
+      "pooled_prefill_tok_s": 138.21
+    }
+  },
+  "requests": [
+    {
+      "id": "lbv2_512_0",
+      "bucket": 512,
+      "prompt_tokens": 512,
+      "ttft_ms": 3733.17,
+      "wall_ms": 3734.12,
+      "prefill_tok_s": 137.15
+    },
+    {
+      "id": "lbv2_512_1",
+      "bucket": 512,
+      "prompt_tokens": 512,
+      "ttft_ms": 3689.39,
+      "wall_ms": 3690.33,
+      "prefill_tok_s": 138.78
+    },
+    {
+      "id": "lbv2_512_2",
+      "bucket": 512,
+      "prompt_tokens": 512,
+      "ttft_ms": 3694.78,
+      "wall_ms": 3695.76,
+      "prefill_tok_s": 138.57
+    },
+    {
+      "id": "lbv2_2048_0",
+      "bucket": 2048,
+      "prompt_tokens": 2048,
+      "ttft_ms": 14228.03,
+      "wall_ms": 14229.64,
+      "prefill_tok_s": 143.94
+    },
+    {
+      "id": "lbv2_2048_1",
+      "bucket": 2048,
+      "prompt_tokens": 2048,
+      "ttft_ms": 14661.39,
+      "wall_ms": 14662.99,
+      "prefill_tok_s": 139.69
+    },
+    {
+      "id": "lbv2_2048_2",
+      "bucket": 2048,
+      "prompt_tokens": 2048,
+      "ttft_ms": 14532.81,
+      "wall_ms": 14534.36,
+      "prefill_tok_s": 140.92
+    },
+    {
+      "id": "lbv2_4096_0",
+      "bucket": 4096,
+      "prompt_tokens": 4096,
+      "ttft_ms": 29803.09,
+      "wall_ms": 29804.94,
+      "prefill_tok_s": 137.44
+    },
+    {
+      "id": "lbv2_4096_1",
+      "bucket": 4096,
+      "prompt_tokens": 4096,
+      "ttft_ms": 29601.1,
+      "wall_ms": 29603.14,
+      "prefill_tok_s": 138.37
+    },
+    {
+      "id": "lbv2_4096_2",
+      "bucket": 4096,
+      "prompt_tokens": 4096,
+      "ttft_ms": 29369.5,
+      "wall_ms": 29371.55,
+      "prefill_tok_s": 139.46
+    },
+    {
+      "id": "lbv2_8192_0",
+      "bucket": 8192,
+      "prompt_tokens": 8192,
+      "ttft_ms": 58820.63,
+      "wall_ms": 58824.17,
+      "prefill_tok_s": 139.27
+    },
+    {
+      "id": "lbv2_8192_1",
+      "bucket": 8192,
+      "prompt_tokens": 8192,
+      "ttft_ms": 59255.06,
+      "wall_ms": 59258.28,
+      "prefill_tok_s": 138.25
+    },
+    {
+      "id": "lbv2_8192_2",
+      "bucket": 8192,
+      "prompt_tokens": 8192,
+      "ttft_ms": 59735.72,
+      "wall_ms": 59738.98,
+      "prefill_tok_s": 137.14
+    }
+  ],
+  "timestamp_utc": "2026-11-30T03:50:44.104995+00:00",
+  "source_commit": "7a837cd061f14ba8c1bebe970d73dee4aee70bd6",
+  "llama_cpp_commit": "f5e6915c28f10330885fcb9243a93ae98d3115ab"
+}
