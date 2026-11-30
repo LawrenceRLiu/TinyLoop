@@ -328,6 +328,12 @@ def decode_attention(
         else None
     )
     slot = cache.slots.get(cache_layer) if hasattr(cache, "slots") else None
+    host_pf = getattr(cache, "host_prefill", None)
+    hl = (
+        host_pf.layers.get(cache_layer)
+        if (host_pf is not None and slot is None and lckv is None)
+        else None
+    )
     output = None
     if lckv is not None:
         pos0 = getattr(cache, "_cluster_pos0", None)
@@ -340,6 +346,10 @@ def decode_attention(
             pos0,
             attn.scaling,
             rb.rel_extent,
+        )
+    elif hl is not None and hl.near_k is not None:
+        output = host_pf.far_near_attention(
+            attn, hl, q, logits, sinks, position, cache
         )
     elif slot is not None:
         if (

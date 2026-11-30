@@ -60,6 +60,8 @@ class DecodeKV(HalfKV):
         max_ctx=None,
         cluster_kv_cfg=None,
         dequantize_q8_f16=None,
+        cluster_attend_f16=None,
+        host_stream_prefill=False,
     ):
         super().__init__(
             config,
@@ -68,7 +70,7 @@ class DecodeKV(HalfKV):
             quantize_q8=quantize_q8,
         )
         self.is_q8 = kv_cache_type == "q8_0"
-        self.max_ctx = max_ctx if max_ctx is not None else (65536 if self.is_q8 else 12288)
+        self.max_ctx = max_ctx if max_ctx is not None else (262144 if self.is_q8 else 12288)
         self.cluster_kv = None
         if cluster_kv_cfg is not None:
             from .cluster_kv import ClusterKVManager
@@ -77,7 +79,13 @@ class DecodeKV(HalfKV):
                 cluster_kv_cfg,
                 quantize_q8=quantize_q8,
                 dequantize_q8_f16=dequantize_q8_f16,
+                cluster_attend_f16=cluster_attend_f16,
             )
+        self.host_prefill = None
+        if host_stream_prefill and self.is_q8:
+            from .host_prefill_kv import HostStreamPrefillManager
+
+            self.host_prefill = HostStreamPrefillManager(max_ctx=self.max_ctx)
         self.write = launch
         self.gather = gather
         self.write_batch = write_batch
@@ -222,6 +230,12 @@ class DecodeKV(HalfKV):
             and layer_idx in self.cluster_kv.layers
         ):
             return self.cluster_kv.layers[layer_idx].seen
+        if (
+            self.host_prefill is not None
+            and layer_idx in self.host_prefill.layers
+            and self.host_prefill.layers[layer_idx].near_k is not None
+        ):
+            return self.host_prefill.layers[layer_idx].seen
         return super().get_seq_length(layer_idx)
 
     def get_mask_sizes(self, query_length, layer_idx):
@@ -231,6 +245,12 @@ class DecodeKV(HalfKV):
             and layer_idx in self.cluster_kv.layers
         ):
             return self.cluster_kv.layers[layer_idx].seen + query_length, 0
+        if (
+            self.host_prefill is not None
+            and layer_idx in self.host_prefill.layers
+            and self.host_prefill.layers[layer_idx].near_k is not None
+        ):
+            return self.host_prefill.layers[layer_idx].seen + query_length, 0
         return super().get_mask_sizes(query_length, layer_idx)
 
     def rollback_to(self, new_seen, keep_index, block_tokens):
@@ -357,6 +377,24 @@ class DecodeKV(HalfKV):
             return key_states, value_states
         layer = self.layers[layer_idx]
         tokens = key_states.shape[-2]
+        if (
+            not self.enabled
+            and self.host_prefill is not None
+            and not layer.is_sliding
+            and self.is_q8
+            and key_states.is_cuda
+        ):
+            k_q8 = self._quantize_q8(key_states)
+            v_q8 = self._quantize_q8(value_states)
+            hl = self.host_prefill.get_or_create(
+                layer_idx, key_states.shape[1], key_states.shape[-1], key_states.device
+            )
+            hl.append_q8(k_q8, v_q8)
+            layer.is_initialized = True
+            layer.keys = None
+            layer.values = None
+            layer.get_seq_length = lambda _hl=hl: _hl.seen
+            return hl.near_k[:, :, : hl.near_len, :], hl.near_v[:, :, : hl.near_len, :]
         if self.graph_position is not None:
             slot = self.slots[layer_idx]
             window = layer.sliding_window if layer.is_sliding else 0

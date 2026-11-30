@@ -1191,3 +1191,31 @@ Hardware: RTX 3080 10 GiB (SM 8.6) + Ryzen 7 5800X (30 GiB RAM), concurrency 1, 
 | Q8_0 + `ClusterKV` (`k=1024, B=32, no-cold`) | 0.0091 | 0.0001 | 0.0398 | 0.1086 | 97.7% | 2.3% | 90.3% |
 
 Combined `Q8_0 + ClusterKV (k=1024, B=32, cold=True)` achieved **`0.0082` mean KL (`0.0871` p99 KL, `98.6%` agreement)** against Dense FP16 KV — beating Dense Q8_0 KV (`0.0112`, thanks to FP16 Local-1K + FP32 4-way LSE sink merge) and staying 2×–6× below the `~0.015–0.05` mean (`~0.3–0.6` p99) KLD of `UD-Q4_K_M` weight quantization itself.
+
+#### 5. 256K Host-Streamed Far/Near Prefill + Ringed DSpark + Fused CUDA `ClusterKV` Attention (`inkling_cluster_attend_f16`)
+
+- **O(1)-VRAM Host-Streamed Far/Near Prefill** ([host_prefill_kv.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/host_prefill_kv.py), [decode_kv.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/decode_kv.py), [packed_attention.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/packed_attention.py), [transformers_forward.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/transformers_forward.py), [runtime.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/runtime.py)):
+  - Keeps only a bounded `<= 2,048`-token Q8_0 Near window in VRAM (`4.25 MiB/layer` = `34.9 MiB` across all 8 full-attention layers forever) and evicts finished Far tokens (`distance >= 1,024`) to pinned Host RAM (`16.6 MiB / 1K` → `4.25 GiB` at 256K).
+  - Streams Far Q8_0 blocks back in `2,048`-token double-buffered async H2D chunks on a dedicated `copy_stream` overlapped with GPU dequantization and unmasked FlashAttention-2, plus exact 3-way FP32 LSE merge (`Far + Near + virtual sink`).
+  - Bypasses HF's `O(Q × K)` prefill masks (`_skip_hf_masks`, bitwise `0.000000` diff at 4K) so `chunk = 512` runs all the way to 256K (`max_ctx = 262,144`).
+  - Ring-buffered DSpark full-attention layer 1 (`DSPARK_FULL_RING = 16,384`, cap `16,400` → `<= 64.1 MiB` forever; on-the-fly RoPE past `16,400`) in [dspark.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/dspark.py).
+  - Streaming bounded-VRAM (`<= 32 MiB` K-means scratch) `LayerClusterKV.build_from_host_prefill()` with `max_clusters = 4096` and radial outlier-preserving splitting, immediately freeing each layer's prefill Host archive.
+  - **Parity**: `100.0000%` byte-exact Q8_0 KV match on Layer 5 across 8K multi-block streaming (`cos = 0.99944`, `top1_eq = True` vs in-VRAM Far/Near); `< 2e-3` max diff vs exact FP32 attention across 10 chunks (`5,120` tokens) in `test_host_stream_prefill_exact_fp32_parity`.
+- **Fused CUDA `ClusterKV` Attention Kernel (`inkling_cluster_attend_f16`)** ([attention_decode.cu](file:///home/lawrence-liu/projects/inference-engine/csrc/attention_decode.cu), [inkling.cpp](file:///home/lawrence-liu/projects/inference-engine/csrc/inkling.cpp), [cluster_kv.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/cluster_kv.py)):
+  - Single-pass FP32 online-softmax CUDA kernel (`grid(H_q=24, T)`, 256 threads = 8 warps × 32 lanes, vectorized `half2` loads, 4 KiB shared memory) fusing: (1) Local ring with exact relative bias (zero `torch.cat`), (2) indirect Far-Hot VRAM LRU slab reads (eliminates `64 MB/step` VRAM gather copy), (3) Far-Cold cluster summaries reusing precomputed `q_dot_c + log_counts` (skipping cold V loads when `s <= m - 25`), and (4) learned virtual sink reduction.
+  - Replaced per-step `pin_memory=True` allocations in `_lru_fetch` with reusable preallocated pinned/GPU transfer buffers.
+  - **Kernel parity & microbenchmark**: `max_diff = 7.9e-6..3.7e-5` (`mean_diff = 1.3e-6`) vs PyTorch `ClusterKV.attend()` across `T=1`/`T=4` and `cold=True`/`False`; cuts 8-layer `attend()` from `11.18 ms/step` → **`3.06 ms/step` (`3.65×` faster)** for `T=4` DSpark (`1.43 ms` in the CUDA kernel itself).
+- **End-to-End 16K–64K Benchmarks & 256K Scaling** (`expert_cache_mib = 6000`, `kv_cache_type = q8_0`, `spec_draft = 3`, `k = 1024, B = 32, cold = True`, RTX 3080 10 GiB):
+
+| Config | Context | Prefill | Full Decode | Steady Decode | DSpark `acc` | Peak PyTorch VRAM | Quality (Needle@25% + Math) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 16K Dense Q8_0 Oracle (`sd=3`) | 16,402 | OOM (bucket > 16K) | — | — | — | OOM | — |
+| 16K `ClusterKV` PyTorch (`sd=3`) | 16,402 | 421.5 tok/s | 35.7 tok/s | 40.6 tok/s | 2.72 | 786 MiB | PASS + PASS |
+| **16K `ClusterKV` Fused CUDA (`sd=3`)** | **16,402** | **419.4 tok/s** | **39.4 tok/s** | **46.6 tok/s** (`+14.8%`) | **2.81** | **786 MiB** | **PASS + PASS** |
+| 16K `ClusterKV` Fused CUDA (`AR, sd=0`) | 16,274 | 403.2 tok/s | 28.9 tok/s | **32.6 tok/s** (`+24.9%` vs `26.1`) | 1.00 | 698 MiB | PASS |
+| 32K `ClusterKV` PyTorch (`sd=3`, NIAH) | 32,702 | **429.8 tok/s** (76.1s) | 24.1 tok/s | — | — | 1,373 MiB | PASS (`EMERALD-7492`) |
+| 64K `ClusterKV` PyTorch (`sd=3`, NIAH) | 65,479 | **408.9 tok/s** (160.1s) | 22.8 tok/s | — | — | 844 MiB | PASS (`COBALT-5831`) |
+| **64K `ClusterKV` Fused CUDA (`sd=3`)** | **66,362** | **407.3 tok/s** | **34.8 tok/s** | **44.0 tok/s** (`+93%`) | **2.68** | **821 MiB** | **PASS (`DELTA-8841`) + PASS (`2870`)** |
+| **256K 8-Layer HostStream + ClusterKV Build** | **262,144** | — | — | — | — | **34.9 MiB** prefill / **296.1 MiB** post-build (`460 MiB` peak) | RSS `8.70 → 10.12 GiB` (`C=4096`, build `22.1s`) |
+
+- **Verification**: `1/1 ctest`, `ruff check` clean, **`26/26` `uv run --locked pytest -q --gpu-parity`** passed.

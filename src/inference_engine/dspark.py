@@ -21,6 +21,9 @@ DSPARK_SWA_PATTERN = (True, False, True)
 DSPARK_SWA_WINDOW = 1025
 DSPARK_SWA_RING = DSPARK_SWA_WINDOW - 1
 DSPARK_SWA_CAP = DSPARK_SWA_RING + 16
+DSPARK_FULL_RING = 16384
+DSPARK_FULL_CAP = DSPARK_FULL_RING + 16
+DSPARK_ROPE_TABLE_CAP = 16400
 DSPARK_SOFTCAP = 30.0
 DSPARK_BLOCK_SIZE = 8
 DSPARK_VOCAB = 200058
@@ -165,13 +168,22 @@ class DSparkDrafter:
 
     def _ensure_rope_capacity(self, needed: int):
         cur = 0 if self.rope_cos is None else self.rope_cos.shape[0]
-        if needed <= cur:
+        target = min(needed, DSPARK_ROPE_TABLE_CAP)
+        if target <= cur:
             return
-        new_len = max(needed, min(self.max_ctx + 16, max(4096, cur * 2)))
+        new_len = max(target, min(DSPARK_ROPE_TABLE_CAP, max(4096, cur * 2)))
         positions = torch.arange(new_len, device="cuda", dtype=torch.float32)
         freqs = torch.outer(positions, self._rope_inv_freq)  # [new_len, 64]
         self.rope_cos = freqs.cos().unsqueeze(1)  # [pos, 1, 64]
         self.rope_sin = freqs.sin().unsqueeze(1)  # [pos, 1, 64]
+
+    def _get_rope_cs(self, pos_start: int, length: int) -> tuple[torch.Tensor, torch.Tensor]:
+        end = pos_start + length
+        if self.rope_cos is not None and end <= self.rope_cos.shape[0]:
+            return self.rope_cos[pos_start:end], self.rope_sin[pos_start:end]
+        positions = torch.arange(pos_start, end, device="cuda", dtype=torch.float32)
+        freqs = torch.outer(positions, self._rope_inv_freq)
+        return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
 
     def reset(self):
         # SWA layers (0, 2) use fixed-capacity ring buffers [1, 8, DSPARK_SWA_CAP, 128];
@@ -198,10 +210,11 @@ class DSparkDrafter:
                     device="cuda",
                 )
         cur_cap = 0 if self.k_cache[1] is None else self.k_cache[1].shape[2]
-        if needed <= cur_cap:
+        capped_needed = min(needed, DSPARK_FULL_CAP)
+        if capped_needed <= cur_cap:
             return
         self._bb_plans.clear()
-        new_cap = min(self.max_ctx + 16, ((needed + 511) // 512) * 512)
+        new_cap = min(DSPARK_FULL_CAP, ((capped_needed + 511) // 512) * 512)
         for il in range(DSPARK_NUM_LAYERS):
             if DSPARK_SWA_PATTERN[il]:
                 continue
@@ -211,32 +224,30 @@ class DSparkDrafter:
                 dtype=torch.float16,
                 device="cuda",
             )
-            if self.ctx_len > 0 and self.k_cache[il] is not None:
-                new_k[:, :, : self.ctx_len, :].copy_(self.k_cache[il][:, :, : self.ctx_len, :])
+            valid_copy = min(self.ctx_len, cur_cap)
+            if valid_copy > 0 and self.k_cache[il] is not None:
+                new_k[:, :, :valid_copy, :].copy_(self.k_cache[il][:, :, :valid_copy, :])
             self.k_cache[il] = new_k
             new_v = torch.zeros(
                 (1, DSPARK_KV_HEADS, new_cap, DSPARK_HEAD_DIM),
                 dtype=torch.float16,
                 device="cuda",
             )
-            if self.ctx_len > 0 and self.v_cache[il] is not None:
-                new_v[:, :, : self.ctx_len, :].copy_(self.v_cache[il][:, :, : self.ctx_len, :])
+            if valid_copy > 0 and self.v_cache[il] is not None:
+                new_v[:, :, :valid_copy, :].copy_(self.v_cache[il][:, :, :valid_copy, :])
             self.v_cache[il] = new_v
 
     def _write_kv_layer(self, il: int, k_src: torch.Tensor, v_src: torch.Tensor, pos_start: int):
         t_len = k_src.shape[1]
-        if not DSPARK_SWA_PATTERN[il]:
-            self.k_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(k_src)
-            self.v_cache[il][0, :, pos_start : pos_start + t_len, :].copy_(v_src)
-            return
-        if t_len > DSPARK_SWA_RING:
-            skip = t_len - DSPARK_SWA_RING
+        ring = DSPARK_SWA_RING if DSPARK_SWA_PATTERN[il] else DSPARK_FULL_RING
+        if t_len > ring:
+            skip = t_len - ring
             k_src = k_src[:, skip:, :]
             v_src = v_src[:, skip:, :]
             pos_start += skip
-            t_len = DSPARK_SWA_RING
-        start = pos_start % DSPARK_SWA_RING
-        first = min(t_len, DSPARK_SWA_RING - start)
+            t_len = ring
+        start = pos_start % ring
+        first = min(t_len, ring - start)
         self.k_cache[il][0, :, start : start + first, :].copy_(k_src[:, :first, :])
         self.v_cache[il][0, :, start : start + first, :].copy_(v_src[:, :first, :])
         if first < t_len:
@@ -251,12 +262,8 @@ class DSparkDrafter:
         return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
 
     def _apply_rope_neox(self, x: torch.Tensor, pos_start: int) -> torch.Tensor:
-        t = x.shape[0]
-        return self._apply_rope_cs(
-            x,
-            self.rope_cos[pos_start : pos_start + t],
-            self.rope_sin[pos_start : pos_start + t],
-        )
+        cos, sin = self._get_rope_cs(pos_start, x.shape[0])
+        return self._apply_rope_cs(x, cos, sin)
 
     def _q8_proj(self, name: str, x: torch.Tensor) -> torch.Tensor:
         # x: [T, width] FP32 contiguous -> [T, out] FP32
@@ -321,8 +328,9 @@ class DSparkDrafter:
         if t_len <= DSPARK_BLOCK_SIZE:
             g, feats_buf, cos_buf, sin_buf, f_rnn_out, k_outs, v_outs = self._get_inject_plan(t_len)
             feats_buf.copy_(feats.float())
-            cos_buf.copy_(self.rope_cos[pos_start : pos_start + t_len])
-            sin_buf.copy_(self.rope_sin[pos_start : pos_start + t_len])
+            cos_s, sin_s = self._get_rope_cs(pos_start, t_len)
+            cos_buf.copy_(cos_s)
+            sin_buf.copy_(sin_s)
             g.replay()
             self.last_f_rnn = f_rnn_out
             for il in range(DSPARK_NUM_LAYERS):
@@ -501,15 +509,17 @@ class DSparkDrafter:
         )
 
         anchor_buf.copy_(self._anchor_embed_raw(anchor_token))
-        cos_buf.copy_(self.rope_cos[pos0 : pos0 + block_len])
-        sin_buf.copy_(self.rope_sin[pos0 : pos0 + block_len])
+        cos_s, sin_s = self._get_rope_cs(pos0, block_len)
+        cos_buf.copy_(cos_s)
+        sin_buf.copy_(sin_s)
 
         tail_start = kv_len - block_len
         tail_start_swa = DSPARK_SWA_CAP - block_len
+        full_valid = min(pos0, DSPARK_FULL_RING)
         swa_valid = min(pos0, DSPARK_SWA_RING)
         mask_full.fill_(float("-inf"))
-        if pos0 > 0:
-            mask_full[..., :pos0].zero_()
+        if full_valid > 0:
+            mask_full[..., :full_valid].zero_()
         mask_full[..., tail_start:].zero_()
         mask_swa.fill_(float("-inf"))
         if swa_valid > 0:

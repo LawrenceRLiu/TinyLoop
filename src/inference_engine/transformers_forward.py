@@ -8,8 +8,20 @@ from functools import partial
 import torch
 from torch import nn
 from transformers import DynamicCache, Inkling2LoopForCausalLM, Inkling2LoopTextConfig
+from transformers.models.inkling2_loop import modeling_inkling2_loop as _inkling_mod
 
 from .checkpoint import CHECKPOINT, ROOT
+
+if not getattr(_inkling_mod.get_relative_distance, "_inkling_skip_wrapped", False):
+    _orig_get_relative_distance = _inkling_mod.get_relative_distance
+
+    def _fast_get_relative_distance(inputs_embeds, cache, is_sliding=False):
+        if getattr(cache, "_skip_hf_masks", False):
+            return None
+        return _orig_get_relative_distance(inputs_embeds, cache, is_sliding=is_sliding)
+
+    _fast_get_relative_distance._inkling_skip_wrapped = True
+    _inkling_mod.get_relative_distance = _fast_get_relative_distance
 
 
 class HalfKV(DynamicCache):
@@ -370,6 +382,8 @@ class TransformersForward:
                 self.cache.slots.clear()
             if getattr(self.cache, "cluster_kv", None) is not None:
                 self.cache.cluster_kv.reset()
+            if getattr(self.cache, "host_prefill", None) is not None:
+                self.cache.host_prefill.reset()
         self.cache = None
         self.last = None
         self.last_feats = None
@@ -430,13 +444,34 @@ class TransformersForward:
                     torch.cuda.synchronize()
                     return
         ids = torch.tensor([tokens], device="cuda")
+        skip_masks = (
+            not cache_enabled
+            and len(tokens) > 1
+            and getattr(self, "skip_hf_prefill_masks", False)
+        )
+        attn_mask_arg = (
+            {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+            if skip_masks
+            else None
+        )
+        if skip_masks:
+            self.cache._skip_hf_masks = True
         try:
             if want_logits:
                 self.last = self.model(
-                    input_ids=ids, cache=self.cache, use_cache=True, logits_to_keep=1
+                    input_ids=ids,
+                    attention_mask=attn_mask_arg,
+                    cache=self.cache,
+                    use_cache=True,
+                    logits_to_keep=1,
                 ).logits[0, -1]
             else:
-                self.model.model(input_ids=ids, cache=self.cache, use_cache=True)
+                self.model.model(
+                    input_ids=ids,
+                    attention_mask=attn_mask_arg,
+                    cache=self.cache,
+                    use_cache=True,
+                )
                 self.last = None
             self.last_feats = self._collect_feats()
             if (
@@ -447,6 +482,8 @@ class TransformersForward:
             ):
                 self.cache.fused_warmed.add(len(tokens))
         finally:
+            if skip_masks and self.cache is not None:
+                self.cache._skip_hf_masks = False
             if self.loop_graph is not None:
                 self.loop_graph.active_cache = None
                 self.cache.loop_outputs = None

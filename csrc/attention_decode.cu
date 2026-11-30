@@ -543,3 +543,235 @@ cudaError_t inkling_prepare_near_bias_batch(uintptr_t logits, uintptr_t output,
         extent, near_valid, near_pad, heads, tokens, pos0, split);
     return cudaGetLastError();
 }
+
+namespace {
+
+// Fused single-pass online-softmax ClusterKV attention for D=128:
+// Combines Local ring (with relative position bias) + Far-Hot VRAM LRU slabs (zero gather copy!)
+// + Far-Cold cluster summaries (reusing q_dot_c + log_counts, skipping negligible weights) + virtual sink.
+// Grid: dim3(H_q, tokens), Block: 256 threads (8 warps x 32 lanes, 4 dims/lane).
+__global__ void cluster_attend_f16_kernel(
+    const half * __restrict__ q_h,
+    const float * __restrict__ logits,
+    const float * __restrict__ sinks,
+    const half * __restrict__ local_k,
+    const half * __restrict__ local_v,
+    const half * __restrict__ vram_k,
+    const half * __restrict__ vram_v,
+    const int32_t * __restrict__ slot_ids,
+    const int32_t * __restrict__ slab_lens,
+    const float * __restrict__ q_dot_c,
+    const half * __restrict__ v_centroid,
+    const float * __restrict__ log_counts,
+    const int32_t * __restrict__ counts,
+    const uint8_t * __restrict__ hot_mask,
+    float * __restrict__ out,
+    int H_q, int H_kv, int tokens,
+    int local_cap, int local_start_abs, int pos0, int rel_extent,
+    int lru_slots, int bmax, int m_sel,
+    int c_active, int c_cap, int use_cold,
+    float scale) {
+    const int h_q = blockIdx.x;
+    const int t = blockIdx.y;
+    const int gqa = H_q / H_kv;
+    const int h_kv = h_q / gqa;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int d_base = lane * 4;
+
+    // Load query vector [h_q, t, 128] into registers pre-scaled by `scale`
+    const half2 * q2 = reinterpret_cast<const half2 *>(
+        q_h + (static_cast<size_t>(h_q) * tokens + t) * 128 + d_base);
+    const float2 qf0 = __half22float2(q2[0]);
+    const float2 qf1 = __half22float2(q2[1]);
+    const float q0 = qf0.x * scale;
+    const float q1 = qf0.y * scale;
+    const float q2v = qf1.x * scale;
+    const float q3 = qf1.y * scale;
+
+    float m_val = -CUDART_INF_F;
+    float l_val = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+
+    auto warp_dot = [&](const half * k_ptr) -> float {
+        const half2 * k2 = reinterpret_cast<const half2 *>(k_ptr + d_base);
+        const float2 kf0 = __half22float2(k2[0]);
+        const float2 kf1 = __half22float2(k2[1]);
+        float s = q0 * kf0.x + q1 * kf0.y + q2v * kf1.x + q3 * kf1.y;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_xor_sync(0xffffffffu, s, off);
+        }
+        return s;
+    };
+
+    auto online_update = [&](float s, const half * v_ptr) {
+        if (s > m_val) {
+            const float alpha = (l_val == 0.0f) ? 0.0f : expf(m_val - s);
+            l_val = l_val * alpha + 1.0f;
+            o0 *= alpha;
+            o1 *= alpha;
+            o2 *= alpha;
+            o3 *= alpha;
+            m_val = s;
+            const half2 * v2 = reinterpret_cast<const half2 *>(v_ptr + d_base);
+            const float2 vf0 = __half22float2(v2[0]);
+            const float2 vf1 = __half22float2(v2[1]);
+            o0 += vf0.x;
+            o1 += vf0.y;
+            o2 += vf1.x;
+            o3 += vf1.y;
+        } else if (s > m_val - 25.0f) {
+            const float w = expf(s - m_val);
+            l_val += w;
+            const half2 * v2 = reinterpret_cast<const half2 *>(v_ptr + d_base);
+            const float2 vf0 = __half22float2(v2[0]);
+            const float2 vf1 = __half22float2(v2[1]);
+            o0 = fmaf(w, vf0.x, o0);
+            o1 = fmaf(w, vf0.y, o1);
+            o2 = fmaf(w, vf1.x, o2);
+            o3 = fmaf(w, vf1.y, o3);
+        }
+    };
+
+    // Pass 1: Local ring [local_start_abs .. pos0 + t] (strictly causal, zero torch.cat)
+    const int loc_len = (pos0 + t) - local_start_abs + 1;
+    const int base_ring = local_start_abs % local_cap;
+    const float * logits_row = logits + (static_cast<size_t>(h_q) * tokens + t) * rel_extent;
+    const half * lk_head = local_k + static_cast<size_t>(h_kv) * local_cap * 128;
+    const half * lv_head = local_v + static_cast<size_t>(h_kv) * local_cap * 128;
+    for (int j = warp_id; j < loc_len; j += 8) {
+        int ring_j = base_ring + j;
+        if (ring_j >= local_cap) ring_j -= local_cap;
+        const size_t off = static_cast<size_t>(ring_j) * 128;
+        float s = warp_dot(lk_head + off);
+        const int rel = (loc_len - 1) - j;
+        if (rel < rel_extent) {
+            s += logits_row[rel];
+        }
+        online_update(s, lv_head + off);
+    }
+
+    // Pass 2: Far-Hot VRAM LRU slabs read directly by indirect slot_ids (eliminates VRAM gather copy!)
+    if (m_sel > 0) {
+        const int32_t * sids = slot_ids + static_cast<size_t>(h_kv) * m_sel;
+        const int32_t * slens = slab_lens + static_cast<size_t>(h_kv) * m_sel;
+        const half * vk_head = vram_k + static_cast<size_t>(h_kv) * lru_slots * bmax * 128;
+        const half * vv_head = vram_v + static_cast<size_t>(h_kv) * lru_slots * bmax * 128;
+        for (int m = 0; m < m_sel; ++m) {
+            const int slen = slens[m];
+            if (slen <= 0) continue;
+            const size_t slab_base = static_cast<size_t>(sids[m]) * bmax * 128;
+            for (int p = warp_id; p < slen; p += 8) {
+                const size_t off = slab_base + static_cast<size_t>(p) * 128;
+                const float s = warp_dot(vk_head + off);
+                online_update(s, vv_head + off);
+            }
+        }
+    }
+
+    // Pass 3: Far-Cold summaries reusing precomputed q_dot_c + log_counts (skip negligible cold V reads!)
+    if (use_cold && c_active > 0) {
+        const float * qdc_row = q_dot_c + (static_cast<size_t>(h_q) * tokens + t) * c_active;
+        const uint8_t * hmask = hot_mask + static_cast<size_t>(h_kv) * c_active;
+        const int32_t * cnt_row = counts + static_cast<size_t>(h_kv) * c_cap;
+        const float * logc_row = log_counts + static_cast<size_t>(h_kv) * c_cap;
+        const half * vc_head = v_centroid + static_cast<size_t>(h_kv) * c_cap * 128;
+        for (int c = warp_id; c < c_active; c += 8) {
+            if (hmask[c] != 0 || cnt_row[c] <= 0) continue;
+            const float s = qdc_row[c] + logc_row[c];
+            if (s > -1e30f) {
+                online_update(s, vc_head + static_cast<size_t>(c) * 128);
+            }
+        }
+    }
+
+    // Final 8-warp + learned virtual sink reduction in shared memory (4.06 KiB total)
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_o[8][128];
+    if (lane == 0) {
+        sm_m[warp_id] = m_val;
+        sm_l[warp_id] = l_val;
+    }
+    sm_o[warp_id][d_base + 0] = o0;
+    sm_o[warp_id][d_base + 1] = o1;
+    sm_o[warp_id][d_base + 2] = o2;
+    sm_o[warp_id][d_base + 3] = o3;
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const float s_sink = sinks[h_q * tokens + t];
+        float m_glob = s_sink;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (sm_l[w] > 0.0f) {
+                m_glob = fmaxf(m_glob, sm_m[w]);
+            }
+        }
+        float denom = expf(s_sink - m_glob);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (sm_l[w] > 0.0f) {
+                const float scale_w = expf(sm_m[w] - m_glob);
+                denom += sm_l[w] * scale_w;
+                a0 = fmaf(scale_w, sm_o[w][d_base + 0], a0);
+                a1 = fmaf(scale_w, sm_o[w][d_base + 1], a1);
+                a2 = fmaf(scale_w, sm_o[w][d_base + 2], a2);
+                a3 = fmaf(scale_w, sm_o[w][d_base + 3], a3);
+            }
+        }
+        const float inv_d = 1.0f / denom;
+        float * out_row = out + (static_cast<size_t>(t) * H_q + h_q) * 128 + d_base;
+        out_row[0] = a0 * inv_d;
+        out_row[1] = a1 * inv_d;
+        out_row[2] = a2 * inv_d;
+        out_row[3] = a3 * inv_d;
+    }
+}
+
+}  // namespace
+
+cudaError_t inkling_cluster_attend_f16(
+    uintptr_t q_h, uintptr_t logits, uintptr_t sinks,
+    uintptr_t local_k, uintptr_t local_v,
+    uintptr_t vram_k, uintptr_t vram_v,
+    uintptr_t slot_ids, uintptr_t slab_lens,
+    uintptr_t q_dot_c, uintptr_t v_centroid,
+    uintptr_t log_counts, uintptr_t counts, uintptr_t hot_mask,
+    uintptr_t out,
+    int H_q, int H_kv, int tokens,
+    int local_cap, int local_start_abs, int pos0, int rel_extent,
+    int lru_slots, int bmax, int m_sel,
+    int c_active, int c_cap, int use_cold,
+    float scale, uintptr_t stream) {
+    if (H_q <= 0 || H_kv <= 0 || H_q % H_kv != 0 || tokens <= 0) {
+        return cudaErrorInvalidValue;
+    }
+    dim3 grid(H_q, tokens);
+    dim3 block(256);
+    cluster_attend_f16_kernel<<<grid, block, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<const half *>(q_h),
+        reinterpret_cast<const float *>(logits),
+        reinterpret_cast<const float *>(sinks),
+        reinterpret_cast<const half *>(local_k),
+        reinterpret_cast<const half *>(local_v),
+        reinterpret_cast<const half *>(vram_k),
+        reinterpret_cast<const half *>(vram_v),
+        reinterpret_cast<const int32_t *>(slot_ids),
+        reinterpret_cast<const int32_t *>(slab_lens),
+        reinterpret_cast<const float *>(q_dot_c),
+        reinterpret_cast<const half *>(v_centroid),
+        reinterpret_cast<const float *>(log_counts),
+        reinterpret_cast<const int32_t *>(counts),
+        reinterpret_cast<const uint8_t *>(hot_mask),
+        reinterpret_cast<float *>(out),
+        H_q, H_kv, tokens,
+        local_cap, local_start_abs, pos0, rel_extent,
+        lru_slots, bmax, m_sel,
+        c_active, c_cap, use_cold,
+        scale);
+    return cudaGetLastError();
+}

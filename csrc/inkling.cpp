@@ -54,6 +54,19 @@ cudaError_t inkling_gather_kv_q8(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int
 cudaError_t inkling_gather_kv_batch_q8(uintptr_t, uintptr_t, uintptr_t, uintptr_t, int, int, int, int, int, int, int, uintptr_t, uintptr_t);
 cudaError_t inkling_dequantize_kv_q8_f16(uintptr_t, uintptr_t, int, int, int, int, int, uintptr_t);
 cudaError_t inkling_prepare_near_bias_batch(uintptr_t, uintptr_t, int, int, int, int, int, int, int, uintptr_t);
+cudaError_t inkling_cluster_attend_f16(
+    uintptr_t, uintptr_t, uintptr_t,
+    uintptr_t, uintptr_t,
+    uintptr_t, uintptr_t,
+    uintptr_t, uintptr_t,
+    uintptr_t, uintptr_t,
+    uintptr_t, uintptr_t, uintptr_t,
+    uintptr_t,
+    int, int, int,
+    int, int, int, int,
+    int, int, int,
+    int, int, int,
+    float, uintptr_t);
 template <typename T, void (*Free)(T *)>
 using Handle = std::unique_ptr<T, decltype(Free)>;
 
@@ -411,6 +424,26 @@ PYBIND11_MODULE(_inkling, m) {
                                          int near_valid, int near_pad, int heads, int tokens,
                                          int pos0, int split, uintptr_t stream) {
         auto status = inkling_prepare_near_bias_batch(logits, output, extent, near_valid, near_pad, heads, tokens, pos0, split, stream);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    });
+    m.def("_cluster_attend_f16", [](
+        uintptr_t q_h, uintptr_t logits, uintptr_t sinks,
+        uintptr_t local_k, uintptr_t local_v,
+        uintptr_t vram_k, uintptr_t vram_v,
+        uintptr_t slot_ids, uintptr_t slab_lens,
+        uintptr_t q_dot_c, uintptr_t v_centroid,
+        uintptr_t log_counts, uintptr_t counts, uintptr_t hot_mask,
+        uintptr_t out,
+        int H_q, int H_kv, int tokens,
+        int local_cap, int local_start_abs, int pos0, int rel_extent,
+        int lru_slots, int bmax, int m_sel,
+        int c_active, int c_cap, int use_cold,
+        float scale, uintptr_t stream) {
+        auto status = inkling_cluster_attend_f16(
+            q_h, logits, sinks, local_k, local_v, vram_k, vram_v, slot_ids, slab_lens,
+            q_dot_c, v_centroid, log_counts, counts, hot_mask, out,
+            H_q, H_kv, tokens, local_cap, local_start_abs, pos0, rel_extent,
+            lru_slots, bmax, m_sel, c_active, c_cap, use_cold, scale, stream);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
     m.def("_rollback_conv_batch", &rollback_conv_batch);

@@ -116,6 +116,7 @@ class Runtime:
         kv_cache_type="f16",
         max_ctx=None,
         cluster_kv_cfg=None,
+        host_stream_prefill=None,
     ):
         if spec_draft < 0 or spec_draft > 7:
             raise ValueError(f"spec_draft must be in 0..7, got {spec_draft}")
@@ -150,7 +151,12 @@ class Runtime:
         self.max_ctx = (
             max_ctx
             if max_ctx is not None
-            else (65536 if kv_cache_type == "q8_0" else 12288)
+            else (262144 if kv_cache_type == "q8_0" else 12288)
+        )
+        self.host_stream_prefill = (
+            bool(host_stream_prefill)
+            if host_stream_prefill is not None
+            else (cluster_kv_cfg is not None and kv_cache_type == "q8_0")
         )
         self.drafter = None
         self.predictor = None
@@ -227,6 +233,9 @@ class Runtime:
                     else None,
                 )
                 if static_kv:
+                    self.forward.skip_hf_prefill_masks = bool(
+                        expert_cache_mib > 0
+                    )
                     self.forward.cache_factory = partial(
                         DecodeKV,
                         launch=module._write_kv_q8 if is_q8 else module._write_kv,
@@ -252,6 +261,8 @@ class Runtime:
                         max_ctx=self.max_ctx,
                         cluster_kv_cfg=cluster_kv_cfg,
                         dequantize_q8_f16=module._dequantize_kv_q8_f16 if is_q8 else None,
+                        cluster_attend_f16=getattr(module, "_cluster_attend_f16", None),
+                        host_stream_prefill=self.host_stream_prefill,
                     )
                     self.forward.reset()
                 if decode_path == "native-moe":
@@ -376,10 +387,9 @@ class Runtime:
 
     def _prefill_chunks(self, tokens, start, total, *, chat=True, sys_checkpoint=None):
         if self.expert_cache_mib > 0:
-            # With O(1)-mask Far/Near Flash Attention, chunk=512 fits cleanly all the way to 16K+
-            # (256 beyond 16K bounds HF's [1,1,Q,K] relative_distance/causal_mask temporaries).
+            # With O(1)-mask Far/Near Flash Attention + HF mask bypass, chunk=512 fits all the way to 256K!
             while start < total:
-                chunk = 512 if start < 16384 else 256
+                chunk = 512
                 stop = min(start + chunk, total)
                 if sys_checkpoint is not None and start < sys_checkpoint < stop:
                     stop = sys_checkpoint
