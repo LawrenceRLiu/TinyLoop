@@ -982,3 +982,74 @@ Evaluated whether trained mid-depth Tuned Lens adapters (`h_hat = final_norm(h_d
 | `v44` | Mid post-loop (9%) | 2.39 → **0.62** | 58.7% → **83.8%** | **0.8862** | **0.8650** | +0.5% / +0.7% | +0.00 tok/s |
 
 **Conclusion (negative result — do not ship mid-depth trimming):** Forward-KL Tuned Lenses cleanly learn Inkling-2-Mini's looped AttnRes representation (cutting validation KL 4–7× and lifting `v44` to `0.8862` AUC / `83.8%` top-1), **but hit a fundamental "scissors trap" against Depth-0 DSpark**: at early/mid depths where substantial compute remains (`v17`/`v29`), the looped target has not converged (`0.65–0.69` AUC vs DSpark's `0.849`), so false rejections hurt APF more than saved layers recover; by the time the target surpasses DSpark (`v41`/`v44`), 82–91% of the forward pass is already complete and even a zero-latency 100%-recall Oracle caps at `+0.5–1.5%`. Skipping mid-depth trimming keeps the runtime simple and VRAM dedicated to the expert cache. [Full Tuned Lens report](profiling/tuned-lens-feasibility.json)
+
+## 20261130T013008Z-inkling-d19cdec9
+
+- Status: completed
+- Source commit: `bfc768fb0d5f915aad2171f36f59c953f22ae900`
+- Engine: inkling · bfc768fb0d5f915aad2171f36f59c953f22ae900 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 3 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 3, dynamic expert cache 6500 MiB
+- Experiment notes: Baseline
+- [Detailed stats](20261130T013008Z-inkling-d19cdec9/stats.json)
+- Mean throughput: 72.90 output tok/s
+- pass@1: 88.9% (3 problems)
+- pass@3: 100.0% (3 problems)
+
+## 20261130T013350Z-inkling-8ba41299
+
+- Status: completed
+- Source commit: `bfc768fb0d5f915aad2171f36f59c953f22ae900`
+- Engine: inkling · bfc768fb0d5f915aad2171f36f59c953f22ae900 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 3 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 7, spec_conf 0.65, dynamic expert cache 6500 MiB
+- Experiment notes: Baseline
+- [Detailed stats](20261130T013350Z-inkling-8ba41299/stats.json)
+- Mean throughput: 70.82 output tok/s
+- pass@1: 88.9% (3 problems)
+- pass@3: 100.0% (3 problems)
+
+## 20261130T013800Z-inkling-bb4de007
+
+- Status: completed
+- Source commit: `bfc768fb0d5f915aad2171f36f59c953f22ae900`
+- Engine: inkling · bfc768fb0d5f915aad2171f36f59c953f22ae900 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 3 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 7, spec_conf 0.65, dynamic expert cache 4500 MiB
+- Experiment notes: Baseline
+- [Detailed stats](20261130T013800Z-inkling-bb4de007/stats.json)
+- Mean throughput: 54.69 output tok/s
+- pass@1: 66.7% (3 problems)
+- pass@3: 100.0% (3 problems)
+
+## 20261130T014240Z-inkling-e7800c02
+
+- Status: completed
+- Source commit: `bfc768fb0d5f915aad2171f36f59c953f22ae900`
+- Engine: inkling · bfc768fb0d5f915aad2171f36f59c953f22ae900 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 3 reps, 3 loop passes, reasoning medium, cap 2048 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, FP16 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, dynamic expert cache 6500 MiB
+- Experiment notes: Baseline
+- [Detailed stats](20261130T014240Z-inkling-e7800c02/stats.json)
+- Mean throughput: 54.08 output tok/s
+- pass@1: 77.8% (3 problems)
+- pass@3: 100.0% (3 problems)
+
+### Summary — Commit `4f016b7` (49-Graph Verify Chain + Fused Loop CUDA Kernels + Graphed DSpark + Grouped AVX2 CPU NVFP4 MoE)
+
+All four runs above ran with the exact code committed in `4f016b7` (benchmark script recorded base HEAD `bfc768f` because `--no-commit` was passed before committing). 3-problem × 3-rep AIME 2026 (`max_tokens=2048`, `warmup=1×32`, `steady_after=16`):
+
+| Run | Config | Pooled Steady | Mean Steady (p90) | Full Decode | Agg E2E | TTFT | Prefill | Pass@1 / Pass@3 | vs Prior (`bfc768f`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `d19cdec9` | 6.5 GiB, `sd=3` (default) | **81.96** | **82.61** (86.70) | **81.94** | **72.90** | 2104 ms | 1867 ms | 88.9% / 100% | **+22.21 (+37.2%)** |
+| `8ba41299` | 6.5 GiB, `sd=7, sc=0.65` | **78.64** | **79.51** (83.34) | **79.28** | **70.82** | 2137 ms | 1861 ms | 88.9% / 100% | **+20.64 (+35.6%)** |
+| `bb4de007` | 4.5 GiB, `sd=7, sc=0.65` | **60.52** | **61.27** (64.72) | **61.06** | **54.69** | 2581 ms | 2282 ms | 66.7% / 100% | **+12.70 (+26.6%)** |
+| `e7800c02` | 6.5 GiB, `sd=0` (pure AR) | **60.12** | **60.17** (60.70) | **59.15** | **54.08** | 2353 ms | 2077 ms | 77.8% / 100% | ~+35% (beats old spec!) |
