@@ -74,7 +74,9 @@ class DecodeKV(HalfKV):
             from .cluster_kv import ClusterKVManager
 
             self.cluster_kv = ClusterKVManager(
-                cluster_kv_cfg, dequantize_q8_f16=dequantize_q8_f16
+                cluster_kv_cfg,
+                quantize_q8=quantize_q8,
+                dequantize_q8_f16=dequantize_q8_f16,
             )
         self.write = launch
         self.gather = gather
@@ -345,10 +347,12 @@ class DecodeKV(HalfKV):
             and layer_idx in self.cluster_kv.layers
         ):
             lckv = self.cluster_kv.layers[layer_idx]
-            pos = kwargs.get("position_ids")
-            if pos is None and isinstance(kwargs.get("kwargs"), dict):
-                pos = kwargs["kwargs"].get("position_ids")
-            pos0 = int(pos[0, 0].item()) if pos is not None else lckv.seen
+            pos0 = getattr(self, "_cluster_pos0", None)
+            if pos0 is None:
+                pos = kwargs.get("position_ids")
+                if pos is None and isinstance(kwargs.get("kwargs"), dict):
+                    pos = kwargs["kwargs"].get("position_ids")
+                pos0 = int(pos[0, 0].item()) if pos is not None else lckv.seen
             lckv.append_local(key_states, value_states, pos0)
             return key_states, value_states
         layer = self.layers[layer_idx]

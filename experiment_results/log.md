@@ -1157,3 +1157,37 @@ Hardware: RTX 3080 10 GiB (SM 8.6) + Ryzen 7 5800X (30 GiB RAM), concurrency 1, 
 
 - **16K Needle-in-a-Haystack Retrieval** (6-digit passkey at 20%, 50%, 80% depths with direct-answer assistant prefix): **3/3 (100%) exact passkey recall** across Oracle and every ClusterKV config (`k=512`, `1024`, `2048`), matching Oracle verbatim.
 - **Prototype decode speed note**: ungraphed prototype ran at `8.4–8.8 tok/s` vs Oracle `26.9 tok/s` strictly because `loop_graph` was bypassed (~80 ms/tok Python dispatch across 48 layers; PCIe fetch itself was only `2.1–5.2 ms/tok` before Q8_0 Host packing or C++ batching).
+
+#### 4. Idea 1 Optimization (`LoopGraph` + DSpark + Batched Q8_0 Host + Vectorized Batch Eviction) & Multi-Domain KL Divergence Evals
+
+- Integrated `ClusterKV` directly into `LoopGraph.run_fused_verify` (`40` SWA single-graph visits + `8` full-attention visits split cleanly into `pre_g` [norms + `qrgkv` + shortconv + rel-bias + sinks] → `ClusterKV.append_local + attend` → `post_g` [`o_proj * sigmoid(gate)` + post-attn conv + router] → `cached_experts_raw`), enabling full CUDA-graphed AR and **DSpark (`spec_draft = 3`)** speculative decode.
+- Moved Host RAM cluster slabs to **Q8_0** (`16.6 MiB / 1K`, 2× less RAM & PCIe traffic), replaced per-cluster `.copy_()` with batched async H2D + single GPU dequant, switched `attend()` matmuls to FP16 `torch.bmm` (exact FP32 softmax + 4-way LSE merge), and replaced per-token eviction with vectorized batched eviction (`evict_batch = 64`).
+- **16K Steady-State Decode Speedup** (`expert_cache_mib=6000`, RTX 3080):
+
+| Mode (16K Context) | Prototype (`a86dbde`) | **Optimized Idea 1** | Dense Q8_0 Oracle | Speedup vs Prototype | Fetch Overhead | Free VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| Pure AR (`Q=1`), `k=512` | 8.7 tok/s | **27.5 tok/s** (36.3 ms/t) | 34.6 tok/s (28.9 ms/t) | **3.16×** | 1.57 ms/t (LRU 87.2%) | **842 MiB** |
+| Pure AR (`Q=1`), `k=1024` | 8.4 tok/s | **26.1 tok/s** (38.4 ms/t) | 34.6 tok/s (28.9 ms/t) | **3.11×** | 2.13 ms/t (LRU 83.6%) | **822 MiB** |
+| **DSpark (`sd=3, N=4`), `k=512`** | — | **41.5 tok/s** (`acc=2.46`) | 51.0 tok/s (`acc=2.52`) | **4.77×** | **0.64 ms/t** (LRU 85.6%) | **632 MiB** |
+| **DSpark (`sd=3, N=4`), `k=1024`** | — | **41.2 tok/s** (`acc=2.53`) | 51.0 tok/s (`acc=2.52`) | **4.90×** | **0.83 ms/t** (LRU 80.9%) | **666 MiB** |
+
+- **6-Domain Long-Context KL Divergence vs Dense Q8_0 Oracle** (`768` tokens/config across LB-8K CodeRepo, Literary, ManyShot, LB-4K Dialogue, SWE-Agent ToolCall, LB-16K MultiDoc; [cluster_kv_multidomain_kl.json](cluster_kv_multidomain_kl.json)):
+
+| Config (`Local 1K + Far Clusters`) | Mean KL | Median KL | p95 KL | p99 KL | Top-1 Agree ($p$) | Flip Rate | Top-5 Overlap | Mean AR tok/s | LRU Hit % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `k=256` `B=32` `cold=True` | 0.0086 | 0.0000 | 0.0339 | 0.1160 | 97.3% | 2.7% | 91.7% | 26.9 | **89.8%** |
+| `k=512` `B=32` `cold=True` | 0.0038 | 0.0000 | 0.0173 | 0.0636 | 97.5% | 2.5% | 92.9% | 26.4 | 89.3% |
+| `k=512` `B=16` `cold=True` | **0.0026** | **0.0000** | **0.0124** | **0.0367** | **98.0%** | **2.0%** | **93.4%** | 25.3 | 88.9% |
+| **`k=1024` `B=32` `cold=True`** | **0.0018** | **0.0000** | **0.0078** | **0.0262** | **98.4%** | **1.6%** | **94.2%** | 25.6 | 85.6% |
+| `k=1024` `B=32` `cold=False` | 0.0031 | 0.0000 | 0.0148 | 0.0315 | 98.3% | 1.7% | 92.9% | 27.1 | 85.5% |
+
+- **End-to-End KL Divergence vs Dense FP16 KV Oracle** (`640` tokens/config across 5 real 4K–8K domains; [cluster_kv_vs_fp16_kl.json](cluster_kv_vs_fp16_kl.json)):
+
+| System (all vs Dense FP16 KV Oracle) | Mean KL | Median KL | p95 KL | p99 KL | Top-1 Agree ($p$) | Flip Rate | Top-5 Overlap |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Dense Q8_0 KV | 0.0112 | 0.0001 | 0.0357 | 0.0886 | 98.0% | 2.0% | 91.4% |
+| Q8_0 + `ClusterKV` (`k=512, B=16, cold=True`) | 0.0124 | 0.0001 | 0.0433 | 0.0931 | 97.3% | 2.7% | 90.1% |
+| **Q8_0 + `ClusterKV` (`k=1024, B=32, cold=True`)** | **0.0082** | **0.0001** | **0.0391** | **0.0871** | **98.6%** | **1.4%** | **90.9%** |
+| Q8_0 + `ClusterKV` (`k=1024, B=32, no-cold`) | 0.0091 | 0.0001 | 0.0398 | 0.1086 | 97.7% | 2.3% | 90.3% |
+
+Combined `Q8_0 + ClusterKV (k=1024, B=32, cold=True)` achieved **`0.0082` mean KL (`0.0871` p99 KL, `98.6%` agreement)** against Dense FP16 KV — beating Dense Q8_0 KV (`0.0112`, thanks to FP16 Local-1K + FP32 4-way LSE sink merge) and staying 2×–6× below the `~0.015–0.05` mean (`~0.3–0.6` p99) KLD of `UD-Q4_K_M` weight quantization itself.

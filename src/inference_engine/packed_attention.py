@@ -234,6 +234,51 @@ def far_near_attention(attn, q, k, v, logits, sinks, position_ids, visible, cach
     return out.transpose(1, 2)
 
 
+def prepare_cluster_qkv(
+    attn,
+    hidden_states,
+    key_hidden_states,
+    value_hidden_states,
+    position,
+    cache,
+    cache_offset,
+):
+    """Graph-capturable Q/K/V/R/Gate projection, shortconv, norms, relative logits, and sinks."""
+    tokens = hidden_states.shape[1]
+    key_source = hidden_states if key_hidden_states is None else key_hidden_states
+    value_source = hidden_states if value_hidden_states is None else value_hidden_states
+    single_source = key_source is hidden_states and value_source is hidden_states
+    q_proj, k_proj, v_proj = attn.q_proj, attn.k_proj, attn.v_proj
+    rb, out_proj = attn.relative_position_bias, attn.o_proj
+    query_sizes = (q_proj.linear.width, rb.linear.width, out_proj.gate_proj.width)
+    kv_sizes = (k_proj.linear.width, v_proj.linear.width)
+    group = "qrgkv" if single_source else "qrg"
+    widths = query_sizes + kv_sizes if single_source else query_sizes
+    x = hidden_states.view(tokens, 1, -1)
+    projected = attn.packed_store.matmul(attn.packed_prefix + group, x, None).view(
+        1, tokens, -1
+    )
+    q, r, gate, *kv = projected.split(widths, dim=-1)
+    if single_source:
+        k, v = kv
+    else:
+        k, v = k_proj.linear(key_source), v_proj.linear(value_source)
+
+    q = q_proj.norm(q.reshape(1, tokens, -1, q_proj.head_dim), position).transpose(1, 2)
+    kw = {"position_ids": position}
+    k = kv_projection(k_proj, k, key_source, cache, None, cache_offset, kw)
+    v = kv_projection(v_proj, v, value_source, cache, None, cache_offset, kw)
+    logits = relative_logits(rb, r, position)
+    sinks = attn.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
+    return q, k, v, logits, sinks, gate
+
+
+def finish_cluster_attn(attn, output, gate):
+    """Graph-capturable gated output projection after ClusterKV.attend()."""
+    tokens = gate.shape[1]
+    return attn.o_proj.linear(output.reshape(1, tokens, -1).contiguous() * torch.sigmoid(gate))
+
+
 def decode_attention(
     attn,
     hidden_states,
@@ -285,11 +330,14 @@ def decode_attention(
     slot = cache.slots.get(cache_layer) if hasattr(cache, "slots") else None
     output = None
     if lckv is not None:
+        pos0 = getattr(cache, "_cluster_pos0", None)
+        if pos0 is None:
+            pos0 = int(position[0, 0].item())
         output = lckv.attend(
             q,
             logits,
             sinks,
-            int(position[0, 0].item()),
+            pos0,
             attn.scaling,
             rb.rel_extent,
         )

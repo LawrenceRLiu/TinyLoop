@@ -9,6 +9,7 @@ import torch
 from .decode_graphs import DecodeGraph
 from .decode_kv import DecodeKV, padded_keys
 from .expert_predictor import TAIL_SRC_VISIT, to_visit
+from .packed_attention import finish_cluster_attn, prepare_cluster_qkv
 
 
 def _unwrap(module):
@@ -258,31 +259,22 @@ class LoopGraph:
         cache.attention_replays += 1
         return output, None
 
-    def _run_pre_moe_fused(
+    def _run_pre_attn_fused(
         self,
         layer,
         hidden_states,
         block_states,
         messages_4td,
-        cache,
-        cache_offset,
-        position_ids,
         tokens,
         bufs,
-        moe_in_buf,
-        sel_buf,
-        rt_buf,
-        res_buf,
     ):
-        fn_ar, fn_mg1, fn_mg3, fn_rtr = self.fused_ops
+        fn_ar, fn_mg1, fn_mg3, _ = self.fused_ops
         stream_ptr = torch.cuda.current_stream(hidden_states.device).cuda_stream
         dtype = hidden_states.dtype
-        block_residual = hidden_states
         ar_out = bufs["ar_out"]
-        q_mg_out, k_mg_out, v_mg_out, mlp_mg_out = bufs["mg_outs"]
+        q_mg_out, k_mg_out, v_mg_out, _ = bufs["mg_outs"]
         sc_ir = bufs["sc_ir"]
         sc_gh = bufs["sc_gh"]
-        sc_rtr = bufs["sc_rtr"]
 
         if hasattr(layer, "q_input_layernorm"):
             if layer.attention_input is None:
@@ -366,18 +358,33 @@ class LoopGraph:
                 v_in = layer.input_layernorm(v_mg_out).to(dtype)
             else:
                 q_in = k_in = v_in = layer.input_layernorm(h).to(dtype)
+        return q_in, k_in, v_in
 
-        attn_out, _ = layer.self_attn(
-            hidden_states=q_in,
-            key_hidden_states=k_in,
-            value_hidden_states=v_in,
-            attention_mask=None,
-            relative_distance=None,
-            conv_mask=None,
-            cache=cache,
-            cache_offset=cache_offset,
-            position_ids=position_ids,
-        )
+    def _run_post_attn_fused(
+        self,
+        layer,
+        attn_out,
+        block_residual,
+        block_states,
+        messages_4td,
+        cache,
+        cache_offset,
+        tokens,
+        bufs,
+        moe_in_buf,
+        sel_buf,
+        rt_buf,
+        res_buf,
+    ):
+        fn_ar, fn_mg1, _, fn_rtr = self.fused_ops
+        stream_ptr = torch.cuda.current_stream(block_residual.device).cuda_stream
+        dtype = block_residual.dtype
+        ar_out = bufs["ar_out"]
+        _, _, _, mlp_mg_out = bufs["mg_outs"]
+        sc_ir = bufs["sc_ir"]
+        sc_gh = bufs["sc_gh"]
+        sc_rtr = bufs["sc_rtr"]
+
         attn_out = layer.post_attention_convolution(
             attn_out, cache=cache, conv_mask=None, cache_offset=cache_offset
         )
@@ -422,7 +429,7 @@ class LoopGraph:
             mlp_h = ar_out
 
         moe_in_buf.copy_(
-            layer.post_attention_layernorm(mlp_h).to(dtype).view(-1, hidden_states.shape[-1])
+            layer.post_attention_layernorm(mlp_h).to(dtype).view(-1, block_residual.shape[-1])
         )
         gate = _unwrap(layer.mlp.gate)
         fn_rtr(
@@ -435,6 +442,52 @@ class LoopGraph:
             tokens,
             float(gate.routed_scaling_factor),
             stream_ptr,
+        )
+
+    def _run_pre_moe_fused(
+        self,
+        layer,
+        hidden_states,
+        block_states,
+        messages_4td,
+        cache,
+        cache_offset,
+        position_ids,
+        tokens,
+        bufs,
+        moe_in_buf,
+        sel_buf,
+        rt_buf,
+        res_buf,
+    ):
+        q_in, k_in, v_in = self._run_pre_attn_fused(
+            layer, hidden_states, block_states, messages_4td, tokens, bufs
+        )
+        attn_out, _ = layer.self_attn(
+            hidden_states=q_in,
+            key_hidden_states=k_in,
+            value_hidden_states=v_in,
+            attention_mask=None,
+            relative_distance=None,
+            conv_mask=None,
+            cache=cache,
+            cache_offset=cache_offset,
+            position_ids=position_ids,
+        )
+        self._run_post_attn_fused(
+            layer,
+            attn_out,
+            hidden_states,
+            block_states,
+            messages_4td,
+            cache,
+            cache_offset,
+            tokens,
+            bufs,
+            moe_in_buf,
+            sel_buf,
+            rt_buf,
+            res_buf,
         )
 
     @staticmethod
@@ -731,13 +784,19 @@ class LoopGraph:
         should fall back to the ordinary forward (e.g. warmup, KV bucket growth, SWA wrap step).
         """
         tokens = len(tokens_list)
+        cluster_mgr = getattr(cache, "cluster_kv", None)
+        cluster_layers = (
+            cluster_mgr.layers
+            if (cluster_mgr is not None and cluster_mgr.active)
+            else {}
+        )
         if (
             not self.attention_only
             or not self.store.has_expert_cache()
             or not isinstance(cache, DecodeKV)
             or not cache.enabled
             or not (1 <= tokens <= 8)
-            or len(cache.slots) != len(self.visit_schedule)
+            or len(cache.slots) + len(cluster_layers) != len(self.visit_schedule)
             or not self.attention_ready
             or tokens not in cache.fused_warmed
         ):
@@ -748,6 +807,9 @@ class LoopGraph:
         shapes = []
         for _, li, off, _ in self.visit_schedule:
             cl = li + off
+            if cl in cluster_layers:
+                shapes.append(("cluster",))
+                continue
             slot = cache.slots[cl]
             kv_layer = cache.layers[cl]
             window = kv_layer.sliding_window if kv_layer.is_sliding else 0
@@ -775,7 +837,7 @@ class LoopGraph:
                 self.pool = torch.cuda.graph_pool_handle()
                 torch.cuda.empty_cache()
             plan = self._capture_fused_plan(
-                causal_lm, cache, tokens, seen, want_feats, shape_sig
+                causal_lm, cache, tokens, seen, want_feats, shape_sig, cluster_layers
             )
             cache.fused_plans[tokens] = plan
 
@@ -788,6 +850,7 @@ class LoopGraph:
             raw_args,
             h_norm_buf,
             feats_buf,
+            cluster_bufs,
             _,
         ) = plan
 
@@ -799,8 +862,20 @@ class LoopGraph:
         )
         stream_ptr = torch.cuda.current_stream(h_embed_buf.device).cuda_stream
         cached_raw = self.store.cached_experts_raw
+        if cluster_bufs is not None:
+            c_q_buf, c_k_buf, c_v_buf, c_logits_buf, c_sinks_buf, c_aout_buf = cluster_bufs
         for v in range(len(seg_graphs)):
-            seg_graphs[v].replay()
+            seg = seg_graphs[v]
+            if isinstance(seg, tuple):
+                pre_g, lckv, scaling, rel_extent, post_g = seg
+                pre_g.replay()
+                lckv.append_local(c_k_buf, c_v_buf, seen)
+                c_aout_buf.copy_(
+                    lckv.attend(c_q_buf, c_logits_buf, c_sinks_buf, seen, scaling, rel_extent)
+                )
+                post_g.replay()
+            else:
+                seg.replay()
             r = raw_args[v]
             cached_raw(
                 r[0],
@@ -828,7 +903,9 @@ class LoopGraph:
         cache.attention_replays += len(seg_graphs)
         return logits, feats_buf
 
-    def _capture_fused_plan(self, causal_lm, cache, tokens, seen, want_feats, shape_sig):
+    def _capture_fused_plan(
+        self, causal_lm, cache, tokens, seen, want_feats, shape_sig, cluster_layers=()
+    ):
         text_model = self.text_model
         cfg = text_model.config
         hidden_size = cfg.hidden_size
@@ -893,6 +970,33 @@ class LoopGraph:
         msg_res_mod = _unwrap(text_model.message_input) if use_fused else None
         final_res_mod = _unwrap(text_model.final_input) if use_fused else None
 
+        has_cluster = bool(cluster_layers)
+        if has_cluster:
+            sample_attn = self.all_layers[5].self_attn
+            n_q_heads = sample_attn.num_heads
+            n_kv_heads = sample_attn.k_proj.linear.width // sample_attn.q_proj.head_dim
+            head_dim = sample_attn.q_proj.head_dim
+            rel_ext = sample_attn.relative_position_bias.rel_extent
+            gate_w = sample_attn.o_proj.gate_proj.width
+            c_q_buf = torch.zeros((1, n_q_heads, tokens, head_dim), dtype=dtype, device=device)
+            c_k_buf = torch.zeros((1, n_kv_heads, tokens, head_dim), dtype=dtype, device=device)
+            c_v_buf = torch.zeros((1, n_kv_heads, tokens, head_dim), dtype=dtype, device=device)
+            c_logits_buf = torch.zeros((1, n_q_heads, tokens, rel_ext), dtype=dtype, device=device)
+            c_sinks_buf = torch.zeros((1, n_q_heads, tokens, 1), dtype=dtype, device=device)
+            c_gate_buf = torch.zeros((1, tokens, gate_w), dtype=dtype, device=device)
+            c_aout_buf = torch.zeros((1, tokens, n_q_heads, head_dim), dtype=dtype, device=device)
+            c_hidden_buf = torch.zeros((1, tokens, hidden_size), dtype=dtype, device=device)
+            c_mlp_msg_buf = (
+                torch.zeros((1, tokens, hidden_size), dtype=dtype, device=device)
+                if not use_fused
+                else None
+            )
+            cluster_bufs = (c_q_buf, c_k_buf, c_v_buf, c_logits_buf, c_sinks_buf, c_aout_buf)
+        else:
+            c_q_buf = c_k_buf = c_v_buf = c_logits_buf = c_sinks_buf = None
+            c_gate_buf = c_aout_buf = c_hidden_buf = c_mlp_msg_buf = None
+            cluster_bufs = None
+
         seg_graphs = []
         raw_args = []
         cur_n_blk = 0
@@ -902,6 +1006,8 @@ class LoopGraph:
         try:
             for v, li, off, lli in self.visit_schedule:
                 layer = self.all_layers[li]
+                cl = li + off
+                is_cluster_visit = cl in cluster_layers
                 prev_li = self.visit_schedule[v - 1][1] if v > 0 else -1
                 prev_off = self.visit_schedule[v - 1][2] if v > 0 else 0
                 prev_layer = self.all_layers[prev_li] if v > 0 else None
@@ -930,105 +1036,288 @@ class LoopGraph:
                 src_blk_buf = blocks_bufs[cur_n_blk]
                 dst_blk_buf = blocks_bufs[n_blk_after_prev]
 
-                with self.capture_kv(cache, pos_buf) as g:
-                    if v == 0:
-                        hidden = h_embed_buf
-                        blocks = blocks_bufs[0]
-                    else:
-                        conv_out = prev_layer.post_mlp_convolution(
-                            moe_out_buf.view(res_buf.shape),
-                            cache=cache,
-                            conv_mask=None,
-                            cache_offset=prev_off,
-                        )
-                        hidden = (res_buf + conv_out).to(dtype)
-                        if prev_layer.is_block_boundary:
-                            dst_blk_buf.copy_(
-                                torch.cat([src_blk_buf, h_in_buf.unsqueeze(-2)], dim=-2)
-                            )
-                            blocks = dst_blk_buf
+                if is_cluster_visit:
+                    with self.capture_kv(cache, pos_buf) as pre_g:
+                        if v == 0:
+                            hidden = h_embed_buf
+                            blocks = blocks_bufs[0]
                         else:
-                            blocks = src_blk_buf
+                            conv_out = prev_layer.post_mlp_convolution(
+                                moe_out_buf.view(res_buf.shape),
+                                cache=cache,
+                                conv_mask=None,
+                                cache_offset=prev_off,
+                            )
+                            hidden = (res_buf + conv_out).to(dtype)
+                            if prev_layer.is_block_boundary:
+                                dst_blk_buf.copy_(
+                                    torch.cat([src_blk_buf, h_in_buf.unsqueeze(-2)], dim=-2)
+                                )
+                                blocks = dst_blk_buf
+                            else:
+                                blocks = src_blk_buf
 
-                        if v == loop_start:
-                            pre_loop_hidden.copy_(hidden)
-                            pre_loop_blocks.copy_(blocks)
-                        elif lli == 0:
-                            prev_blocks.copy_(blocks[..., num_pre_loop_blocks + 1 :, :])
-                            prev_hidden.copy_(hidden)
-                            hidden = pre_loop_hidden
-                            blocks = pre_loop_blocks
-                            blocks_bufs[num_pre_loop_blocks].copy_(pre_loop_blocks)
-                            blocks = blocks_bufs[num_pre_loop_blocks]
+                            if v == loop_start:
+                                pre_loop_hidden.copy_(hidden)
+                                pre_loop_blocks.copy_(blocks)
+                            elif lli == 0:
+                                prev_blocks.copy_(blocks[..., num_pre_loop_blocks + 1 :, :])
+                                prev_hidden.copy_(hidden)
+                                hidden = pre_loop_hidden
+                                blocks_bufs[num_pre_loop_blocks].copy_(pre_loop_blocks)
+                                blocks = blocks_bufs[num_pre_loop_blocks]
 
-                    if want_feats:
-                        if v == 5:
-                            feats_buf[:, 0, :].copy_(hidden[0])
-                        elif v == 23:
-                            feats_buf[:, 1, :].copy_(hidden[0])
-                        elif v == 41:
-                            feats_buf[:, 2, :].copy_(hidden[0])
+                        if want_feats:
+                            if v == 5:
+                                feats_buf[:, 0, :].copy_(hidden[0])
+                            elif v == 23:
+                                feats_buf[:, 1, :].copy_(hidden[0])
+                            elif v == 41:
+                                feats_buf[:, 2, :].copy_(hidden[0])
 
-                    if layer.is_block_boundary:
-                        h_in_buf.copy_(hidden)
+                        if layer.is_block_boundary:
+                            h_in_buf.copy_(hidden)
+                        c_hidden_buf.copy_(hidden)
 
-                    if use_fused:
-                        if lli >= 0:
-                            stream_ptr = torch.cuda.current_stream(device).cuda_stream
-                            self.fused_ops[0](
-                                prev_blocks.data_ptr() if prev_blocks.shape[-2] > 0 else 0,
-                                prev_hidden.data_ptr(),
-                                msg_res_mod.query[lli].data_ptr(),
-                                fused_bufs["msg_out"].data_ptr(),
+                        if use_fused:
+                            if lli >= 0:
+                                stream_ptr = torch.cuda.current_stream(device).cuda_stream
+                                self.fused_ops[0](
+                                    prev_blocks.data_ptr() if prev_blocks.shape[-2] > 0 else 0,
+                                    prev_hidden.data_ptr(),
+                                    msg_res_mod.query[lli].data_ptr(),
+                                    fused_bufs["msg_out"].data_ptr(),
+                                    tokens,
+                                    prev_blocks.shape[-2],
+                                    4,
+                                    msg_res_mod.norm.eps,
+                                    stream_ptr,
+                                )
+                                messages_4td = fused_bufs["msg_out"]
+                            else:
+                                messages_4td = None
+                            q_in, k_in, v_in = self._run_pre_attn_fused(
+                                layer, hidden, blocks, messages_4td, tokens, fused_bufs
+                            )
+                        else:
+                            messages = (
+                                text_model.message_input(prev_blocks, prev_hidden, lli)
+                                if lli >= 0
+                                else None
+                            )
+                            if hasattr(layer, "q_input_layernorm"):
+                                q_in, k_in, v_in = (
+                                    (hidden, hidden, hidden)
+                                    if layer.attention_input is None
+                                    else layer.attention_input(blocks, hidden)
+                                )
+                                if messages is not None:
+                                    q_m, k_m, v_m, mlp_m = messages.unbind(-2)
+                                    q_in = layer.q_message_gate(q_in, q_m)
+                                    k_in = layer.k_message_gate(k_in, k_m)
+                                    v_in = layer.v_message_gate(v_in, v_m)
+                                    c_mlp_msg_buf.copy_(mlp_m)
+                                q_in = layer.q_input_layernorm(q_in).to(dtype)
+                                k_in = layer.k_input_layernorm(k_in).to(dtype)
+                                v_in = layer.v_input_layernorm(v_in).to(dtype)
+                            else:
+                                h_in = (
+                                    hidden
+                                    if layer.attention_input is None
+                                    else layer.attention_input(blocks, hidden)[0]
+                                )
+                                if messages is not None:
+                                    q_m, k_m, v_m, mlp_m = messages.unbind(-2)
+                                    q_in = layer.input_layernorm(layer.q_message_gate(h_in, q_m)).to(dtype)
+                                    k_in = layer.input_layernorm(layer.k_message_gate(h_in, k_m)).to(dtype)
+                                    v_in = layer.input_layernorm(layer.v_message_gate(h_in, v_m)).to(dtype)
+                                    c_mlp_msg_buf.copy_(mlp_m)
+                                else:
+                                    q_in = k_in = v_in = layer.input_layernorm(h_in).to(dtype)
+
+                        cq, ck, cv, clog, csink, cgate = prepare_cluster_qkv(
+                            layer.self_attn, q_in, k_in, v_in, pos_buf, cache, off
+                        )
+                        c_q_buf.copy_(cq)
+                        c_k_buf.copy_(ck)
+                        c_v_buf.copy_(cv)
+                        c_logits_buf.copy_(clog)
+                        c_sinks_buf.copy_(csink)
+                        c_gate_buf.copy_(cgate)
+
+                    blocks_for_post = (
+                        blocks_bufs[0]
+                        if v == 0
+                        else (
+                            blocks_bufs[num_pre_loop_blocks]
+                            if lli == 0
+                            else (dst_blk_buf if prev_layer.is_block_boundary else src_blk_buf)
+                        )
+                    )
+                    with self.capture_kv(cache, pos_buf) as post_g:
+                        c_attn_proj = finish_cluster_attn(layer.self_attn, c_aout_buf, c_gate_buf)
+                        if use_fused:
+                            self._run_post_attn_fused(
+                                layer,
+                                c_attn_proj,
+                                c_hidden_buf,
+                                blocks_for_post,
+                                fused_bufs["msg_out"] if lli >= 0 else None,
+                                cache,
+                                off,
                                 tokens,
-                                prev_blocks.shape[-2],
-                                4,
-                                msg_res_mod.norm.eps,
-                                stream_ptr,
+                                fused_bufs,
+                                moe_in_buf,
+                                sel_buf,
+                                rt_buf,
+                                res_buf,
                             )
-                            messages_4td = fused_bufs["msg_out"]
+                            m_in = moe_in_buf
                         else:
-                            messages_4td = None
-                        self._run_pre_moe_fused(
-                            layer,
-                            hidden,
-                            blocks,
-                            messages_4td,
-                            cache,
-                            off,
-                            pos_buf,
-                            tokens,
-                            fused_bufs,
-                            moe_in_buf,
-                            sel_buf,
-                            rt_buf,
-                            res_buf,
-                        )
-                        m_in = moe_in_buf
-                    else:
-                        messages = (
-                            text_model.message_input(prev_blocks, prev_hidden, lli)
-                            if lli >= 0
-                            else None
-                        )
-                        m_in, sel, rt, res = self._run_pre_moe(
-                            layer, hidden, blocks, messages, cache, off, pos_buf
-                        )
-                        moe_in_buf.copy_(m_in)
-                        sel_buf.copy_(sel)
-                        rt_buf.copy_(rt)
-                        res_buf.copy_(res)
+                            ao = layer.post_attention_convolution(
+                                c_attn_proj, cache=cache, conv_mask=None, cache_offset=off
+                            )
+                            residual = h_mid = ao.float()
+                            if layer.is_block_boundary:
+                                b_post = torch.cat(
+                                    [blocks_for_post, c_hidden_buf.unsqueeze(-2)], dim=-2
+                                )
+                            else:
+                                b_post = blocks_for_post
+                                residual = h_mid = c_hidden_buf.float() + h_mid
+                            mlp_h = layer.mlp_input(b_post, h_mid)[0]
+                            if lli >= 0:
+                                mlp_h = layer.mlp_message_gate(mlp_h, c_mlp_msg_buf)
+                            m_in = (
+                                layer.post_attention_layernorm(mlp_h)
+                                .to(dtype)
+                                .view(-1, hidden_size)
+                            )
+                            _, rw, se = layer.mlp.gate(m_in)
+                            moe_in_buf.copy_(m_in.contiguous())
+                            sel_buf.copy_(se.to(dtype=torch.int32).contiguous())
+                            rt_buf.copy_(rw.contiguous())
+                            res_buf.copy_(residual)
 
-                    pred_meta = None
-                    if pred_buf is not None and v in self.predictor.la2:
-                        dst_v, dst_l, _, _ = self.predictor.la2[v]
-                        pred_meta = (dst_v, dst_l)
-                        _, _, p_ids = self.predictor.predict_la2(v, m_in, 16)
-                        pred_buf.copy_(p_ids)
-                    if tail_buf is not None and v == TAIL_SRC_VISIT:
-                        tail_buf.copy_(self.predictor.predict_tail(m_in, 16))
+                        pred_meta = None
+                        if pred_buf is not None and v in self.predictor.la2:
+                            dst_v, dst_l, _, _ = self.predictor.la2[v]
+                            pred_meta = (dst_v, dst_l)
+                            _, _, p_ids = self.predictor.predict_la2(v, m_in, 16)
+                            pred_buf.copy_(p_ids)
+                        if tail_buf is not None and v == TAIL_SRC_VISIT:
+                            tail_buf.copy_(self.predictor.predict_tail(m_in, 16))
 
-                seg_graphs.append(g)
+                    attn_mod = layer.self_attn
+                    seg_graphs.append(
+                        (
+                            pre_g,
+                            cluster_layers[cl],
+                            attn_mod.scaling,
+                            attn_mod.relative_position_bias.rel_extent,
+                            post_g,
+                        )
+                    )
+                else:
+                    with self.capture_kv(cache, pos_buf) as g:
+                        if v == 0:
+                            hidden = h_embed_buf
+                            blocks = blocks_bufs[0]
+                        else:
+                            conv_out = prev_layer.post_mlp_convolution(
+                                moe_out_buf.view(res_buf.shape),
+                                cache=cache,
+                                conv_mask=None,
+                                cache_offset=prev_off,
+                            )
+                            hidden = (res_buf + conv_out).to(dtype)
+                            if prev_layer.is_block_boundary:
+                                dst_blk_buf.copy_(
+                                    torch.cat([src_blk_buf, h_in_buf.unsqueeze(-2)], dim=-2)
+                                )
+                                blocks = dst_blk_buf
+                            else:
+                                blocks = src_blk_buf
+
+                            if v == loop_start:
+                                pre_loop_hidden.copy_(hidden)
+                                pre_loop_blocks.copy_(blocks)
+                            elif lli == 0:
+                                prev_blocks.copy_(blocks[..., num_pre_loop_blocks + 1 :, :])
+                                prev_hidden.copy_(hidden)
+                                hidden = pre_loop_hidden
+                                blocks = pre_loop_blocks
+                                blocks_bufs[num_pre_loop_blocks].copy_(pre_loop_blocks)
+                                blocks = blocks_bufs[num_pre_loop_blocks]
+
+                        if want_feats:
+                            if v == 5:
+                                feats_buf[:, 0, :].copy_(hidden[0])
+                            elif v == 23:
+                                feats_buf[:, 1, :].copy_(hidden[0])
+                            elif v == 41:
+                                feats_buf[:, 2, :].copy_(hidden[0])
+
+                        if layer.is_block_boundary:
+                            h_in_buf.copy_(hidden)
+
+                        if use_fused:
+                            if lli >= 0:
+                                stream_ptr = torch.cuda.current_stream(device).cuda_stream
+                                self.fused_ops[0](
+                                    prev_blocks.data_ptr() if prev_blocks.shape[-2] > 0 else 0,
+                                    prev_hidden.data_ptr(),
+                                    msg_res_mod.query[lli].data_ptr(),
+                                    fused_bufs["msg_out"].data_ptr(),
+                                    tokens,
+                                    prev_blocks.shape[-2],
+                                    4,
+                                    msg_res_mod.norm.eps,
+                                    stream_ptr,
+                                )
+                                messages_4td = fused_bufs["msg_out"]
+                            else:
+                                messages_4td = None
+                            self._run_pre_moe_fused(
+                                layer,
+                                hidden,
+                                blocks,
+                                messages_4td,
+                                cache,
+                                off,
+                                pos_buf,
+                                tokens,
+                                fused_bufs,
+                                moe_in_buf,
+                                sel_buf,
+                                rt_buf,
+                                res_buf,
+                            )
+                            m_in = moe_in_buf
+                        else:
+                            messages = (
+                                text_model.message_input(prev_blocks, prev_hidden, lli)
+                                if lli >= 0
+                                else None
+                            )
+                            m_in, sel, rt, res = self._run_pre_moe(
+                                layer, hidden, blocks, messages, cache, off, pos_buf
+                            )
+                            moe_in_buf.copy_(m_in)
+                            sel_buf.copy_(sel)
+                            rt_buf.copy_(rt)
+                            res_buf.copy_(res)
+
+                        pred_meta = None
+                        if pred_buf is not None and v in self.predictor.la2:
+                            dst_v, dst_l, _, _ = self.predictor.la2[v]
+                            pred_meta = (dst_v, dst_l)
+                            _, _, p_ids = self.predictor.predict_la2(v, m_in, 16)
+                            pred_buf.copy_(p_ids)
+                        if tail_buf is not None and v == TAIL_SRC_VISIT:
+                            tail_buf.copy_(self.predictor.predict_tail(m_in, 16))
+
+                    seg_graphs.append(g)
                 experts = layer.mlp.experts
                 dst_v, dst_l = pred_meta if pred_meta is not None else (-1, -1)
                 raw_args.append(
@@ -1112,6 +1401,10 @@ class LoopGraph:
             pred_buf,
             tail_buf,
             fused_bufs,
+            cluster_bufs,
+            c_gate_buf,
+            c_hidden_buf,
+            c_mlp_msg_buf,
         )
         return (
             shape_sig,
@@ -1122,6 +1415,7 @@ class LoopGraph:
             tuple(raw_args),
             h_norm_buf,
             feats_buf,
+            cluster_bufs,
             keepalive,
         )
 

@@ -46,7 +46,9 @@ def restore_prefill(rt: Runtime, snap, last_token: int, cfg: ClusterKVConfig | N
     # Attach ClusterKVManager BEFORE begin_decode if requested
     if cfg is not None:
         rt.forward.cache.cluster_kv = ClusterKVManager(
-            cfg, dequantize_q8_f16=rt._dequantize_kv_q8_f16
+            cfg,
+            quantize_q8=rt.forward.cache.quantize_q8,
+            dequantize_q8_f16=rt._dequantize_kv_q8_f16,
         )
     else:
         rt.forward.cache.cluster_kv = None

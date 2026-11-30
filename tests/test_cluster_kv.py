@@ -90,6 +90,7 @@ def test_cluster_kv_exact_limit_rollback_and_merge(pytestconfig):
         lru_slots=4,
         top_k_tokens=16,
         novelty_cos_threshold=0.99,
+        evict_batch=1,
     )
     lm = LayerClusterKV(5, h_kv, head_dim, cfg_merge, device)
     lm.build_from_prefill(

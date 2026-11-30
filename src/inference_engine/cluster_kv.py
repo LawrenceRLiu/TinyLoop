@@ -5,9 +5,10 @@ Exploits Inkling-2-Mini's architecture:
   position-invariant, so semantically similar tokens anywhere in the context cluster cleanly.
 - Keeps the last `local_window` (1024) tokens dense in VRAM with exact relative position bias.
 - Clusters all far tokens per KV head on GPU (Euclidean K-means + 2-means split to B_max=64),
-  packs exact KV into pinned Host RAM, maintains a fixed-size VRAM LRU cache of hot clusters,
+  packs exact KV into pinned Host RAM (Q8_0 when available for 2x lower RAM & PCIe traffic),
+  maintains a fixed-size FP16 VRAM LRU cache of hot clusters with batched async H2D miss loads,
   and attends to un-pulled cold clusters via (k_centroid, v_centroid, +log(n_c)) summaries.
-- Combines Local + Far-Hot + Far-Cold + learned virtual sink via an exact 4-way LSE merge.
+- Combines Local + Far-Hot + Far-Cold + learned virtual sink via an exact FP32 4-way LSE merge.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ class ClusterKVConfig:
     kmeans_iters: int = 8
     novelty_cos_threshold: float = 0.35
     spec_ring_pad: int = 16
+    evict_batch: int = 64  # Defer eviction into batches of 64 tokens to eliminate per-token syncs!
 
 
 class LayerClusterKV:
@@ -45,6 +47,7 @@ class LayerClusterKV:
         cfg: ClusterKVConfig,
         device: torch.device,
         *,
+        quantize_q8=None,
         dequantize_q8_f16=None,
     ):
         self.layer_idx = layer_idx
@@ -52,9 +55,12 @@ class LayerClusterKV:
         self.head_dim = head_dim
         self.cfg = cfg
         self.device = device
+        self.quantize_q8 = quantize_q8
         self.dequantize_q8_f16 = dequantize_q8_f16
+        self.host_is_q8 = (quantize_q8 is not None) and (dequantize_q8_f16 is not None)
+        self.q8_row_bytes = (head_dim // 32) * 34
 
-        self.local_cap = cfg.local_window + cfg.spec_ring_pad + 16
+        self.local_cap = cfg.local_window + cfg.evict_batch + cfg.spec_ring_pad + 32
         self.local_k = torch.empty(
             (kv_heads, self.local_cap, head_dim), dtype=torch.float16, device=device
         )
@@ -74,7 +80,9 @@ class LayerClusterKV:
         self.radii: torch.Tensor | None = None  # [H, C_cap] fp32 GPU (RMS radius)
         self.counts_cpu: list[list[int]] = [[] for _ in range(kv_heads)]
 
-        # Pinned Host RAM exact KV store packed by cluster: [H, C_cap, B_max, D] fp16
+        # Pinned Host RAM exact KV store packed by cluster:
+        # Q8_0: [H, C_cap, B_max, q8_row_bytes] uint8 (2x smaller RAM & PCIe!)
+        # FP16: [H, C_cap, B_max, D] float16 (fallback when native Q8 kernels absent)
         self.host_k: torch.Tensor | None = None
         self.host_v: torch.Tensor | None = None
 
@@ -90,6 +98,12 @@ class LayerClusterKV:
             dtype=torch.float16,
             device=device,
         )
+        # Preallocated reusable index helpers (zero per-step allocations)
+        self._h_arange = torch.arange(kv_heads, device=device).unsqueeze(1)
+        self._pos_in_slab = torch.arange(cfg.max_cluster_size, device=device).view(1, 1, -1)
+        self._deq_scratch_k: torch.Tensor | None = None
+        self._deq_scratch_v: torch.Tensor | None = None
+
         # Per-head LRU bookkeeping (tiny Python dicts/lists: S_lru <= 128)
         self.cid_to_slot: list[dict[int, int]] = [{} for _ in range(kv_heads)]
         self.slot_to_cid: list[list[int]] = [[-1] * self.lru_slots for _ in range(kv_heads)]
@@ -108,6 +122,38 @@ class LayerClusterKV:
             "online_inserts": 0,
             "build_ms": 0.0,
         }
+
+    def _quantize_fp_to_q8_cpu(self, x_gpu: torch.Tensor) -> torch.Tensor:
+        """Quantize [N, D] FP16/FP32 GPU tensor -> [N, q8_row_bytes] uint8 CPU tensor."""
+        n = x_gpu.shape[0]
+        xf = x_gpu.float().contiguous()
+        out_gpu = torch.empty((1, 1, n, self.q8_row_bytes), dtype=torch.uint8, device=self.device)
+        self.quantize_q8(
+            xf.data_ptr(),
+            out_gpu.data_ptr(),
+            self.head_dim,
+            1,
+            n,
+            torch.cuda.current_stream(self.device).cuda_stream,
+        )
+        return out_gpu[0, 0].cpu()
+
+    def _dequant_q8_rows_gpu(self, q8_gpu: torch.Tensor) -> torch.Tensor:
+        """Dequantize [N, q8_row_bytes] uint8 GPU -> [N, D] FP16 GPU."""
+        n = q8_gpu.shape[0]
+        qc = q8_gpu.contiguous()
+        out = torch.empty((n, self.head_dim), dtype=torch.float16, device=self.device)
+        self.dequantize_q8_f16(
+            qc.data_ptr(),
+            out.data_ptr(),
+            self.head_dim,
+            1,
+            n,
+            0,
+            n,
+            torch.cuda.current_stream(self.device).cuda_stream,
+        )
+        return out
 
     def _dequant_to_fp16(self, x: torch.Tensor) -> torch.Tensor:
         """Convert [1, H, T, D] FP16/FP32 or [1, H, T, row_bytes] Q8_0 uint8 -> [H, T, D] FP16."""
@@ -163,7 +209,9 @@ class LayerClusterKV:
 
         k_far = k_fp16[:, :far_len, :]  # [H, N, D]
         v_far = v_fp16[:, :far_len, :]  # [H, N, D]
-        self._build_initial_clusters(k_far, v_far)
+        k_far_q8 = k_all[0, :, :far_len, :].contiguous() if (self.host_is_q8 and k_all.dtype == torch.uint8) else None
+        v_far_q8 = v_all[0, :, :far_len, :].contiguous() if (self.host_is_q8 and v_all.dtype == torch.uint8) else None
+        self._build_initial_clusters(k_far, v_far, k_far_q8=k_far_q8, v_far_q8=v_far_q8)
         torch.cuda.synchronize()
         self.stats["build_ms"] = (perf_counter() - t0) * 1000.0
 
@@ -176,9 +224,13 @@ class LayerClusterKV:
         self.log_counts = torch.full((h, c_cap), float("-inf"), dtype=torch.float32, device=self.device)
         self.radii = torch.zeros((h, c_cap), dtype=torch.float32, device=self.device)
         self.counts_cpu = [[0] * c_cap for _ in range(h)]
-        # Pinned Host RAM backing store for fast H2D DMA on cache misses
-        self.host_k = torch.zeros((h, c_cap, bmax, d), dtype=torch.float16, pin_memory=True)
-        self.host_v = torch.zeros((h, c_cap, bmax, d), dtype=torch.float16, pin_memory=True)
+        # Pinned Host RAM backing store for fast batched H2D DMA on cache misses
+        if self.host_is_q8:
+            self.host_k = torch.zeros((h, c_cap, bmax, self.q8_row_bytes), dtype=torch.uint8, pin_memory=True)
+            self.host_v = torch.zeros((h, c_cap, bmax, self.q8_row_bytes), dtype=torch.uint8, pin_memory=True)
+        else:
+            self.host_k = torch.zeros((h, c_cap, bmax, d), dtype=torch.float16, pin_memory=True)
+            self.host_v = torch.zeros((h, c_cap, bmax, d), dtype=torch.float16, pin_memory=True)
         self.c_active = [0] * h
         for head in range(h):
             self.cid_to_slot[head].clear()
@@ -189,7 +241,6 @@ class LayerClusterKV:
         """Vectorized Euclidean K-means across all KV heads simultaneously. Returns assign [H, N]."""
         h, n, d = k_far.shape
         device = k_far.device
-        # Stratified positional seeding guarantees coverage of the entire prompt
         seed_idx = torch.linspace(0, n - 1, steps=c_init, device=device).long()
         centroids = k_far[:, seed_idx, :].float().clone()  # [H, C, D]
         k_f32 = k_far.float()
@@ -201,12 +252,10 @@ class LayerClusterKV:
             c_norm2 = (centroids * centroids).sum(dim=-1).unsqueeze(1)  # [H, 1, C]
             for s in range(0, n, chunk):
                 e = min(n, s + chunk)
-                # dist^2 = ||k||^2 + ||c||^2 - 2 k @ c^T
                 dots = torch.bmm(k_f32[:, s:e, :], centroids.transpose(1, 2))
                 dist2 = k_norm2[:, s:e, :] + c_norm2 - 2.0 * dots
                 assign[:, s:e] = dist2.argmin(dim=-1)
 
-            # Recompute centroids
             new_c = torch.zeros_like(centroids)
             cnt = torch.zeros((h, c_init), dtype=torch.float32, device=device)
             ones = torch.ones((h, n), dtype=torch.float32, device=device)
@@ -215,7 +264,6 @@ class LayerClusterKV:
             cnt.scatter_add_(1, assign, ones)
             empty = cnt < 0.5
             if empty.any():
-                # Re-seed empty clusters with high-error points
                 for head in range(h):
                     empties = torch.nonzero(empty[head], as_tuple=False).flatten()
                     if empties.numel() == 0:
@@ -250,8 +298,7 @@ class LayerClusterKV:
                 m = pts.numel()
                 if m <= bmax:
                     continue
-                sub = k_f[pts]  # [m, D]
-                # 2-means seeded by farthest pair from mean
+                sub = k_f[pts]
                 mean = sub.mean(dim=0, keepdim=True)
                 p0_i = int(((sub - mean) ** 2).sum(dim=-1).argmax().item())
                 c0 = sub[p0_i]
@@ -263,7 +310,6 @@ class LayerClusterKV:
                     side = d1 < d0
                     n1 = int(side.sum().item())
                     if n1 == 0 or n1 == m:
-                        # Degenerate identical keys: split evenly in half
                         side = torch.arange(m, device=sub.device) >= (m // 2)
                         break
                     c0 = sub[~side].mean(dim=0)
@@ -278,13 +324,25 @@ class LayerClusterKV:
                 break
         return assign, c_cur
 
-    def _build_initial_clusters(self, k_far: torch.Tensor, v_far: torch.Tensor) -> None:
+    def _build_initial_clusters(
+        self,
+        k_far: torch.Tensor,
+        v_far: torch.Tensor,
+        *,
+        k_far_q8: torch.Tensor | None = None,
+        v_far_q8: torch.Tensor | None = None,
+    ) -> None:
         h, n, d = k_far.shape
         bmax = self.cfg.max_cluster_size
-        c_init = max(1, min(self.cfg.max_clusters, (n + self.cfg.target_cluster_size - 1) // self.cfg.target_cluster_size))
+        c_init = max(
+            1,
+            min(
+                self.cfg.max_clusters,
+                (n + self.cfg.target_cluster_size - 1) // self.cfg.target_cluster_size,
+            ),
+        )
         assign = self._kmeans_batched(k_far, c_init)
 
-        # Split oversized clusters per head so every cluster fits cleanly in a B_max=64 slab
         head_assigns: list[torch.Tensor] = []
         head_c: list[int] = []
         for head in range(h):
@@ -292,20 +350,31 @@ class LayerClusterKV:
             head_assigns.append(a_h)
             head_c.append(c_h)
 
-        # Allocate storage with headroom for online decode splits
         max_c = max(head_c)
         c_cap = min(self.cfg.max_clusters, max(max_c + 64, self.cfg.lru_slots))
         c_cap = max(c_cap, max_c)
         self._alloc_cluster_storage(c_cap)
 
-        k_far_cpu = k_far.cpu()
-        v_far_cpu = v_far.cpu()
+        # Copy exact host backing data (Q8_0 directly when available -> 2x faster D2H & 2x less RAM!)
+        if self.host_is_q8:
+            if k_far_q8 is not None and v_far_q8 is not None:
+                k_src_cpu = k_far_q8.cpu()
+                v_src_cpu = v_far_q8.cpu()
+            else:
+                k_src_cpu = torch.stack(
+                    [self._quantize_fp_to_q8_cpu(k_far[head]) for head in range(h)], dim=0
+                )
+                v_src_cpu = torch.stack(
+                    [self._quantize_fp_to_q8_cpu(v_far[head]) for head in range(h)], dim=0
+                )
+        else:
+            k_src_cpu = k_far.cpu()
+            v_src_cpu = v_far.cpu()
 
         for head in range(h):
             a_h = head_assigns[head]
             c_h = head_c[head]
             self.c_active[head] = c_h
-            # Compute centroids, counts, RMS radii on GPU
             k_f = k_far[head].float()
             v_f = v_far[head].float()
             cnt = torch.bincount(a_h, minlength=c_h).to(torch.int32)
@@ -332,13 +401,11 @@ class LayerClusterKV:
             self.log_counts[head, :c_h].copy_(log_c)
             self.radii[head, :c_h].copy_(rms_rad)
 
-            # Pack exact K/V tokens sorted by cluster_id into pinned Host RAM
             order = torch.argsort(a_h).cpu()
-            sorted_c = a_h.cpu()[order]
             cnt_list = cnt.cpu().tolist()
             self.counts_cpu[head][:c_h] = cnt_list
-            kh_sorted = k_far_cpu[head, order]
-            vh_sorted = v_far_cpu[head, order]
+            kh_sorted = k_src_cpu[head, order]
+            vh_sorted = v_src_cpu[head, order]
             cursor = 0
             for cid, nc in enumerate(cnt_list):
                 if nc == 0:
@@ -347,10 +414,8 @@ class LayerClusterKV:
                 self.host_k[head, cid, :keep].copy_(kh_sorted[cursor : cursor + keep])
                 self.host_v[head, cid, :keep].copy_(vh_sorted[cursor : cursor + keep])
                 if nc > bmax:
-                    # If C_max prevented full splitting, store first bmax in slab; keep full nc in summary
                     self.counts_cpu[head][cid] = keep
                 cursor += nc
-            del sorted_c
 
     def _merge_closest_cold_pair(self, head: int) -> int:
         """Merge the two closest cold clusters (not in VRAM LRU) to free a cluster ID."""
@@ -380,7 +445,6 @@ class LayerClusterKV:
         ).half()
         self.counts[head, ca] = nab
         self.log_counts[head, ca] = float(torch.log(torch.tensor(float(nab))).item())
-        # Keep slab of ca up to B_max (background merged cluster is primarily summary-attended)
         sa = self.counts_cpu[head][ca]
         sb = self.counts_cpu[head][cb]
         room = self.cfg.max_cluster_size - sa
@@ -389,7 +453,6 @@ class LayerClusterKV:
             self.host_k[head, ca, sa : sa + take].copy_(self.host_k[head, cb, :take])
             self.host_v[head, ca, sa : sa + take].copy_(self.host_v[head, cb, :take])
             self.counts_cpu[head][ca] = sa + take
-        # Clear cb so caller can reuse cb
         self.counts[head, cb] = 0
         self.log_counts[head, cb] = float("-inf")
         self.radii[head, cb] = 0.0
@@ -401,104 +464,217 @@ class LayerClusterKV:
         self.stats["merges"] += 1
         return cb
 
-    def _evict_local_token(self, abs_pos: int) -> None:
-        """Evict one committed token from Local 1K ring into per-head far clusters (online insert)."""
-        ring_i = abs_pos % self.local_cap
-        k_tok = self.local_k[:, ring_i, :]  # [H, D] fp16 GPU
-        v_tok = self.local_v[:, ring_i, :]  # [H, D] fp16 GPU
-        k_tok_cpu = k_tok.cpu()
-        v_tok_cpu = v_tok.cpu()
+    def _evict_local_batch(self, start_abs: int, count: int) -> None:
+        """Vectorized eviction of `count` committed tokens from Local ring into far clusters.
+
+        Does ONE batched GPU matmul + ONE batched Q8 quantize across all 8 heads and `count` tokens
+        (eliminating thousands of per-token GPU->CPU .item() syncs).
+        """
+        if count <= 0:
+            return
+        h = self.kv_heads
+        d = self.head_dim
         bmax = self.cfg.max_cluster_size
 
-        for head in range(self.kv_heads):
-            c_h = self.c_active[head]
-            if c_h == 0:
-                cid = 0
-                self.c_active[head] = 1
-                self._place_single_token_cluster(head, cid, k_tok[head], v_tok[head], k_tok_cpu[head], v_tok_cpu[head])
-                continue
-            mu = self.k_centroid[head, :c_h].float()
-            kf = k_tok[head].float()
-            dist2 = ((mu - kf) ** 2).sum(dim=-1)
-            empty_mask = self.counts[head, :c_h] == 0
-            dist2 = dist2.masked_fill(empty_mask, float("inf"))
-            cid = int(dist2.argmin().item())
-            # Check cosine similarity for novelty spawn
-            cos = float(
-                (kf @ mu[cid]) / (kf.norm().clamp(min=1e-6) * mu[cid].norm().clamp(min=1e-6))
-            )
-            cur_slab = self.counts_cpu[head][cid]
-            need_new = (cos < self.cfg.novelty_cos_threshold) or (cur_slab >= bmax)
-            if need_new:
-                # Find an empty slot or allocate new cluster ID (or merge cold pair at C_max)
-                new_cid = -1
-                if c_h < self.c_cap:
-                    new_cid = c_h
-                    self.c_active[head] = c_h + 1
+        # 1. Gather [H, count, D] FP16 slice from Local ring
+        ring_s = start_abs % self.local_cap
+        if ring_s + count <= self.local_cap:
+            k_blk = self.local_k[:, ring_s : ring_s + count, :].contiguous()
+            v_blk = self.local_v[:, ring_s : ring_s + count, :].contiguous()
+        else:
+            first = self.local_cap - ring_s
+            tail = count - first
+            k_blk = torch.cat([self.local_k[:, ring_s:, :], self.local_k[:, :tail, :]], dim=1).contiguous()
+            v_blk = torch.cat([self.local_v[:, ring_s:, :], self.local_v[:, :tail, :]], dim=1).contiguous()
+
+        # 2. Quantize all [H, count] K/V in 2 single kernel launches + 2 D2H copies
+        if self.host_is_q8:
+            k_host = self._quantize_fp_to_q8_cpu(k_blk.view(h * count, d)).view(h, count, self.q8_row_bytes)
+            v_host = self._quantize_fp_to_q8_cpu(v_blk.view(h * count, d)).view(h, count, self.q8_row_bytes)
+        else:
+            k_host = k_blk.cpu()
+            v_host = v_blk.cpu()
+
+        # 3. Vectorized nearest-centroid + cosine similarity across all [H, count] in ONE bmm!
+        c_max_active = max(self.c_active)
+        if c_max_active == 0:
+            for t in range(count):
+                for head in range(h):
+                    if self.c_active[head] == 0:
+                        self.c_active[head] = 1
+                        self._place_single_token_cluster(
+                            head, 0, k_blk[head, t], v_blk[head, t], k_host[head, t], v_host[head, t]
+                        )
+                        self.stats["online_inserts"] += 1
+            return
+
+        kf = k_blk.float()  # [H, count, D]
+        kc = self.k_centroid[:, :c_max_active, :].float()  # [H, C, D]
+        dots = torch.bmm(kf, kc.transpose(1, 2))  # [H, count, C]
+        k_n2 = (kf * kf).sum(dim=-1, keepdim=True)  # [H, count, 1]
+        c_n2 = (kc * kc).sum(dim=-1).unsqueeze(1)  # [H, 1, C]
+        dist2 = k_n2 + c_n2 - 2.0 * dots
+        empty_m = (self.counts[:, :c_max_active] == 0).unsqueeze(1)
+        dist2 = dist2.masked_fill(empty_m, float("inf"))
+        best_cid = dist2.argmin(dim=-1)  # [H, count]
+        best_dot = dots.gather(-1, best_cid.unsqueeze(-1)).squeeze(-1)
+        best_cn2 = c_n2.squeeze(1).gather(-1, best_cid)
+        best_cos = best_dot / (k_n2.squeeze(-1).clamp(min=1e-12) * best_cn2.clamp(min=1e-12)).sqrt()
+
+        # Single D2H sync for all H * count assignments & cosines!
+        cids_cpu = best_cid.tolist()
+        coss_cpu = best_cos.tolist()
+        counts_all = self.counts[:, :c_max_active].tolist()
+
+        # Track batched normal-append updates per (head, cid) so GPU centroid updates run once per touched cluster
+        vf = v_blk.float()
+        touched_heads: list[dict[int, list[int]]] = [{} for _ in range(h)]
+        vram_sync: list[tuple[int, int, int, int, int]] = []  # (head, cid, slot, slab_pos, tok_t)
+        split_set: set[tuple[int, int]] = set()
+
+        for head in range(h):
+            cnts_slab = self.counts_cpu[head]
+            cnts_tot = counts_all[head]
+            c2s = self.cid_to_slot[head]
+            for t in range(count):
+                cid = cids_cpu[head][t]
+                cos = coss_cpu[head][t]
+                cur_slab = cnts_slab[cid]
+                need_new = (cos < self.cfg.novelty_cos_threshold) or (cur_slab >= bmax)
+                if not need_new:
+                    self.host_k[head, cid, cur_slab].copy_(k_host[head, t])
+                    self.host_v[head, cid, cur_slab].copy_(v_host[head, t])
+                    cnts_slab[cid] = cur_slab + 1
+                    touched_heads[head].setdefault(cid, []).append(t)
+                    slot = c2s.get(cid)
+                    if slot is not None:
+                        vram_sync.append((head, cid, slot, cur_slab, t))
+                    self.stats["online_inserts"] += 1
                 else:
-                    empties = [c for c in range(c_h) if self.counts_cpu[head][c] == 0]
-                    if empties:
-                        new_cid = empties[0]
-                    elif c_h < self.cfg.max_clusters:
-                        # Grow storage if below hard cap
-                        self._grow_storage(min(self.cfg.max_clusters, self.c_cap + 128))
+                    # Flush any pending centroid updates for this cid before splitting it
+                    if cid in touched_heads[head]:
+                        self._flush_head_centroid_updates(
+                            head, {cid: touched_heads[head].pop(cid)}, kf[head], vf[head], cnts_tot
+                        )
+                    c_h = self.c_active[head]
+                    new_cid = -1
+                    if c_h < self.c_cap:
                         new_cid = c_h
                         self.c_active[head] = c_h + 1
+                        if len(cnts_tot) <= new_cid:
+                            cnts_tot.extend([0] * (new_cid + 1 - len(cnts_tot)))
                     else:
-                        new_cid = self._merge_closest_cold_pair(head)
-                if cur_slab >= bmax and cos >= self.cfg.novelty_cos_threshold:
-                    # Local 2-means split of full cluster `cid` + incoming token
-                    self._split_online_cluster(
-                        head, cid, new_cid, k_tok_cpu[head], v_tok_cpu[head]
-                    )
-                else:
-                    self._place_single_token_cluster(
-                        head, new_cid, k_tok[head], v_tok[head], k_tok_cpu[head], v_tok_cpu[head]
-                    )
-            else:
-                # Append to existing cluster `cid`
-                n_old = int(self.counts[head, cid].item())
-                n_new = n_old + 1
-                old_mu = self.k_centroid[head, cid].float()
-                new_mu = (n_old * old_mu + kf) / n_new
-                self.k_centroid[head, cid] = new_mu.half()
-                self.v_centroid[head, cid] = (
-                    (n_old * self.v_centroid[head, cid].float() + v_tok[head].float()) / n_new
-                ).half()
-                # Running RMS radius update
-                old_r2 = float(self.radii[head, cid].item()) ** 2
-                d2_new = float(((kf - new_mu) ** 2).sum().item())
-                self.radii[head, cid] = float(((n_old * old_r2 + d2_new) / n_new) ** 0.5)
-                self.counts[head, cid] = n_new
-                self.log_counts[head, cid] = float(torch.log(torch.tensor(float(n_new))).item())
-                self.host_k[head, cid, cur_slab].copy_(k_tok_cpu[head])
-                self.host_v[head, cid, cur_slab].copy_(v_tok_cpu[head])
-                self.counts_cpu[head][cid] = cur_slab + 1
-                # Keep VRAM LRU copy in sync if cached!
-                if cid in self.cid_to_slot[head]:
-                    slot = self.cid_to_slot[head][cid]
-                    self.vram_k[head, slot, cur_slab].copy_(k_tok[head])
-                    self.vram_v[head, slot, cur_slab].copy_(v_tok[head])
-            self.stats["online_inserts"] += 1
+                        empties = [c for c in range(c_h) if cnts_slab[c] == 0]
+                        if empties:
+                            new_cid = empties[0]
+                        elif c_h < self.cfg.max_clusters:
+                            self._grow_storage(min(self.cfg.max_clusters, self.c_cap + 128))
+                            new_cid = c_h
+                            self.c_active[head] = c_h + 1
+                            if len(cnts_tot) <= new_cid:
+                                cnts_tot.extend([0] * (new_cid + 1 - len(cnts_tot)))
+                        else:
+                            new_cid = self._merge_closest_cold_pair(head)
+                    if cur_slab >= bmax and cos >= self.cfg.novelty_cos_threshold:
+                        self._split_online_cluster(
+                            head, cid, new_cid, k_blk[head, t], v_blk[head, t], k_host[head, t], v_host[head, t]
+                        )
+                        cnts_tot[cid] = cnts_slab[cid]
+                        cnts_tot[new_cid] = cnts_slab[new_cid]
+                        split_set.add((head, cid))
+                    else:
+                        self._place_single_token_cluster(
+                            head, new_cid, k_blk[head, t], v_blk[head, t], k_host[head, t], v_host[head, t]
+                        )
+                        cnts_tot[new_cid] = 1
+                    self.stats["online_inserts"] += 1
+
+        # 4. Flush all remaining normal centroid updates in bulk (zero .item() syncs!)
+        for head in range(h):
+            if touched_heads[head]:
+                self._flush_head_centroid_updates(
+                    head, touched_heads[head], kf[head], vf[head], counts_all[head]
+                )
+        for head, cid, slot, slab_pos, tok_t in vram_sync:
+            if (head, cid) not in split_set:
+                self.vram_k[head, slot, slab_pos].copy_(k_blk[head, tok_t])
+                self.vram_v[head, slot, slab_pos].copy_(v_blk[head, tok_t])
+
+    def _flush_head_centroid_updates(
+        self,
+        head: int,
+        cid_to_ts: dict[int, list[int]],
+        kf_h: torch.Tensor,
+        vf_h: torch.Tensor,
+        cnts_tot: list[int],
+    ) -> None:
+        """Vectorized GPU centroid/count/log_count update for all touched clusters in one head."""
+        cids = list(cid_to_ts.keys())
+        cid_t = torch.tensor(cids, dtype=torch.long, device=self.device)
+        n_old_list = [cnts_tot[c] for c in cids]
+        n_add_list = [len(cid_to_ts[c]) for c in cids]
+        n_new_list = [o + a for o, a in zip(n_old_list, n_add_list, strict=True)]
+        for c, nn in zip(cids, n_new_list, strict=True):
+            cnts_tot[c] = nn
+
+        # Sum incoming k/v per touched cluster on GPU
+        flat_ts = []
+        flat_grp = []
+        for g_i, c in enumerate(cids):
+            for t in cid_to_ts[c]:
+                flat_ts.append(t)
+                flat_grp.append(g_i)
+        ts_t = torch.tensor(flat_ts, dtype=torch.long, device=self.device)
+        grp_t = torch.tensor(flat_grp, dtype=torch.long, device=self.device)
+        k_add = torch.zeros((len(cids), self.head_dim), dtype=torch.float32, device=self.device)
+        v_add = torch.zeros_like(k_add)
+        k_add.index_add_(0, grp_t, kf_h[ts_t])
+        v_add.index_add_(0, grp_t, vf_h[ts_t])
+
+        n_old_t = torch.tensor(n_old_list, dtype=torch.float32, device=self.device).unsqueeze(-1)
+        n_new_t = torch.tensor(n_new_list, dtype=torch.float32, device=self.device)
+        new_kc = (self.k_centroid[head, cid_t].float() * n_old_t + k_add) / n_new_t.unsqueeze(-1)
+        new_vc = (self.v_centroid[head, cid_t].float() * n_old_t + v_add) / n_new_t.unsqueeze(-1)
+        self.k_centroid[head, cid_t] = new_kc.half()
+        self.v_centroid[head, cid_t] = new_vc.half()
+        self.counts[head, cid_t] = n_new_t.to(torch.int32)
+        self.log_counts[head, cid_t] = torch.log(n_new_t)
 
     def _place_single_token_cluster(
-        self, head: int, cid: int, k_gpu: torch.Tensor, v_gpu: torch.Tensor, k_cpu: torch.Tensor, v_cpu: torch.Tensor
+        self, head: int, cid: int, k_gpu: torch.Tensor, v_gpu: torch.Tensor, k_host: torch.Tensor, v_host: torch.Tensor
     ) -> None:
         self.k_centroid[head, cid].copy_(k_gpu)
         self.v_centroid[head, cid].copy_(v_gpu)
         self.counts[head, cid] = 1
         self.log_counts[head, cid] = 0.0
         self.radii[head, cid] = 0.0
-        self.host_k[head, cid, 0].copy_(k_cpu)
-        self.host_v[head, cid, 0].copy_(v_cpu)
+        self.host_k[head, cid, 0].copy_(k_host)
+        self.host_v[head, cid, 0].copy_(v_host)
         self.counts_cpu[head][cid] = 1
 
     def _split_online_cluster(
-        self, head: int, cid: int, new_cid: int, k_new_cpu: torch.Tensor, v_new_cpu: torch.Tensor
+        self,
+        head: int,
+        cid: int,
+        new_cid: int,
+        k_new_gpu: torch.Tensor,
+        v_new_gpu: torch.Tensor,
+        k_new_host: torch.Tensor,
+        v_new_host: torch.Tensor,
     ) -> None:
         n_slab = self.counts_cpu[head][cid]
-        ks = torch.cat([self.host_k[head, cid, :n_slab], k_new_cpu.unsqueeze(0)], dim=0).float()
-        vs = torch.cat([self.host_v[head, cid, :n_slab], v_new_cpu.unsqueeze(0)], dim=0).float()
+        if self.host_is_q8:
+            old_k_fp16 = self._dequant_q8_rows_gpu(self.host_k[head, cid, :n_slab].to(self.device))
+            old_v_fp16 = self._dequant_q8_rows_gpu(self.host_v[head, cid, :n_slab].to(self.device))
+            ks = torch.cat([old_k_fp16, k_new_gpu.unsqueeze(0)], dim=0).float()
+            vs = torch.cat([old_v_fp16, v_new_gpu.unsqueeze(0)], dim=0).float()
+            raw_k = torch.cat([self.host_k[head, cid, :n_slab], k_new_host.unsqueeze(0)], dim=0)
+            raw_v = torch.cat([self.host_v[head, cid, :n_slab], v_new_host.unsqueeze(0)], dim=0)
+        else:
+            raw_k = torch.cat([self.host_k[head, cid, :n_slab], k_new_host.unsqueeze(0)], dim=0)
+            raw_v = torch.cat([self.host_v[head, cid, :n_slab], v_new_host.unsqueeze(0)], dim=0)
+            ks = raw_k.float().to(self.device)
+            vs = raw_v.float().to(self.device)
         m = ks.shape[0]
         mean = ks.mean(dim=0, keepdim=True)
         c0 = ks[int(((ks - mean) ** 2).sum(dim=-1).argmax().item())]
@@ -507,31 +683,32 @@ class LayerClusterKV:
             side = ((ks - c1) ** 2).sum(dim=-1) < ((ks - c0) ** 2).sum(dim=-1)
             n1 = int(side.sum().item())
             if n1 == 0 or n1 == m:
-                side = torch.arange(m) >= (m // 2)
+                side = torch.arange(m, device=self.device) >= (m // 2)
                 break
             c0 = ks[~side].mean(dim=0)
             c1 = ks[side].mean(dim=0)
         if int(side.sum().item()) == 0 or int(side.sum().item()) == m:
-            side = torch.arange(m) >= (m // 2)
-        for target_cid, mask in ((cid, ~side), (new_cid, side)):
-            sub_k = ks[mask]
-            sub_v = vs[mask]
+            side = torch.arange(m, device=self.device) >= (m // 2)
+        side_cpu = side.cpu()
+        for target_cid, mask_gpu, mask_cpu in ((cid, ~side, ~side_cpu), (new_cid, side, side_cpu)):
+            sub_k = ks[mask_gpu]
+            sub_v = vs[mask_gpu]
             nt = sub_k.shape[0]
             km = sub_k.mean(dim=0)
             vm = sub_v.mean(dim=0)
             rad = float(torch.sqrt(((sub_k - km) ** 2).sum(dim=-1).mean()).item())
-            self.k_centroid[head, target_cid].copy_(km.half().to(self.device))
-            self.v_centroid[head, target_cid].copy_(vm.half().to(self.device))
+            self.k_centroid[head, target_cid].copy_(km.half())
+            self.v_centroid[head, target_cid].copy_(vm.half())
             self.counts[head, target_cid] = nt
             self.log_counts[head, target_cid] = float(torch.log(torch.tensor(float(nt))).item())
             self.radii[head, target_cid] = rad
-            self.host_k[head, target_cid, :nt].copy_(sub_k.half())
-            self.host_v[head, target_cid, :nt].copy_(sub_v.half())
+            self.host_k[head, target_cid, :nt].copy_(raw_k[mask_cpu])
+            self.host_v[head, target_cid, :nt].copy_(raw_v[mask_cpu])
             self.counts_cpu[head][target_cid] = nt
             if target_cid in self.cid_to_slot[head]:
                 slot = self.cid_to_slot[head][target_cid]
-                self.vram_k[head, slot, :nt].copy_(self.host_k[head, target_cid, :nt].to(self.device))
-                self.vram_v[head, slot, :nt].copy_(self.host_v[head, target_cid, :nt].to(self.device))
+                self.vram_k[head, slot, :nt].copy_(sub_k.half())
+                self.vram_v[head, slot, :nt].copy_(sub_v.half())
         self.stats["splits"] += 1
 
     def _grow_storage(self, new_cap: int) -> None:
@@ -549,8 +726,12 @@ class LayerClusterKV:
         new_rad[:, :old].copy_(self.radii)
         self.k_centroid, self.v_centroid = new_kc, new_vc
         self.counts, self.log_counts, self.radii = new_cnt, new_logc, new_rad
-        new_hk = torch.zeros((h, new_cap, bmax, d), dtype=torch.float16, pin_memory=True)
-        new_hv = torch.zeros((h, new_cap, bmax, d), dtype=torch.float16, pin_memory=True)
+        if self.host_is_q8:
+            new_hk = torch.zeros((h, new_cap, bmax, self.q8_row_bytes), dtype=torch.uint8, pin_memory=True)
+            new_hv = torch.zeros((h, new_cap, bmax, self.q8_row_bytes), dtype=torch.uint8, pin_memory=True)
+        else:
+            new_hk = torch.zeros((h, new_cap, bmax, d), dtype=torch.float16, pin_memory=True)
+            new_hv = torch.zeros((h, new_cap, bmax, d), dtype=torch.float16, pin_memory=True)
         new_hk[:, :old].copy_(self.host_k)
         new_hv[:, :old].copy_(self.host_v)
         self.host_k, self.host_v = new_hk, new_hv
@@ -559,25 +740,28 @@ class LayerClusterKV:
         self.c_cap = new_cap
 
     def append_local(self, k_new: torch.Tensor, v_new: torch.Tensor, pos0: int) -> None:
-        """Commit any tokens that fell past Local 1K, then write k_new/v_new into Local ring."""
-        # Evict committed tokens strictly older than pos0 - local_window
-        target_start = max(0, pos0 - self.cfg.local_window)
-        while self.local_start_abs < target_start:
-            self._evict_local_token(self.local_start_abs)
-            self.local_start_abs += 1
+        """Write k_new/v_new into Local ring; batch-evict oldest tokens every evict_batch steps."""
+        overflow = (pos0 - self.local_start_abs) - self.cfg.local_window
+        if overflow >= self.cfg.evict_batch:
+            self._evict_local_batch(self.local_start_abs, overflow)
+            self.local_start_abs += overflow
 
         tokens = k_new.shape[2]
         kh = k_new[0].half()
         vh = v_new[0].half()
-        for t in range(tokens):
-            idx = (pos0 + t) % self.local_cap
-            self.local_k[:, idx, :].copy_(kh[:, t, :])
-            self.local_v[:, idx, :].copy_(vh[:, t, :])
+        start_idx = pos0 % self.local_cap
+        if start_idx + tokens <= self.local_cap:
+            self.local_k[:, start_idx : start_idx + tokens, :].copy_(kh)
+            self.local_v[:, start_idx : start_idx + tokens, :].copy_(vh)
+        else:
+            first = self.local_cap - start_idx
+            self.local_k[:, start_idx:, :].copy_(kh[:, :first, :])
+            self.local_v[:, start_idx:, :].copy_(vh[:, :first, :])
+            self.local_k[:, : tokens - first, :].copy_(kh[:, first:, :])
+            self.local_v[:, : tokens - first, :].copy_(vh[:, first:, :])
         self.seen = pos0 + tokens
 
     def rollback_to(self, new_seen: int) -> None:
-        # Since evictions only occur for committed positions < pos0 - local_window,
-        # rolling back a speculative verify block is exact and lossless.
         self.seen = new_seen
 
     def _gather_local(self, end_abs: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -597,7 +781,7 @@ class LayerClusterKV:
         )
 
     def _lru_fetch(self, selected_cids: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Ensure all selected cluster IDs are resident in VRAM LRU; return (slot_ids [H, M], counts [H, M])."""
+        """Ensure all selected clusters are in VRAM LRU using a single batched async H2D transfer."""
         self.step_counter += 1
         step = self.step_counter
         h = self.kv_heads
@@ -605,16 +789,21 @@ class LayerClusterKV:
         slot_ids = [[0] * m for _ in range(h)]
         slab_lens = [[0] * m for _ in range(h)]
 
-        # Collect misses first so we can batch H2D transfer timing accurately
-        misses: list[tuple[int, int, int]] = []  # (head, cid, slot)
+        miss_src: list[int] = []
+        miss_dst: list[int] = []
+        c_cap = self.c_cap
+        s_lru = self.lru_slots
         for head in range(h):
             cids = selected_cids[head]
             cset = set(cids)
             c2s = self.cid_to_slot[head]
             s2c = self.slot_to_cid[head]
             used = self.slot_last_used[head]
+            cnts = self.counts_cpu[head]
+            base_src = head * c_cap
+            base_dst = head * s_lru
             for j, cid in enumerate(cids):
-                if cid < 0 or self.counts_cpu[head][cid] == 0:
+                if cid < 0 or cnts[cid] == 0:
                     slot_ids[head][j] = 0
                     slab_lens[head][j] = 0
                     continue
@@ -624,13 +813,12 @@ class LayerClusterKV:
                     self.stats["hits"] += 1
                     used[slot] = step
                     slot_ids[head][j] = slot
-                    slab_lens[head][j] = self.counts_cpu[head][cid]
+                    slab_lens[head][j] = cnts[cid]
                 else:
                     self.stats["misses"] += 1
-                    # Find free slot or LRU slot not in current active set
                     victim = -1
                     best_age = step + 1
-                    for s_i in range(self.lru_slots):
+                    for s_i in range(s_lru):
                         cur_c = s2c[s_i]
                         if cur_c == -1:
                             victim = s_i
@@ -646,22 +834,51 @@ class LayerClusterKV:
                     s2c[victim] = cid
                     used[victim] = step
                     slot_ids[head][j] = victim
-                    slab_lens[head][j] = self.counts_cpu[head][cid]
-                    misses.append((head, cid, victim))
+                    slab_lens[head][j] = cnts[cid]
+                    miss_src.append(base_src + cid)
+                    miss_dst.append(base_dst + victim)
 
-        if misses:
+        if miss_src:
             t_f = perf_counter()
-            row_bytes = self.cfg.max_cluster_size * self.head_dim * 2 * 2  # K+V FP16
-            for head, cid, slot in misses:
-                self.vram_k[head, slot].copy_(self.host_k[head, cid], non_blocking=True)
-                self.vram_v[head, slot].copy_(self.host_v[head, cid], non_blocking=True)
-            self.stats["bytes_fetched"] += len(misses) * row_bytes
+            n_miss = len(miss_src)
+            bmax = self.cfg.max_cluster_size
+            src_idx = torch.tensor(miss_src, dtype=torch.long)
+            dst_idx = torch.tensor(miss_dst, dtype=torch.long, device=self.device)
+            vram_k_flat = self.vram_k.view(h * s_lru, bmax, self.head_dim)
+            vram_v_flat = self.vram_v.view(h * s_lru, bmax, self.head_dim)
+            if self.host_is_q8:
+                hk_flat = self.host_k.view(h * c_cap, bmax, self.q8_row_bytes)
+                hv_flat = self.host_v.view(h * c_cap, bmax, self.q8_row_bytes)
+                bk_gpu = hk_flat.index_select(0, src_idx).to(self.device, non_blocking=True)
+                bv_gpu = hv_flat.index_select(0, src_idx).to(self.device, non_blocking=True)
+                n_rows = n_miss * bmax
+                deq_k = self._dequant_q8_rows_gpu(bk_gpu.view(n_rows, self.q8_row_bytes)).view(
+                    n_miss, bmax, self.head_dim
+                )
+                deq_v = self._dequant_q8_rows_gpu(bv_gpu.view(n_rows, self.q8_row_bytes)).view(
+                    n_miss, bmax, self.head_dim
+                )
+                vram_k_flat.index_copy_(0, dst_idx, deq_k)
+                vram_v_flat.index_copy_(0, dst_idx, deq_v)
+                slab_bytes = bmax * self.q8_row_bytes * 2
+            else:
+                hk_flat = self.host_k.view(h * c_cap, bmax, self.head_dim)
+                hv_flat = self.host_v.view(h * c_cap, bmax, self.head_dim)
+                bk_gpu = hk_flat.index_select(0, src_idx).to(self.device, non_blocking=True)
+                bv_gpu = hv_flat.index_select(0, src_idx).to(self.device, non_blocking=True)
+                vram_k_flat.index_copy_(0, dst_idx, bk_gpu)
+                vram_v_flat.index_copy_(0, dst_idx, bv_gpu)
+                slab_bytes = bmax * self.head_dim * 2 * 2
+            self.stats["bytes_fetched"] += n_miss * slab_bytes
             self.stats["fetch_ms"] += (perf_counter() - t_f) * 1000.0
 
-        return (
-            torch.tensor(slot_ids, dtype=torch.long, device=self.device),
-            torch.tensor(slab_lens, dtype=torch.int32, device=self.device),
+        slot_t = torch.tensor(slot_ids, dtype=torch.long, pin_memory=True).to(
+            self.device, non_blocking=True
         )
+        len_t = torch.tensor(slab_lens, dtype=torch.int32, pin_memory=True).to(
+            self.device, non_blocking=True
+        )
+        return slot_t, len_t
 
     def attend(
         self,
@@ -672,33 +889,39 @@ class LayerClusterKV:
         scale: float,
         rel_extent: int,
     ) -> torch.Tensor:
-        """Exact 4-way LSE-merged attention: Local 1K + Far-Hot (LRU) + Far-Cold (Summaries) + Sink."""
+        """Exact FP32 4-way LSE-merged attention with fast FP16 Tensor-Core matmuls."""
         tokens = q.shape[2]
         h_kv = self.kv_heads
         gqa = q.shape[1] // h_kv
-        q_f = q.float().view(h_kv, gqa, tokens, self.head_dim)  # [8, 3, T, 128]
-        sink_lse = sinks.float().view(h_kv, gqa, tokens)
+        gt = gqa * tokens
+        q_h = q.half().reshape(h_kv, gt, self.head_dim)  # [8, 3*T, 128]
+        sink_lse = sinks.float().reshape(h_kv, gqa, tokens)
 
         # 1. Local 1K exact attention with relative position bias
-        loc_k, loc_v = self._gather_local(pos0 + tokens)  # [8, L_loc, 128]
+        loc_k, loc_v = self._gather_local(pos0 + tokens)  # [8, L_loc, 128] fp16
         l_loc = loc_k.shape[1]
-        s_loc = torch.einsum("hgtd,hnd->hgtn", q_f, loc_k.float()) * scale
-        q_pos = torch.arange(pos0, pos0 + tokens, device=self.device)[:, None]
-        k_pos = torch.arange(self.local_start_abs, pos0 + tokens, device=self.device)[None, :]
-        rel = q_pos - k_pos  # [T, L_loc]
-        valid_rel = (rel >= 0) & (rel < rel_extent)
-        idx = rel.clamp(0, rel_extent - 1).view(1, 1, tokens, l_loc).expand(h_kv, gqa, tokens, l_loc)
-        logits_v = logits.float().view(h_kv, gqa, tokens, rel_extent)
-        bias = torch.where(
-            valid_rel.view(1, 1, tokens, l_loc),
-            logits_v.gather(-1, idx),
-            torch.zeros((), dtype=torch.float32, device=self.device),
-        )
-        s_loc = (s_loc + bias).masked_fill(rel.view(1, 1, tokens, l_loc) < 0, float("-inf"))
+        s_loc = torch.bmm(q_h, loc_k.transpose(1, 2)).float().view(h_kv, gqa, tokens, l_loc) * scale
+        logits_v = logits.float().reshape(h_kv, gqa, tokens, rel_extent)
+        if tokens == 1:
+            # Fast path for Q=1: distances are strictly [l_loc-1 .. 0]; last min(l_loc, extent) get logits[::-1].
+            n_bias = min(l_loc, rel_extent)
+            s_loc[..., l_loc - n_bias :] += logits_v[..., :n_bias].flip(-1)
+        else:
+            q_pos = torch.arange(pos0, pos0 + tokens, device=self.device)[:, None]
+            k_pos = torch.arange(self.local_start_abs, pos0 + tokens, device=self.device)[None, :]
+            rel = q_pos - k_pos  # [T, L_loc]
+            valid_rel = (rel >= 0) & (rel < rel_extent)
+            idx = rel.clamp(0, rel_extent - 1).view(1, 1, tokens, l_loc).expand(h_kv, gqa, tokens, l_loc)
+            bias = torch.where(
+                valid_rel.view(1, 1, tokens, l_loc),
+                logits_v.gather(-1, idx),
+                torch.zeros((), dtype=torch.float32, device=self.device),
+            )
+            s_loc = (s_loc + bias).masked_fill(rel.view(1, 1, tokens, l_loc) < 0, float("-inf"))
         lse_loc = torch.logsumexp(s_loc, dim=-1)  # [8, 3, T]
-        o_loc = torch.einsum("hgtn,hnd->hgtd", torch.softmax(s_loc, dim=-1), loc_v.float())
+        p_loc = torch.softmax(s_loc, dim=-1).half().view(h_kv, gt, l_loc)
+        o_loc = torch.bmm(p_loc, loc_v).float().view(h_kv, gqa, tokens, self.head_dim)
 
-        # Fast exit if no far tokens exist yet
         c_max_active = max(self.c_active)
         if c_max_active == 0:
             m = torch.maximum(lse_loc, sink_lse)
@@ -707,54 +930,46 @@ class LayerClusterKV:
             out = (wl * o_loc) / (wl + ws)
             return out.reshape(1, h_kv * gqa, tokens, self.head_dim).transpose(1, 2)
 
-        # 2. Score all far cluster centroids in VRAM
-        kc = self.k_centroid[:, :c_max_active, :].float()  # [8, C, 128]
-        vc = self.v_centroid[:, :c_max_active, :].float()  # [8, C, 128]
-        log_c = self.log_counts[:, :c_max_active]  # [8, C]
+        # 2. Score all far cluster centroids in VRAM (FP16 GEMM -> FP32 scores)
+        kc = self.k_centroid[:, :c_max_active, :]  # [8, C, 128] fp16
+        vc = self.v_centroid[:, :c_max_active, :]  # [8, C, 128] fp16
+        log_c = self.log_counts[:, :c_max_active]  # [8, C] fp32
         valid_c = self.counts[:, :c_max_active] > 0  # [8, C]
-        q_dot_c = torch.einsum("hgtd,hcd->hgtc", q_f, kc) * scale  # [8, 3, T, C]
+        q_dot_c = torch.bmm(q_h, kc.transpose(1, 2)).float().view(h_kv, gqa, tokens, c_max_active) * scale
         q_dot_c = q_dot_c.masked_fill(~valid_c[:, None, None, :], float("-inf"))
 
-        # Routing score per (KV head, cluster)
         route_s = q_dot_c
         if self.cfg.route_mode == "mass":
             route_s = route_s + log_c[:, None, None, :]
         if self.cfg.radius_alpha > 0.0:
-            q_norm = q_f.norm(dim=-1, keepdim=True)  # [8, 3, T, 1]
+            q_norm = q.float().reshape(h_kv, gqa, tokens, self.head_dim).norm(dim=-1, keepdim=True)
             route_s = route_s + (self.cfg.radius_alpha * scale) * q_norm * self.radii[:, None, None, :c_max_active]
         head_route = route_s.amax(dim=(1, 2))  # [8, C]
 
         target_m = max(1, (self.cfg.top_k_tokens + self.cfg.target_cluster_size - 1) // self.cfg.target_cluster_size)
         m_sel = min(c_max_active, target_m, self.lru_slots)
         top_vals, top_idx = torch.topk(head_route, k=m_sel, dim=-1)  # [8, M]
-        # Mask out any -inf entries (inactive clusters)
-        sel_list: list[list[int]] = []
-        top_idx_cpu = top_idx.tolist()
-        top_valid_cpu = torch.isfinite(top_vals).tolist()
-        for head in range(h_kv):
-            sel_list.append(
-                [cid if ok else -1 for cid, ok in zip(top_idx_cpu[head], top_valid_cpu[head], strict=True)]
-            )
+        # Single D2H sync (instead of two); _lru_fetch skips any cid with counts_cpu == 0.
+        sel_list = top_idx.tolist()
 
-        # 3. Far-Hot: pull misses into VRAM LRU & compute exact attention over M pulled clusters
-        slot_ids, slab_lens = self._lru_fetch(sel_list)  # [8, M], [8, M]
-        h_arange = torch.arange(h_kv, device=self.device).unsqueeze(1)
+        # 3. Far-Hot: batched H2D fetch on miss -> exact attention over M pulled clusters
+        slot_ids, slab_lens = self._lru_fetch(sel_list)
         bmax = self.cfg.max_cluster_size
-        hot_k = self.vram_k[h_arange, slot_ids].reshape(h_kv, m_sel * bmax, self.head_dim)
-        hot_v = self.vram_v[h_arange, slot_ids].reshape(h_kv, m_sel * bmax, self.head_dim)
-        pos_in_slab = torch.arange(bmax, device=self.device).view(1, 1, bmax)
-        hot_valid = (pos_in_slab < slab_lens.unsqueeze(-1)).reshape(h_kv, m_sel * bmax)
+        n_hot = m_sel * bmax
+        hot_k = self.vram_k[self._h_arange, slot_ids].reshape(h_kv, n_hot, self.head_dim)
+        hot_v = self.vram_v[self._h_arange, slot_ids].reshape(h_kv, n_hot, self.head_dim)
+        hot_valid = (self._pos_in_slab < slab_lens.unsqueeze(-1)).reshape(h_kv, n_hot)
 
-        s_hot = torch.einsum("hgtd,hnd->hgtn", q_f, hot_k.float()) * scale
+        s_hot = torch.bmm(q_h, hot_k.transpose(1, 2)).float().view(h_kv, gqa, tokens, n_hot) * scale
         s_hot = s_hot.masked_fill(~hot_valid[:, None, None, :], float("-inf"))
-        lse_hot = torch.logsumexp(s_hot, dim=-1)  # [8, 3, T]
+        lse_hot = torch.logsumexp(s_hot, dim=-1)
         has_hot = torch.isfinite(lse_hot)
         p_hot = torch.where(
             has_hot.unsqueeze(-1),
             torch.softmax(torch.where(has_hot.unsqueeze(-1), s_hot, torch.zeros_like(s_hot)), dim=-1),
             torch.zeros_like(s_hot),
-        )
-        o_hot = torch.einsum("hgtn,hnd->hgtd", p_hot, hot_v.float())
+        ).half().view(h_kv, gt, n_hot)
+        o_hot = torch.bmm(p_hot, hot_v).float().view(h_kv, gqa, tokens, self.head_dim)
 
         # 4. Far-Cold: attend to un-pulled cluster centroids with exact +log(n_c) weight
         if self.cfg.use_cold_summary and m_sel < c_max_active:
@@ -764,19 +979,19 @@ class LayerClusterKV:
             s_cold = (q_dot_c + log_c[:, None, None, :]).masked_fill(
                 ~cold_mask[:, None, None, :], float("-inf")
             )
-            lse_cold = torch.logsumexp(s_cold, dim=-1)  # [8, 3, T]
+            lse_cold = torch.logsumexp(s_cold, dim=-1)
             has_cold = torch.isfinite(lse_cold)
             p_cold = torch.where(
                 has_cold.unsqueeze(-1),
                 torch.softmax(torch.where(has_cold.unsqueeze(-1), s_cold, torch.zeros_like(s_cold)), dim=-1),
                 torch.zeros_like(s_cold),
-            )
-            o_cold = torch.einsum("hgtc,hcd->hgtd", p_cold, vc)
+            ).half().view(h_kv, gt, c_max_active)
+            o_cold = torch.bmm(p_cold, vc).float().view(h_kv, gqa, tokens, self.head_dim)
         else:
             lse_cold = torch.full_like(lse_loc, float("-inf"))
             o_cold = torch.zeros_like(o_loc)
 
-        # 5. Exact 4-way LSE merge: Local + Far-Hot + Far-Cold + Virtual Sink
+        # 5. Exact FP32 4-way LSE merge: Local + Far-Hot + Far-Cold + Virtual Sink
         m = torch.maximum(
             torch.maximum(lse_loc, lse_hot),
             torch.maximum(lse_cold, sink_lse),
@@ -792,8 +1007,9 @@ class LayerClusterKV:
 class ClusterKVManager:
     """Manages LayerClusterKV instances for all full-attention layers in DecodeKV."""
 
-    def __init__(self, cfg: ClusterKVConfig, dequantize_q8_f16=None):
+    def __init__(self, cfg: ClusterKVConfig, *, quantize_q8=None, dequantize_q8_f16=None):
         self.cfg = cfg
+        self.quantize_q8 = quantize_q8
         self.dequantize_q8_f16 = dequantize_q8_f16
         self.layers: dict[int, LayerClusterKV] = {}
         self.active = False
@@ -822,6 +1038,7 @@ class ClusterKVManager:
                 head_dim,
                 self.cfg,
                 layer.keys.device,
+                quantize_q8=self.quantize_q8,
                 dequantize_q8_f16=self.dequantize_q8_f16,
             )
             lckv.build_from_prefill(layer.keys, layer.values)

@@ -412,16 +412,7 @@ class TransformersForward:
         if self.store.has_expert_cache():
             self.store.expert_cache_step()
         cache_enabled = getattr(self.cache, "enabled", False)
-        cluster_active = (
-            getattr(self.cache, "cluster_kv", None) is not None
-            and self.cache.cluster_kv.active
-        )
-        if (
-            self.loop_graph is not None
-            and cache_enabled
-            and not cluster_active
-            and 1 <= len(tokens) <= 8
-        ):
+        if self.loop_graph is not None and cache_enabled and 1 <= len(tokens) <= 8:
             self.loop_graph.begin(self.cache)
             if want_logits:
                 fused = self.loop_graph.run_fused_verify(
@@ -470,16 +461,7 @@ class TransformersForward:
             self.store.expert_cache_step()
         if hasattr(self.cache, "recording_conv_snapshots"):
             self.cache.recording_conv_snapshots = len(tokens) > 1
-        cluster_active = (
-            getattr(self.cache, "cluster_kv", None) is not None
-            and self.cache.cluster_kv.active
-        )
-        if (
-            self.loop_graph is not None
-            and cache_enabled
-            and not cluster_active
-            and 1 <= len(tokens) <= 8
-        ):
+        if self.loop_graph is not None and cache_enabled and 1 <= len(tokens) <= 8:
             self.loop_graph.begin(self.cache)
             try:
                 fused = self.loop_graph.run_fused_verify(
