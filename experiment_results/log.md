@@ -1219,3 +1219,18 @@ Combined `Q8_0 + ClusterKV (k=1024, B=32, cold=True)` achieved **`0.0082` mean K
 | **256K 8-Layer HostStream + ClusterKV Build** | **262,144** | — | — | — | — | **34.9 MiB** prefill / **296.1 MiB** post-build (`460 MiB` peak) | RSS `8.70 → 10.12 GiB` (`C=4096`, build `22.1s`) |
 
 - **Verification**: `1/1 ctest`, `ruff check` clean, **`26/26` `uv run --locked pytest -q --gpu-parity`** passed.
+
+## 20261201T023721Z-inkling-7e44c40c
+
+- Status: completed
+- Source commit: `2e62fdb3ef7a7d51bd36149291f84a3289508164`
+- Engine: inkling · 2e62fdb3ef7a7d51bd36149291f84a3289508164 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 30 requests per rep
+- Settings: 3 reps, 3 loop passes, reasoning medium, cap 8192 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, Q8_0 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 3, dynamic expert cache 6200 MiB
+- Experiment notes: Full 30-problem x 3-rep natural-stop AIME 2026 (Q8_0 KV, 6200 MiB dynamic expert cache, DSpark sd=3)
+- [Detailed stats](20261201T023721Z-inkling-7e44c40c/stats.json)
+- Mean throughput: 74.66 output tok/s
+- pass@1: 66.7% (30 problems)
+- pass@3: 76.7% (30 problems)
