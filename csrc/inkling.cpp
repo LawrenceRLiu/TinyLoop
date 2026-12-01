@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include <unordered_set>
+#include "cluster_lru.h"
 #include "packed_ops.h"
 
 namespace py = pybind11;
@@ -446,6 +447,21 @@ PYBIND11_MODULE(_inkling, m) {
             lru_slots, bmax, m_sel, c_active, c_cap, use_cold, scale, stream);
         if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     });
+    py::class_<ClusterFastPool>(m, "ClusterFastPool")
+        .def(py::init<int, int, int, int, int, int, int>());
+    py::class_<ClusterFastLayer>(m, "ClusterFastLayer")
+        .def(py::init<int, int, int, int, int>())
+        .def("reset", &ClusterFastLayer::reset)
+        .def("set_counts_2d", &ClusterFastLayer::set_counts_2d)
+        .def("set_count", &ClusterFastLayer::set_count)
+        .def("get_slot", &ClusterFastLayer::get_slot)
+        .def("invalidate_cid", &ClusterFastLayer::invalidate_cid)
+        .def("step", &ClusterFastLayer::step)
+        .def_readonly("lookups", &ClusterFastLayer::lookups)
+        .def_readonly("hits", &ClusterFastLayer::hits)
+        .def_readonly("misses", &ClusterFastLayer::misses)
+        .def_readonly("bytes_fetched", &ClusterFastLayer::bytes_fetched)
+        .def_readonly("fetch_ms", &ClusterFastLayer::fetch_ms);
     m.def("_rollback_conv_batch", &rollback_conv_batch);
     m.def("_fused_attn_res_f32", &fused_attn_res_f32);
     m.def("_fused_message_gate_1_f32", &fused_message_gate_1_f32);

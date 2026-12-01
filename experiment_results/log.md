@@ -1248,3 +1248,22 @@ Combined `Q8_0 + ClusterKV (k=1024, B=32, cold=True)` achieved **`0.0082` mean K
 - [Detailed stats](20261201T043647Z-inkling-c2f11f8b/stats.json)
 - Mean throughput: 58.08 output tok/s
 - pass@1: 96.7% (30 problems)
+
+#### 6. C++ Flat-Array LRU + Fused CUDA Routing/Dequant-Scatter + Fast Online Eviction (`ClusterFastPool` / `ClusterFastLayer`)
+
+- **Root Cause Profile (`c2f11f8b` long-problem slowdown: `56.8` vs `78.3 tok/s`)**: Profiling the 8 full-attention `ClusterKV` layers at 12K context (`6000 MiB`, `q8_0`, `sd=3`) isolated **`+12.67 ms/step`** of overhead inside `ClusterKV` (`5.41 ms` eager routing + 8 `top_idx.tolist()` syncs + kernel, `3.79 ms` pure-Python `_lru_fetch` + CPU `index_select` + `index_copy_`, and `3.46 ms` online `evict_batch=64` eviction).
+- **Optimizations** ([attention_decode.cu](file:///home/lawrence-liu/projects/inference-engine/csrc/attention_decode.cu), [cluster_lru.h](file:///home/lawrence-liu/projects/inference-engine/csrc/cluster_lru.h), [inkling.cpp](file:///home/lawrence-liu/projects/inference-engine/csrc/inkling.cpp), [cluster_kv.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/cluster_kv.py), [loop_graph.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/loop_graph.py)):
+  - Added 4 fused CUDA kernels: `cluster_score_f32q_f16k_kernel` (reads FP32 `q` directly via `float4`), `cluster_topk_select_kernel` (single-kernel per-head top-M + `hot_mask` write), `dequant_scatter_q8_slabs_f16_kernel` (dequantizes missed Q8_0 slabs directly into `vram_k/v` slots, eliminating temp FP16 buffers & `index_copy_`), and `cluster_attend_f32q_f16kv_kernel` (direct FP32 `q` reads, writing directly into `LoopGraph`'s `c_aout_buf` via `attend_into`).
+  - Moved per-layer LRU state (`cid_to_slot[8][4096]`, `slot_to_cid[8][64]`, `slot_age[8][64]`, `slab_counts[8][4096]`) and miss DMA staging (`ClusterFastPool` shared ~4.5 MiB pinned RAM + ~4.5 MiB VRAM across all 8 layers) into C++ `ClusterFastLayer.step()` with a single 1 KiB `ev_route`-synchronized D2H copy.
+  - Increased `evict_batch` `64 → 256` (4× fewer evictions), switched host slab writes to direct NumPy array assignment, and pre-sized/exponentially grew cluster capacity (`c_cap >= 512`, `grow_by >= 256`).
+- **Results** (standardized deployment profile: `expert_cache_mib=6000`, `kv_cache_type=q8_0`, `ClusterKV k=1024, B=32, B_max=64, C_max=4096, cold=True`, `mid_decode_threshold=4096`, `spec_draft=3`):
+
+| Benchmark | Before (`dbc8aef`) | **After (`ClusterFastLayer`)** | Delta |
+|---|---:|---:|---:|
+| 8-Layer `T=4` Microbench (16K, warm / cycling misses) | 2.95 / 7.06 ms/step | **1.88 / 2.46 ms/step** | **1.56× / 2.87× faster** |
+| 12K Full-Model `ClusterKV` Breakdown (`append` / `attend` / **total**) | 3.46 / 9.20 / **12.67 ms/step** | **0.63 / 2.38 / 3.01 ms/step** | **4.21× faster (`-9.66 ms/step`)** |
+| AIME 2026 Problem #10 (handoff @ `4,096`, `7,163` tok, `\boxed{156}`) | 63.1 tok/s (`44.8 ms/step`) | **72.0 tok/s (`39.0 ms/step`)** | **`+14.1%` (`-5.8 ms/step`, fetch `0.25 ms/st`)** |
+| 16K–17.6K Prompt (`sd=3`, full / steady decode, needle@25%) | 39.4 / 46.6 tok/s (`786 MiB`) | **46.4 / 48.6 tok/s (`634 MiB`)** | **`+17.8%` full (`fetch 0.57 ms/st`, PASS)** |
+| 64K–76.1K Prompt (`sd=3`, full / steady decode, needle@25%) | 34.8 / 44.0 tok/s (`821 MiB`) | **39.5 / 43.8 tok/s (`701 MiB`)** | **`+13.5%` full @ +15% ctx (`fetch 0.78 ms/st`, PASS)** |
+
+- **Verification**: `1/1 ctest`, `ruff check` clean, **`27/27` `uv run --locked pytest -v --gpu-parity`** passed (including new `test_cluster_fast_layer_cuda_parity_and_online_sync`).

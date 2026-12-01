@@ -262,6 +262,8 @@ class Runtime:
                         cluster_kv_cfg=cluster_kv_cfg,
                         dequantize_q8_f16=module._dequantize_kv_q8_f16 if is_q8 else None,
                         cluster_attend_f16=getattr(module, "_cluster_attend_f16", None),
+                        cluster_fast_pool_cls=getattr(module, "ClusterFastPool", None),
+                        cluster_fast_layer_cls=getattr(module, "ClusterFastLayer", None),
                         host_stream_prefill=self.host_stream_prefill,
                     )
                     self.forward.reset()

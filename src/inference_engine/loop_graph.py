@@ -870,8 +870,8 @@ class LoopGraph:
                 pre_g, lckv, scaling, rel_extent, post_g = seg
                 pre_g.replay()
                 lckv.append_local(c_k_buf, c_v_buf, seen)
-                c_aout_buf.copy_(
-                    lckv.attend(c_q_buf, c_logits_buf, c_sinks_buf, seen, scaling, rel_extent)
+                lckv.attend_into(
+                    c_q_buf, c_logits_buf, c_sinks_buf, c_aout_buf, seen, scaling, rel_extent
                 )
                 post_g.replay()
             else:

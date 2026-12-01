@@ -61,6 +61,8 @@ class DecodeKV(HalfKV):
         cluster_kv_cfg=None,
         dequantize_q8_f16=None,
         cluster_attend_f16=None,
+        cluster_fast_pool_cls=None,
+        cluster_fast_layer_cls=None,
         host_stream_prefill=False,
     ):
         super().__init__(
@@ -80,6 +82,8 @@ class DecodeKV(HalfKV):
                 quantize_q8=quantize_q8,
                 dequantize_q8_f16=dequantize_q8_f16,
                 cluster_attend_f16=cluster_attend_f16,
+                fast_pool_cls=cluster_fast_pool_cls,
+                fast_layer_cls=cluster_fast_layer_cls,
             )
         self.host_prefill = None
         if host_stream_prefill and self.is_q8:
