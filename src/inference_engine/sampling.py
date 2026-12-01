@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from dataclasses import dataclass
 
@@ -109,11 +110,22 @@ def target_probs(
             probs = torch.zeros_like(probs)
             probs.scatter_(0, sorted_idx, sorted_p)
     total = probs.sum()
-    if float(total.item()) <= 0.0 or not torch.isfinite(total):
-        probs = torch.softmax(work, dim=-1)
+    t_val = float(total.item())
+    if not math.isfinite(t_val) or t_val <= 1e-12:
+        clean = torch.nan_to_num(work, nan=0.0, posinf=0.0, neginf=-1e9)
+        probs = torch.softmax(clean, dim=-1)
     else:
-        probs = probs / total
+        probs = (probs / total).clamp_min(0.0)
     return probs
+
+
+def safe_multinomial(probs: torch.Tensor, generator: torch.Generator | None = None) -> int:
+    """Sample 1 token safely without ever triggering a CUDA device-side assert on NaN/0 probs."""
+    p = torch.nan_to_num(probs.float(), nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+    s = float(p.sum().item())
+    if not math.isfinite(s) or s <= 1e-12:
+        return int(torch.nan_to_num(probs, nan=-1e9).argmax(-1).item())
+    return int(torch.multinomial(p / s, 1, generator=generator).item())
 
 
 def sample_from_logits(
@@ -124,9 +136,9 @@ def sample_from_logits(
 ) -> int:
     work = apply_penalties(logits.float(), params, token_counts)
     if params.temperature <= 0.0:
-        return int(work.argmax(-1).item())
+        return int(torch.nan_to_num(work, nan=-1e9).argmax(-1).item())
     probs = target_probs(logits, params, token_counts)
-    return int(torch.multinomial(probs, 1, generator=generator).item())
+    return safe_multinomial(probs, generator=generator)
 
 
 class StopStringMatcher:

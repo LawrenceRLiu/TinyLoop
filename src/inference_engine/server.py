@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -73,21 +74,47 @@ def _openai_error(status: int, message: str, err_type: str = "invalid_request_er
     )
 
 
-def create_app(runtime, cfg: ServerConfig, startup_info: dict[str, Any] | None = None) -> FastAPI:
-    """Create the OpenAI-compatible FastAPI app bound to a BS=1 `runtime`."""
-    gpu_lock = asyncio.Lock()
+def _opt_float(body: dict[str, Any], key: str, default: float) -> float:
+    val = body.get(key)
+    return default if val is None else float(val)
+
+
+def _opt_int(body: dict[str, Any], key: str, default: int) -> int:
+    val = body.get(key)
+    return default if val is None else int(val)
+
+
+def create_app(
+    runtime,
+    cfg: ServerConfig,
+    startup_info: dict[str, Any] | None = None,
+    *,
+    gpu_executor: ThreadPoolExecutor | None = None,
+) -> FastAPI:
+    """Create the OpenAI-compatible FastAPI app bound to a BS=1 `runtime`.
+
+    ALL CUDA/runtime operations execute on a single dedicated OS thread (`gpu_executor`)
+    so PyTorch/ggml CUDA streams and CUDA graphs retain strict single-thread affinity
+    and overlapping GPU execution is physically impossible even on mid-stream cancellation.
+    """
+    owns_executor = gpu_executor is None
+    executor = gpu_executor or ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="inkling-gpu"
+    )
     created_ts = int(time.time())
     info = dict(startup_info or {})
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
-        # Flush active session to disk LRU cleanly on graceful shutdown
+        # Flush active session to disk LRU cleanly on the GPU thread on graceful shutdown
         if hasattr(runtime, "flush_session_to_disk"):
             try:
-                runtime.flush_session_to_disk()
-            except (OSError, RuntimeError) as exc:
+                executor.submit(runtime.flush_session_to_disk).result(timeout=30)
+            except (OSError, RuntimeError, TimeoutError) as exc:
                 print(f"[inkling-serve] warning: failed to flush session on shutdown: {exc}", file=sys.stderr)
+        if owns_executor:
+            executor.shutdown(wait=True)
 
     app = FastAPI(title="Inkling-2-Mini Local Inference Server", lifespan=lifespan)
     app.add_middleware(
@@ -159,13 +186,14 @@ def create_app(runtime, cfg: ServerConfig, startup_info: dict[str, Any] | None =
         stream_options = body.get("stream_options") or {}
         include_usage = bool(stream_options.get("include_usage", False))
         req_model = body.get("model") or cfg.model_id
-        effort = body.get("reasoning_effort", cfg.reasoning_effort)
-        temperature = float(body.get("temperature", 1.0))
-        top_p = float(body.get("top_p", 1.0))
-        top_k = int(body.get("top_k", 0))
-        min_p = float(body.get("min_p", 0.0))
-        presence_penalty = float(body.get("presence_penalty", 0.0))
-        frequency_penalty = float(body.get("frequency_penalty", 0.0))
+        raw_effort = body.get("reasoning_effort")
+        effort = cfg.reasoning_effort if raw_effort is None else raw_effort
+        temperature = _opt_float(body, "temperature", 1.0)
+        top_p = _opt_float(body, "top_p", 1.0)
+        top_k = _opt_int(body, "top_k", 0)
+        min_p = _opt_float(body, "min_p", 0.0)
+        presence_penalty = _opt_float(body, "presence_penalty", 0.0)
+        frequency_penalty = _opt_float(body, "frequency_penalty", 0.0)
         seed = body.get("seed")
         stop = body.get("stop")
 
@@ -213,46 +241,51 @@ def create_app(runtime, cfg: ServerConfig, startup_info: dict[str, Any] | None =
 
         if not stream:
             cancel_event = threading.Event()
-            async with gpu_lock:
-                def _run_sync():
-                    content_parts: list[str] = []
-                    reasoning_parts: list[str] = []
-                    tool_calls: list[dict[str, Any]] = []
-                    finish_reason = "stop"
-                    usage = {"prompt_tokens": n_prompt, "completion_tokens": 0}
-                    timings: dict[str, Any] = {}
-                    for ev in runtime.stream_tokens(
-                        prompt_tokens,
-                        max_tokens,
-                        temperature=temperature,
-                        top_p=top_p,
-                        top_k=top_k,
-                        min_p=min_p,
-                        presence_penalty=presence_penalty,
-                        frequency_penalty=frequency_penalty,
-                        seed=seed,
-                        stop=stop,
-                        cancel_event=cancel_event,
-                    ):
-                        ch = ev["choices"][0]
-                        delta = ch.get("delta", {})
-                        if "content" in delta:
-                            content_parts.append(delta["content"])
-                        if "reasoning_content" in delta:
-                            reasoning_parts.append(delta["reasoning_content"])
-                        if "tool_calls" in delta:
-                            tool_calls.extend(delta["tool_calls"])
-                        if "finish_reason" in ch:
-                            finish_reason = ch["finish_reason"]
-                        if "usage" in ev:
-                            usage = ev["usage"]
-                        if "timings" in ev:
-                            timings = ev["timings"]
-                    return content_parts, reasoning_parts, tool_calls, finish_reason, usage, timings
+            loop = asyncio.get_running_loop()
 
+            def _run_sync():
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                tool_calls: list[dict[str, Any]] = []
+                finish_reason = "stop"
+                usage = {"prompt_tokens": n_prompt, "completion_tokens": 0}
+                timings: dict[str, Any] = {}
+                for ev in runtime.stream_tokens(
+                    prompt_tokens,
+                    max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    min_p=min_p,
+                    presence_penalty=presence_penalty,
+                    frequency_penalty=frequency_penalty,
+                    seed=seed,
+                    stop=stop,
+                    cancel_event=cancel_event,
+                ):
+                    ch = ev["choices"][0]
+                    delta = ch.get("delta", {})
+                    if "content" in delta:
+                        content_parts.append(delta["content"])
+                    if "reasoning_content" in delta:
+                        reasoning_parts.append(delta["reasoning_content"])
+                    if "tool_calls" in delta:
+                        tool_calls.extend(delta["tool_calls"])
+                    if "finish_reason" in ch:
+                        finish_reason = ch["finish_reason"]
+                    if "usage" in ev:
+                        usage = ev["usage"]
+                    if "timings" in ev:
+                        timings = ev["timings"]
+                return content_parts, reasoning_parts, tool_calls, finish_reason, usage, timings
+
+            try:
                 content_parts, reasoning_parts, tool_calls, finish_reason, usage, timings = (
-                    await asyncio.to_thread(_run_sync)
+                    await loop.run_in_executor(executor, _run_sync)
                 )
+            except asyncio.CancelledError:
+                cancel_event.set()
+                raise
 
             reasoning_text = "".join(reasoning_parts)
             content_text = "".join(content_parts)
@@ -292,118 +325,124 @@ def create_app(runtime, cfg: ServerConfig, startup_info: dict[str, Any] | None =
                 }
             )
 
-        # Streaming SSE path with BS=1 lock & instant client-disconnect cancellation
+        # Streaming SSE path serialized on the single dedicated GPU worker thread
         async def _sse_generator():
             cancel_event = threading.Event()
             loop = asyncio.get_running_loop()
             queue: asyncio.Queue[dict[str, Any] | None | Exception] = asyncio.Queue()
 
-            async with gpu_lock:
-                def _producer():
-                    try:
-                        for ev in runtime.stream_tokens(
-                            prompt_tokens,
-                            max_tokens,
-                            temperature=temperature,
-                            top_p=top_p,
-                            top_k=top_k,
-                            min_p=min_p,
-                            presence_penalty=presence_penalty,
-                            frequency_penalty=frequency_penalty,
-                            seed=seed,
-                            stop=stop,
-                            cancel_event=cancel_event,
-                        ):
-                            loop.call_soon_threadsafe(queue.put_nowait, ev)
-                            if cancel_event.is_set():
-                                break
-                    except Exception as exc:  # noqa: BLE001
-                        loop.call_soon_threadsafe(queue.put_nowait, exc)
-                    finally:
-                        loop.call_soon_threadsafe(queue.put_nowait, None)
-
-                worker = threading.Thread(target=_producer, daemon=True)
-                worker.start()
-
-                def _chunk(delta: dict[str, Any], finish_reason: str | None = None, usage: dict | None = None) -> str:
-                    payload: dict[str, Any] = {
-                        "id": comp_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": req_model,
-                        "choices": (
-                            [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
-                            if usage is None
-                            else []
-                        ),
-                    }
-                    if usage is not None:
-                        payload["usage"] = usage
-                    return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
-
-                in_think = False
+            def _enqueue(val):
                 try:
-                    yield _chunk({"role": "assistant", "content": ""})
-                    while True:
-                        if await request.is_disconnected():
-                            cancel_event.set()
-                            break
-                        try:
-                            item = await asyncio.wait_for(queue.get(), timeout=0.1)
-                        except TimeoutError:
-                            continue
-                        if item is None:
-                            break
-                        if isinstance(item, Exception):
-                            err_chunk = {"error": {"message": str(item), "type": "server_error"}}
-                            yield f"data: {json.dumps(err_chunk)}\n\n"
-                            break
+                    loop.call_soon_threadsafe(queue.put_nowait, val)
+                except RuntimeError:
+                    pass
 
-                        ch = item["choices"][0]
-                        delta = ch.get("delta", {})
-                        finish_reason = ch.get("finish_reason")
+            def _producer():
+                if cancel_event.is_set():
+                    _enqueue(None)
+                    return
+                try:
+                    for ev in runtime.stream_tokens(
+                        prompt_tokens,
+                        max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        top_k=top_k,
+                        min_p=min_p,
+                        presence_penalty=presence_penalty,
+                        frequency_penalty=frequency_penalty,
+                        seed=seed,
+                        stop=stop,
+                        cancel_event=cancel_event,
+                    ):
+                        _enqueue(ev)
+                        if cancel_event.is_set():
+                            break
+                except Exception as exc:  # noqa: BLE001
+                    _enqueue(exc)
+                finally:
+                    _enqueue(None)
 
-                        if think_tags:
-                            if "reasoning_content" in delta:
-                                piece = delta["reasoning_content"]
-                                if not in_think:
-                                    piece = "<think>" + piece
-                                    in_think = True
-                                yield _chunk({"content": piece})
-                            elif "content" in delta:
-                                piece = delta["content"]
-                                if in_think:
-                                    piece = "</think>\n" + piece
-                                    in_think = False
-                                yield _chunk({"content": piece})
-                            elif "tool_calls" in delta:
-                                if in_think:
-                                    yield _chunk({"content": "</think>\n"})
-                                    in_think = False
-                                yield _chunk({"tool_calls": delta["tool_calls"]})
-                        else:
-                            if delta:
-                                yield _chunk(delta)
+            executor.submit(_producer)
 
-                        if finish_reason is not None:
-                            if think_tags and in_think:
+            def _chunk(delta: dict[str, Any], finish_reason: str | None = None, usage: dict | None = None) -> str:
+                payload: dict[str, Any] = {
+                    "id": comp_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": req_model,
+                    "choices": (
+                        [{"index": 0, "delta": delta, "finish_reason": finish_reason}]
+                        if usage is None
+                        else []
+                    ),
+                }
+                if usage is not None:
+                    payload["usage"] = usage
+                return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
+
+            in_think = False
+            try:
+                yield _chunk({"role": "assistant", "content": ""})
+                while True:
+                    if await request.is_disconnected():
+                        cancel_event.set()
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=0.1)
+                    except TimeoutError:
+                        continue
+                    if item is None:
+                        break
+                    if isinstance(item, Exception):
+                        err_chunk = {"error": {"message": str(item), "type": "server_error"}}
+                        yield f"data: {json.dumps(err_chunk)}\n\n"
+                        break
+
+                    ch = item["choices"][0]
+                    delta = ch.get("delta", {})
+                    finish_reason = ch.get("finish_reason")
+
+                    if think_tags:
+                        if "reasoning_content" in delta:
+                            piece = delta["reasoning_content"]
+                            if not in_think:
+                                piece = "<think>" + piece
+                                in_think = True
+                            yield _chunk({"content": piece})
+                        elif "content" in delta:
+                            piece = delta["content"]
+                            if in_think:
+                                piece = "</think>\n" + piece
+                                in_think = False
+                            yield _chunk({"content": piece})
+                        elif "tool_calls" in delta:
+                            if in_think:
                                 yield _chunk({"content": "</think>\n"})
                                 in_think = False
-                            if finish_reason != "cancelled":
-                                yield _chunk({}, finish_reason=finish_reason)
-                                if include_usage and "usage" in item:
-                                    yield _chunk(
-                                        {},
-                                        usage=_usage_payload(item["usage"], item.get("timings") or {}),
-                                    )
-                    if not cancel_event.is_set():
-                        yield "data: [DONE]\n\n"
-                except asyncio.CancelledError:
-                    cancel_event.set()
-                    raise
-                finally:
-                    cancel_event.set()
-                    await asyncio.to_thread(worker.join)
+                            yield _chunk({"tool_calls": delta["tool_calls"]})
+                    else:
+                        if delta:
+                            yield _chunk(delta)
+
+                    if finish_reason is not None:
+                        if think_tags and in_think:
+                            yield _chunk({"content": "</think>\n"})
+                            in_think = False
+                        if finish_reason != "cancelled":
+                            yield _chunk({}, finish_reason=finish_reason)
+                            if include_usage and "usage" in item:
+                                yield _chunk(
+                                    {},
+                                    usage=_usage_payload(item["usage"], item.get("timings") or {}),
+                                )
+                if not cancel_event.is_set():
+                    yield "data: [DONE]\n\n"
+            except asyncio.CancelledError:
+                cancel_event.set()
+                raise
+            finally:
+                cancel_event.set()
 
         return StreamingResponse(
             _sse_generator(),
@@ -623,33 +662,40 @@ def main(argv: list[str] | None = None) -> None:
             mid_decode_threshold=cfg.cluster_mid_decode_threshold,
         )
 
+    # Run Runtime init, CUDA graph warmup, AND all inference on ONE dedicated OS thread
+    gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inkling-gpu")
+
+    def _init_runtime():
+        return Runtime(
+            execution=cfg.execution,
+            attention=cfg.attention,
+            short_conv=cfg.short_conv,
+            rms_norm=cfg.rms_norm,
+            graph_scope=cfg.graph_scope,
+            decode_path=cfg.decode_path,
+            spec_draft=cfg.spec_draft,
+            spec_conf=cfg.spec_conf,
+            expert_cache_mib=cfg.expert_cache_mib,
+            prefetch_k=cfg.prefetch_k,
+            prefix_cache_mib=cfg.prefix_cache_mib,
+            kv_cache_type=cfg.kv_cache_type,
+            max_ctx=cfg.ctx_len,
+            cluster_kv_cfg=cluster_kv_cfg,
+            disk_cache_enabled=cfg.disk_cache,
+            disk_cache_dir=cfg.disk_cache_dir,
+            disk_cache_gb=cfg.disk_cache_gb,
+        )
+
     print("[inkling-serve] Loading Inkling-2-Mini runtime...")
-    runtime = Runtime(
-        execution=cfg.execution,
-        attention=cfg.attention,
-        short_conv=cfg.short_conv,
-        rms_norm=cfg.rms_norm,
-        graph_scope=cfg.graph_scope,
-        decode_path=cfg.decode_path,
-        spec_draft=cfg.spec_draft,
-        spec_conf=cfg.spec_conf,
-        expert_cache_mib=cfg.expert_cache_mib,
-        prefetch_k=cfg.prefetch_k,
-        prefix_cache_mib=cfg.prefix_cache_mib,
-        kv_cache_type=cfg.kv_cache_type,
-        max_ctx=cfg.ctx_len,
-        cluster_kv_cfg=cluster_kv_cfg,
-        disk_cache_enabled=cfg.disk_cache,
-        disk_cache_dir=cfg.disk_cache_dir,
-        disk_cache_gb=cfg.disk_cache_gb,
-    )
+    runtime = gpu_executor.submit(_init_runtime).result()
 
     startup_info: dict[str, Any] = {}
     if not cfg.skip_warmup:
         print("[inkling-serve] Warming CUDA graphs & reserving GPU KV headroom...")
         try:
-            startup_info = warmup_and_hold_gpu_pools(runtime, est)
+            startup_info = gpu_executor.submit(warmup_and_hold_gpu_pools, runtime, est).result()
         except MemoryError as exc:
+            gpu_executor.shutdown(wait=True)
             print(f"\nERROR: {exc}", file=sys.stderr)
             sys.exit(1)
         print(
@@ -659,9 +705,12 @@ def main(argv: list[str] | None = None) -> None:
     else:
         print("[inkling-serve] Ready (warmup skipped)!")
 
-    app = create_app(runtime, cfg, startup_info=startup_info)
+    app = create_app(runtime, cfg, startup_info=startup_info, gpu_executor=gpu_executor)
     print(f"[inkling-serve] Serving OpenAI API on http://{cfg.host}:{cfg.port}/v1 (model={cfg.model_id})")
-    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+    try:
+        uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+    finally:
+        gpu_executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":

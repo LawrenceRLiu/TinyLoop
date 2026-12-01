@@ -56,17 +56,26 @@ Install OpenWebUI in its own isolated `uv` Python 3.11 tool environment (so its 
 uv tool install --python 3.11 open-webui
 ```
 
-Launch OpenWebUI with `CUDA_VISIBLE_DEVICES=""` (so OpenWebUI's embedding/helper models use **0 MiB** of RTX 3080 VRAM) and pre-wired to `inkling-serve`:
+Launch OpenWebUI with `CUDA_VISIBLE_DEVICES=""` (so OpenWebUI's embedding/helper models use **0 MiB** of RTX 3080 VRAM), pre-wired to `inkling-serve`, and with all background helper LLM calls disabled (so your active chat stays in VRAM for `0 ms` multi-turn continuation and titles simply use the first user message):
 
 ```sh
 CUDA_VISIBLE_DEVICES="" \
 OPENAI_API_BASE_URL=http://127.0.0.1:8000/v1 \
 OPENAI_API_KEY=local \
 ENABLE_OLLAMA_API=false \
+ENABLE_PERSISTENT_CONFIG=false \
+ENABLE_TITLE_GENERATION=false \
+ENABLE_TAGS_GENERATION=false \
+ENABLE_FOLLOW_UP_GENERATION=false \
+ENABLE_SEARCH_QUERY_GENERATION=false \
+ENABLE_RETRIEVAL_QUERY_GENERATION=false \
+ENABLE_AUTOCOMPLETE_GENERATION=false \
 open-webui serve --port 3000
 ```
 
-Then open `http://localhost:3000` and select `inkling-2-mini`. Thinking tokens stream natively in `delta.reasoning_content`, and OpenWebUI's background title/tag requests queue cleanly behind active chats via the BS=1 FIFO lock.
+Then open `http://localhost:3000` and select `inkling-2-mini`. Thinking tokens stream natively in `delta.reasoning_content`.
+
+*(You can also toggle these off permanently in the UI under **Admin Panel → Settings → Interface** → Title / Follow-Up / Tags / Search / Retrieval Generation.)*
 
 *(If you run OpenWebUI in Docker or manually configure it instead: go to **Admin Panel → Settings → Connections → OpenAI API**, set URL to `http://<host-ip>:8000/v1` and API Key to any non-empty string unless `--api-key` is set.)*
 

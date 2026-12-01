@@ -566,7 +566,14 @@ class DSparkDrafter:
                 probs = F.softmax(scaled, dim=-1)
                 if i == gate_slot and cum_q * probs.max().item() < conf_threshold:
                     break
-                tok = int(torch.multinomial(probs, 1).item())
+                p_clean = torch.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+                p_sum = float(p_clean.sum().item())
+                if math.isfinite(p_sum) and p_sum > 1e-12:
+                    tok = int(torch.multinomial(p_clean / p_sum, 1).item())
+                else:
+                    tok = int(torch.nan_to_num(logits_out, nan=-1e9).argmax().item())
+                    probs = torch.zeros_like(probs)
+                    probs[tok] = 1.0
                 if gate_slot >= 0 and i < gate_slot:
                     cum_q *= probs[tok].item()
                 draft_tokens.append(tok)

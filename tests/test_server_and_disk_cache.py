@@ -20,6 +20,7 @@ from inference_engine.sampling import (
     SamplingParams,
     StopStringMatcher,
     parse_inkling_tool_call,
+    safe_multinomial,
     target_probs,
 )
 from inference_engine.server import ServerConfig, create_app
@@ -61,6 +62,10 @@ def test_sampling_filters_stop_matcher_and_tool_parser():
     assert tc["type"] == "function"
     assert tc["function"]["name"] == "read_file"
     assert json.loads(tc["function"]["arguments"]) == {"path": "README.md"}
+
+    # safe_multinomial never crashes on NaN / all-zero distributions
+    assert 0 <= safe_multinomial(torch.tensor([float("nan"), 0.0, 0.0])) < 3
+    assert 0 <= safe_multinomial(torch.tensor([0.0, 0.0, 0.0])) < 3
 
 
 def test_startup_resource_fail_fast_checks(tmp_path):
@@ -288,6 +293,83 @@ def test_openai_server_endpoints_streaming_tools_and_auth():
     )
     assert ovf.status_code == 400
     assert ovf.json()["error"]["code"] == "context_length_exceeded"
+
+    # Explicit null optional fields (sent by OpenWebUI) are handled cleanly
+    nulls = client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={
+            "model": "inkling-2-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": None,
+            "top_p": None,
+            "top_k": None,
+            "min_p": None,
+            "reasoning_effort": None,
+            "stream": False,
+        },
+    )
+    assert nulls.status_code == 200
+
+
+def test_openai_server_single_gpu_thread_serialization():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    seen_threads: set[int] = set()
+    active_count = 0
+    max_concurrent = 0
+    lock = threading.Lock()
+
+    class ThreadCheckingRuntime:
+        max_ctx = 4096
+        disk_cache = None
+
+        def prompt_messages(self, messages, effort="medium", *, tools=None):
+            return [1, 2, 3]
+
+        def stream_tokens(self, tokens, max_tokens, *, cancel_event=None, **kwargs):
+            nonlocal active_count, max_concurrent
+            with lock:
+                seen_threads.add(threading.get_ident())
+                active_count += 1
+                max_concurrent = max(max_concurrent, active_count)
+            try:
+                for _ in range(5):
+                    time.sleep(0.01)
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    yield {"choices": [{"delta": {"content": "x"}}]}
+                yield {
+                    "choices": [{"delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+                    "timings": {},
+                }
+            finally:
+                with lock:
+                    active_count -= 1
+
+    gpu_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-gpu")
+    expected_tid = gpu_exec.submit(threading.get_ident).result()
+    try:
+        app = create_app(ThreadCheckingRuntime(), ServerConfig(ctx_len=4096), gpu_executor=gpu_exec)
+        client = TestClient(app)
+        # Fire concurrent streaming + non-streaming requests
+        with ThreadPoolExecutor(max_workers=4) as callers:
+            futs = [
+                callers.submit(
+                    client.post,
+                    "/v1/chat/completions",
+                    json={"messages": [{"role": "user", "content": "hi"}], "stream": i % 2 == 0},
+                )
+                for i in range(6)
+            ]
+            for f in futs:
+                assert f.result().status_code == 200
+        assert max_concurrent == 1
+        assert seen_threads == {expected_tid}
+    finally:
+        gpu_exec.shutdown(wait=True)
 
 
 def test_disk_radix_cache_gpu_session_offload_and_tool_calling(pytestconfig, tmp_path):

@@ -3,6 +3,7 @@
 import codecs
 import ctypes
 import json
+import math
 from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
 from time import perf_counter
@@ -14,6 +15,7 @@ from .sampling import (
     SamplingParams,
     StopStringMatcher,
     parse_inkling_tool_call,
+    safe_multinomial,
     sample_from_logits,
     target_probs,
 )
@@ -926,25 +928,22 @@ class Runtime:
                                     running_counts[d] = running_counts.get(d, 0) + 1
                             else:
                                 residual = (p - q).clamp_min(0.0)
-                                s = residual.sum().item()
-                                dist = residual / s if s > 0.0 else p
-                                bonus = int(torch.multinomial(dist, 1, generator=gen).item())
+                                s = float(residual.sum().item())
+                                dist = (residual / s) if (math.isfinite(s) and s > 1e-12) else p
+                                bonus = safe_multinomial(dist, generator=gen)
                                 break
                     if bonus is None:
                         last_logits = verify_logits[cur_draft]
                         if sampling.temperature <= 0.0:
                             bonus = sample_from_logits(last_logits, sampling, running_counts, gen)
                         elif sampling.is_plain_temperature:
-                            bonus = int(
-                                torch.multinomial(
-                                    (last_logits / sampling.temperature).softmax(-1),
-                                    1,
-                                    generator=gen,
-                                ).item()
+                            bonus = safe_multinomial(
+                                (last_logits / sampling.temperature).softmax(-1),
+                                generator=gen,
                             )
                         else:
                             p_last = target_probs(last_logits, sampling, running_counts)
-                            bonus = int(torch.multinomial(p_last, 1, generator=gen).item())
+                            bonus = safe_multinomial(p_last, generator=gen)
 
                     n_keep = accepted + 1
                     self.forward.rollback_to(pos0 + n_keep, n_keep - 1, block_len)
