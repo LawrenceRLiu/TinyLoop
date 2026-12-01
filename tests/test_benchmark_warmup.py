@@ -14,8 +14,13 @@ def test_single_turn_benchmark_defaults_to_the_custom_graph_preset(monkeypatch):
     assert args.engine == "inkling"
     assert args.graph_scope == "all-loops-attention"
     assert args.spec_draft == 3
+    assert args.expert_cache_mib == 6000
+    assert args.kv_cache_type == "q8_0"
+    assert args.cluster_kv is True
     assert "graph scope all-loops-attention" in args.server_config
     assert "DSpark spec_draft 3" in args.server_config
+    assert "dynamic expert cache 6000 MiB" in args.server_config
+    assert "ClusterKV" in args.server_config
 
     monkeypatch.setattr(
         sys, "argv", ["benchmark_single_turn.py", "--spec-draft", "0"]

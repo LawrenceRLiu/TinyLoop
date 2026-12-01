@@ -603,6 +603,9 @@ class Runtime:
             while count < max_tokens:
                 if pos0 + 1 + max_draft > self.max_ctx:
                     break
+                cache = getattr(self.forward, "cache", None)
+                if cache is not None and hasattr(cache, "maybe_activate_cluster_kv"):
+                    cache.maybe_activate_cluster_kv(pos0)
                 before = perf_counter()
                 draft_tokens, draft_probs = self.drafter.draft(
                     anchor,
@@ -762,6 +765,9 @@ class Runtime:
                 if piece:
                     yield {"choices": [{"delta": {channel: piece}}]}
             if count < max_tokens:
+                cache = getattr(self.forward, "cache", None)
+                if cache is not None and hasattr(cache, "maybe_activate_cluster_kv"):
+                    cache.maybe_activate_cluster_kv(len(tokens) + count - 1)
                 before = perf_counter()
                 self.forward.decode([token])
                 self._live_tokens.append(token)

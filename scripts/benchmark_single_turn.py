@@ -187,6 +187,11 @@ class LocalEngine(ChatEngine):
         from inference_engine.runtime import Runtime
 
         super().__init__(args)
+        cluster_kv_cfg = None
+        if args.cluster_kv and args.engine == "inkling":
+            from inference_engine.cluster_kv import ClusterKVConfig
+
+            cluster_kv_cfg = ClusterKVConfig(top_k_tokens=args.cluster_top_k)
         self.runtime = Runtime(
             backend="transformers" if args.engine == "inkling" else "ggml",
             execution=args.execution,
@@ -201,6 +206,7 @@ class LocalEngine(ChatEngine):
             prefetch_k=args.prefetch_k,
             prefix_cache_mib=args.prefix_cache_mib,
             kv_cache_type=args.kv_cache_type,
+            cluster_kv_cfg=cluster_kv_cfg,
         )
 
     def events(self, payload):
@@ -483,8 +489,8 @@ def parse_args():
     parser.add_argument(
         "--expert-cache-mib",
         type=int,
-        default=0,
-        help="Dynamic 2-slab GPU expert cache budget in MiB across all 24 layers (0 uses static 12-loop placement)",
+        default=6000,
+        help="Dynamic 2-slab GPU expert cache budget in MiB across all 24 layers (standardized default: 6000; 0 uses static 12-loop placement)",
     )
     parser.add_argument(
         "--prefetch-k",
@@ -501,8 +507,20 @@ def parse_args():
     parser.add_argument(
         "--kv-cache-type",
         choices=KV_CACHE_TYPES,
-        default="f16",
-        help="KV cache precision/quantization type for the custom engine (default: f16)",
+        default="q8_0",
+        help="KV cache precision/quantization type for the custom engine (standardized default: q8_0)",
+    )
+    parser.add_argument(
+        "--cluster-kv",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable ClusterKV + 256K host-streamed prefill (standardized default: enabled on optimized inkling path)",
+    )
+    parser.add_argument(
+        "--cluster-top-k",
+        type=int,
+        default=1024,
+        help="Target active far tokens per head in ClusterKV (default: 1024)",
     )
     args = parser.parse_args()
     if args.warmup_requests < 0 or args.warmup_tokens < 1 or args.steady_after < 0:
@@ -536,6 +554,12 @@ def parse_args():
             )
         if not 0 <= args.spec_draft <= 7:
             parser.error("--spec-draft must be between 0 and 7")
+        if args.cluster_kv is None:
+            args.cluster_kv = (
+                explicit_execution is None
+                and explicit_attention in (None, "flash")
+                and args.kv_cache_type == "q8_0"
+            )
     else:
         for key in custom_options:
             if getattr(args, key) is not None:
@@ -543,6 +567,7 @@ def parse_args():
         if args.spec_draft is not None:
             parser.error("--spec-draft applies to the inkling engine")
         args.spec_draft = 0
+        args.cluster_kv = False
         if args.execution not in (None, "eager"):
             parser.error("--execution applies to the inkling engine")
         args.execution = "eager"
@@ -600,6 +625,10 @@ def parse_args():
                 args.server_config += f", spec_conf {args.spec_conf:g}"
             if args.expert_cache_mib:
                 args.server_config += f", dynamic expert cache {args.expert_cache_mib} MiB"
+            if args.cluster_kv:
+                args.server_config += (
+                    f", ClusterKV (k={args.cluster_top_k}, cold=True, fused CUDA, 256K host-stream)"
+                )
             if args.prefetch_k:
                 args.server_config += f", predictor prefetch_k {args.prefetch_k}"
             if args.prefix_cache_mib:

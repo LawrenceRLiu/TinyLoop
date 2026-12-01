@@ -34,6 +34,7 @@ class ClusterKVConfig:
     novelty_cos_threshold: float = 0.35
     spec_ring_pad: int = 16
     evict_batch: int = 64  # Defer eviction into batches of 64 tokens to eliminate per-token syncs!
+    mid_decode_threshold: int = 4096  # Activate ClusterKV mid-decode if short prompt grows past this!
 
 
 class LayerClusterKV:
@@ -1422,6 +1423,48 @@ class ClusterKVManager:
         if host_pf is not None:
             host_pf.reset()
         self.active = bool(self.layers)
+
+    def build_from_slots(self, cache, seen: int) -> bool:
+        """Promote dense full-attention DecodeKV slots into ClusterKV mid-decode (O(1) VRAM to 256K)."""
+        if self.active or seen <= self.cfg.local_window:
+            return False
+        self.layers.clear()
+        full_indices = [
+            idx
+            for idx in list(cache.slots.keys())
+            if not cache.layers[idx].is_sliding
+        ]
+        if not full_indices:
+            return False
+        for idx in full_indices:
+            slot = cache.slots.pop(idx)
+            layer = cache.layers[idx]
+            k_slice = slot.keys[:, :, :seen, :].contiguous()
+            v_slice = slot.values[:, :, :seen, :].contiguous()
+            kv_heads = k_slice.shape[1]
+            head_dim = (
+                (k_slice.shape[-1] // 34) * 32
+                if k_slice.dtype == torch.uint8
+                else k_slice.shape[-1]
+            )
+            lckv = LayerClusterKV(
+                idx,
+                kv_heads,
+                head_dim,
+                self.cfg,
+                k_slice.device,
+                quantize_q8=self.quantize_q8,
+                dequantize_q8_f16=self.dequantize_q8_f16,
+                cluster_attend_f16=self.cluster_attend_f16,
+            )
+            lckv.build_from_prefill(k_slice, v_slice)
+            self.layers[idx] = lckv
+            layer.keys = None
+            layer.values = None
+            layer.get_seq_length = lambda _lckv=lckv: _lckv.seen
+            del slot, k_slice, v_slice
+        self.active = bool(self.layers)
+        return self.active
 
     def rollback_to(self, new_seen: int) -> None:
         for lckv in self.layers.values():

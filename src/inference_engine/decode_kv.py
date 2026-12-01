@@ -253,6 +253,26 @@ class DecodeKV(HalfKV):
             return self.host_prefill.layers[layer_idx].seen + query_length, 0
         return super().get_mask_sizes(query_length, layer_idx)
 
+    def maybe_activate_cluster_kv(self, seen: int) -> bool:
+        """Promote dense full-attention slots to ClusterKV mid-decode once seen crosses threshold."""
+        if (
+            self.cluster_kv is None
+            or self.cluster_kv.active
+            or self.cluster_kv.cfg.mid_decode_threshold <= 0
+            or seen < self.cluster_kv.cfg.mid_decode_threshold
+        ):
+            return False
+        if not self.cluster_kv.build_from_slots(self, seen):
+            return False
+        self.fused_plans.clear()
+        self.attention_plans.clear()
+        self.loop_plan = None
+        import gc
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        return True
+
     def rollback_to(self, new_seen, keep_index, block_tokens):
         for layer_idx in self.slots:
             self.advance_slot_to(layer_idx, new_seen)
