@@ -1,6 +1,20 @@
 # Inkling 2 Mini inference engine
 
-Local, batch-size-one inference on an RTX 3080. The first comparison is stock llama.cpp against the custom runtime on the same published checkpoint.
+Local, batch-size-one inference on an RTX 3080 (up to 256K context with Q8_0 KV, ClusterKV, dynamic 6 GiB expert caching, and ringed DSpark speculative decoding).
+
+## OpenAI-Compatible Server (OpenWebUI / OpenCode)
+
+Spin up the local OpenAI-compatible endpoint at the standardized 256K profile with a single command:
+
+```sh
+uv run --locked inkling-serve
+# (or: uv run --locked inference-engine serve)
+```
+
+- Exposes `http://0.0.0.0:8000/v1` (`GET /v1/models`, `POST /v1/chat/completions`, `GET /health`) with native tool calling, streaming `reasoning_content`, BS=1 request queueing, and mid-stream disconnect cancellation.
+- Performs fail-fast GPU VRAM / Host RAM / Disk checks for `--ctx-len` and warms up / reserves GPU pools at startup.
+- Offloads inactive sessions to a bounded 100 GiB on-disk LRU Radix Tree (`./prev_convos`, toggle with `--no-disk-cache`).
+- See [docs/SERVER.md](docs/SERVER.md) for all CLI arguments, defaults, OpenWebUI setup, and OpenCode configuration.
 
 ## Set up the baseline
 

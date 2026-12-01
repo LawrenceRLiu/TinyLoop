@@ -1,5 +1,12 @@
 def main():
     import argparse
+    import sys
+
+    if len(sys.argv) >= 2 and sys.argv[1] == "serve":
+        from .server import main as serve_main
+
+        serve_main(sys.argv[2:])
+        return
 
     from .runtime import (
         ATTENTION_MODES,

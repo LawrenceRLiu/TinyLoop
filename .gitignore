@@ -9,8 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
-# Downloaded benchmark inputs
+# Downloaded benchmark inputs & disk KV cache
 /baselines/llama.cpp/
 /baselines/models/
 /data/aime2026/
 /data/prefill/
+/prev_convos/

@@ -1022,12 +1022,16 @@ class LayerClusterKV:
 
     def append_local(self, k_new: torch.Tensor, v_new: torch.Tensor, pos0: int) -> None:
         """Write k_new/v_new into Local ring; batch-evict oldest tokens every evict_batch steps."""
-        overflow = (pos0 - self.local_start_abs) - self.cfg.local_window
-        if overflow >= self.cfg.evict_batch:
-            self._evict_local_batch(self.local_start_abs, overflow)
-            self.local_start_abs += overflow
-
         tokens = k_new.shape[2]
+        # Ensure we never wrap past local_start_abs when appending multi-token follow-up chunks.
+        need_room = (pos0 + tokens - self.local_start_abs) - self.local_cap
+        overflow = (pos0 - self.local_start_abs) - self.cfg.local_window
+        if need_room > 0 or overflow >= self.cfg.evict_batch:
+            evict_n = max(need_room, overflow)
+            if evict_n > 0:
+                self._evict_local_batch(self.local_start_abs, evict_n)
+                self.local_start_abs += evict_n
+
         kh = k_new[0].half()
         vh = v_new[0].half()
         start_idx = pos0 % self.local_cap
@@ -1152,6 +1156,11 @@ class LayerClusterKV:
                 slab_bytes = bmax * self.head_dim * 2 * 2
             self.stats["bytes_fetched"] += n_miss * slab_bytes
             self.stats["fetch_ms"] += (perf_counter() - t_f) * 1000.0
+            if self._fast_layer is not None:
+                # Non-fast attend (e.g. tokens > 8 multi-turn continuation) wrote vram_k/v directly;
+                # reset fast_layer slot map so subsequent T<=8 decode steps reload cleanly.
+                self._fast_layer.reset()
+                self._fast_layer.set_counts_2d(self.counts_cpu)
 
         slot_g = self._slot_gpu[: h * m]
         len_g = self._len_gpu[: h * m]
@@ -1490,6 +1499,98 @@ class LayerClusterKV:
         out = (wl * o_loc + wh * o_hot + wc * o_cold) / (wl + wh + wc + ws)
         return out.reshape(1, h_kv * gqa, tokens, self.head_dim).transpose(1, 2)
 
+    def export_compact_state(self) -> dict:
+        """Export exact compact CPU state (only active clusters & valid slab rows) for disk offload."""
+        h = self.kv_heads
+        c_max = max(self.c_active) if self.c_active else 0
+        loc_k, loc_v = self._gather_local(self.seen)
+        state = {
+            "layer_idx": self.layer_idx,
+            "kv_heads": h,
+            "head_dim": self.head_dim,
+            "host_is_q8": self.host_is_q8,
+            "seen": self.seen,
+            "local_start_abs": self.local_start_abs,
+            "c_active": list(self.c_active),
+            "local_k": loc_k.contiguous().cpu(),
+            "local_v": loc_v.contiguous().cpu(),
+        }
+        if c_max > 0:
+            counts_compact = [list(self.counts_cpu[head][: self.c_active[head]]) for head in range(h)]
+            total_rows = sum(sum(r) for r in counts_compact)
+            row_w = self.q8_row_bytes if self.host_is_q8 else self.head_dim
+            row_dtype = torch.uint8 if self.host_is_q8 else torch.float16
+            packed_k = torch.empty((total_rows, row_w), dtype=row_dtype)
+            packed_v = torch.empty((total_rows, row_w), dtype=row_dtype)
+            off = 0
+            for head in range(h):
+                for cid, cnt in enumerate(counts_compact[head]):
+                    if cnt > 0:
+                        packed_k[off : off + cnt].copy_(self.host_k[head, cid, :cnt])
+                        packed_v[off : off + cnt].copy_(self.host_v[head, cid, :cnt])
+                        off += cnt
+            state.update(
+                {
+                    "counts_cpu": counts_compact,
+                    "k_centroid": self.k_centroid[:, :c_max, :].contiguous().cpu(),
+                    "v_centroid": self.v_centroid[:, :c_max, :].contiguous().cpu(),
+                    "counts": self.counts[:, :c_max].contiguous().cpu(),
+                    "log_counts": self.log_counts[:, :c_max].contiguous().cpu(),
+                    "radii": self.radii[:, :c_max].contiguous().cpu(),
+                    "packed_host_k": packed_k,
+                    "packed_host_v": packed_v,
+                }
+            )
+        return state
+
+    def load_compact_state(self, state: dict) -> None:
+        """Restore exact LayerClusterKV state from export_compact_state()."""
+        h = self.kv_heads
+        self.seen = int(state["seen"])
+        self.local_start_abs = int(state["local_start_abs"])
+        loc_k = state["local_k"].to(self.device, non_blocking=True)
+        loc_v = state["local_v"].to(self.device, non_blocking=True)
+        length = loc_k.shape[1]
+        start_idx = self.local_start_abs % self.local_cap
+        if start_idx + length <= self.local_cap:
+            self.local_k[:, start_idx : start_idx + length, :].copy_(loc_k)
+            self.local_v[:, start_idx : start_idx + length, :].copy_(loc_v)
+        else:
+            first = self.local_cap - start_idx
+            self.local_k[:, start_idx:, :].copy_(loc_k[:, :first, :])
+            self.local_v[:, start_idx:, :].copy_(loc_v[:, :first, :])
+            self.local_k[:, : length - first, :].copy_(loc_k[:, first:, :])
+            self.local_v[:, : length - first, :].copy_(loc_v[:, first:, :])
+
+        c_active = [int(x) for x in state["c_active"]]
+        c_max = max(c_active) if c_active else 0
+        if c_max > 0:
+            c_cap = min(self.cfg.max_clusters, max(c_max + 256, 512, self.cfg.lru_slots))
+            c_cap = max(c_cap, c_max)
+            self._alloc_cluster_storage(c_cap)
+            self.c_active = c_active
+            self.k_centroid[:, :c_max, :].copy_(state["k_centroid"].to(self.device, non_blocking=True))
+            self.v_centroid[:, :c_max, :].copy_(state["v_centroid"].to(self.device, non_blocking=True))
+            self.counts[:, :c_max].copy_(state["counts"].to(self.device, non_blocking=True))
+            self.log_counts[:, :c_max].copy_(state["log_counts"].to(self.device, non_blocking=True))
+            self.radii[:, :c_max].copy_(state["radii"].to(self.device, non_blocking=True))
+            counts_compact = state["counts_cpu"]
+            packed_k = state["packed_host_k"]
+            packed_v = state["packed_host_v"]
+            off = 0
+            for head in range(h):
+                for cid, cnt in enumerate(counts_compact[head]):
+                    self.counts_cpu[head][cid] = int(cnt)
+                    if cnt > 0:
+                        self.host_k[head, cid, :cnt].copy_(packed_k[off : off + cnt])
+                        self.host_v[head, cid, :cnt].copy_(packed_v[off : off + cnt])
+                        off += cnt
+            if self._fast_layer is not None:
+                self._fast_layer.set_counts_2d(self.counts_cpu)
+        else:
+            self._alloc_cluster_storage(max(64, self.cfg.lru_slots))
+            self.c_active = [0] * h
+
 
 class ClusterKVManager:
     """Manages LayerClusterKV instances for all full-attention layers in DecodeKV."""
@@ -1653,6 +1754,36 @@ class ClusterKVManager:
             layer.values = None
             layer.get_seq_length = lambda _lckv=lckv: _lckv.seen
             del slot, k_slice, v_slice
+        self.active = bool(self.layers)
+        return self.active
+
+    def restore_from_states(self, cache, layer_states: list[dict], device: torch.device) -> bool:
+        """Restore ClusterKV layers directly from exported compact disk/RAM states."""
+        self.layers.clear()
+        self.active = False
+        for st in layer_states:
+            idx = int(st["layer_idx"])
+            kv_heads = int(st["kv_heads"])
+            head_dim = int(st["head_dim"])
+            lckv = LayerClusterKV(
+                idx,
+                kv_heads,
+                head_dim,
+                self.cfg,
+                device,
+                quantize_q8=self.quantize_q8,
+                dequantize_q8_f16=self.dequantize_q8_f16,
+                cluster_attend_f16=self.cluster_attend_f16,
+                fast_pool=self._get_fast_pool(kv_heads, head_dim),
+                fast_layer_cls=self.fast_layer_cls,
+            )
+            lckv.load_compact_state(st)
+            self.layers[idx] = lckv
+            layer = cache.layers[idx]
+            layer.is_initialized = True
+            layer.keys = None
+            layer.values = None
+            layer.get_seq_length = lambda _lckv=lckv: _lckv.seen
         self.active = bool(self.layers)
         return self.active
 

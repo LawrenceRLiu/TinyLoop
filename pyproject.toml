@@ -6,14 +6,17 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "accelerate>=1.16.0",
+    "fastapi>=0.165.0",
     "numpy>=2.5.5",
     "safetensors>=0.8.0",
     "torch>=2.15.0",
     "transformers>=5.24.1",
+    "uvicorn>=0.55.0",
 ]
 
 [project.scripts]
 inference-engine = "inference_engine:main"
+inkling-serve = "inference_engine.server:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

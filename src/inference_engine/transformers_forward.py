@@ -400,7 +400,10 @@ class TransformersForward:
             self.cache._prefill_mask_buf = None
         if hasattr(self.cache, "_far_kv_buf"):
             self.cache._far_kv_buf = None
-        if getattr(self.cache, "cluster_kv", None) is not None:
+        if (
+            getattr(self.cache, "cluster_kv", None) is not None
+            and not self.cache.cluster_kv.active
+        ):
             self.cache.cluster_kv.build_from_cache(self.cache)
         if hasattr(self.cache, "slots"):
             self.cache.enabled = True

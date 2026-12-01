@@ -385,8 +385,7 @@ class DecodeKV(HalfKV):
 
     def update(self, key_states, value_states, layer_idx, **kwargs):
         if (
-            self.enabled
-            and self.cluster_kv is not None
+            self.cluster_kv is not None
             and self.cluster_kv.active
             and layer_idx in self.cluster_kv.layers
         ):
