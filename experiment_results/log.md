@@ -1234,3 +1234,17 @@ Combined `Q8_0 + ClusterKV (k=1024, B=32, cold=True)` achieved **`0.0082` mean K
 - Mean throughput: 74.66 output tok/s
 - pass@1: 66.7% (30 problems)
 - pass@3: 76.7% (30 problems)
+
+## 20261201T043647Z-inkling-c2f11f8b
+
+- Status: completed
+- Source commit: `b675b5ddf69c570cba281ffe89f4048f23996959`
+- Engine: inkling · b675b5ddf69c570cba281ffe89f4048f23996959 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 30 requests per rep
+- Settings: 1 reps, 3 loop passes, reasoning medium, cap 32768 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, Q8_0 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 3, dynamic expert cache 6000 MiB, ClusterKV (k=1024, cold=True, fused CUDA, 256K host-stream)
+- Experiment notes: Standardized 256K deployment profile (6000 MiB, Q8_0 KV, ClusterKV k=1024 + mid-decode handoff@4096 + fused CUDA, DSpark sd=3): full 30-problem AIME 2026, 1 rep, 32K natural-stop cap
+- [Detailed stats](20261201T043647Z-inkling-c2f11f8b/stats.json)
+- Mean throughput: 58.08 output tok/s
+- pass@1: 96.7% (30 problems)
