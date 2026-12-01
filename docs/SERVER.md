@@ -50,11 +50,25 @@ Toggle off completely with `--no-disk-cache`.
 ## Connecting Clients
 
 ### OpenWebUI
-1. Go to **Admin Panel → Settings → Connections → OpenAI API**.
-2. Add a connection:
-   - **URL**: `http://<host-ip>:8000/v1` (or `http://host.docker.internal:8000/v1` if OpenWebUI runs in Docker)
-   - **API Key**: any non-empty string (e.g. `local`), unless you launched with `--api-key`
-3. Select model `inkling-2-mini`. Thinking tokens stream natively in `delta.reasoning_content`, and background title/tag requests queue cleanly behind active chats via the BS=1 FIFO lock.
+Install OpenWebUI in its own isolated `uv` Python 3.11 tool environment (so its dependencies never conflict with this repo's locked PyTorch/Transformers environment):
+
+```sh
+uv tool install --python 3.11 open-webui
+```
+
+Launch OpenWebUI with `CUDA_VISIBLE_DEVICES=""` (so OpenWebUI's embedding/helper models use **0 MiB** of RTX 3080 VRAM) and pre-wired to `inkling-serve`:
+
+```sh
+CUDA_VISIBLE_DEVICES="" \
+OPENAI_API_BASE_URL=http://127.0.0.1:8000/v1 \
+OPENAI_API_KEY=local \
+ENABLE_OLLAMA_API=false \
+open-webui serve --port 3000
+```
+
+Then open `http://localhost:3000` and select `inkling-2-mini`. Thinking tokens stream natively in `delta.reasoning_content`, and OpenWebUI's background title/tag requests queue cleanly behind active chats via the BS=1 FIFO lock.
+
+*(If you run OpenWebUI in Docker or manually configure it instead: go to **Admin Panel → Settings → Connections → OpenAI API**, set URL to `http://<host-ip>:8000/v1` and API Key to any non-empty string unless `--api-key` is set.)*
 
 ### OpenCode (`opencode.json`)
 Add a custom OpenAI-compatible provider to your `opencode.json`:
