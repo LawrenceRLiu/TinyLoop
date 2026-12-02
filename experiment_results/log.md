@@ -1267,3 +1267,23 @@ Combined `Q8_0 + ClusterKV (k=1024, B=32, cold=True)` achieved **`0.0082` mean K
 | 64K–76.1K Prompt (`sd=3`, full / steady decode, needle@25%) | 34.8 / 44.0 tok/s (`821 MiB`) | **39.5 / 43.8 tok/s (`701 MiB`)** | **`+13.5%` full @ +15% ctx (`fetch 0.78 ms/st`, PASS)** |
 
 - **Verification**: `1/1 ctest`, `ruff check` clean, **`27/27` `uv run --locked pytest -v --gpu-parity`** passed (including new `test_cluster_fast_layer_cuda_parity_and_online_sync`).
+
+#### 7. `inkling-serve` HTTP/SSE AIME 2026 Stress Test, `ClusterKV` Hot-Split `NaN` Fix & Agentic Multi-Turn Cache Hardening
+
+- **Deployment & Stress Test** (standardized 256K profile: `--expert-cache-mib 6000 --kv-cache-type q8_0 --cluster-kv --spec-draft 3 --ctx-len 262144 --prefix-cache-mib 0 --disk-cache`, `default_max_tokens=32768`, `./prev_convos` 100 GiB LRU Radix Tree):
+  - Stress-tested all 30 AIME 2026 problems sequentially as separate OpenAI HTTP/SSE sessions through `inkling-serve`.
+  - Caught & fixed:
+    1. **Hot-cluster split `NaN` propagation** ([cluster_kv.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/cluster_kv.py)): `vram_k/v` & `local_k/v` were `torch.empty`, and `_evict_local_batch` skipped `vram_sync` for split clusters even on post-split appends in the same 256-token batch (triggering `22 tok/s` + `NaN` token-0 loops on P15 & P24). Fixed by zero-initializing `local_k/v` & `vram_k/v`, invalidating split clusters in C++ `_fast_layer` and Python LRU, checking `still_hot` before `vram_sync`, and hardening `_merge_closest_cold_pair`.
+    2. **Multi-turn OpenCode/agentic `ClusterKV` + stripped-thinking gaps** ([cluster_kv.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/cluster_kv.py), [runtime.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/runtime.py), [server.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/server.py)): cleared stale Python LRU dicts when `ClusterFastLayer` falls back to `_lru_fetch` (`tokens > 8` multi-turn prefill), added end-of-prompt disk checkpoints + `same_conv_stripped_thinking` guard so stripped `reasoning_content` still hits ~95–99% of prior prompt/ClusterKV state, and honored `tool_choice == "none"`.
+- **Patched Re-Run Results (P15, P24, P28–P30 through `inkling-serve`, `0` NaNs across all disk snapshots)**:
+
+| Problem | Tokens | Wall | E2E / Decode | Finish | Answer | Disk Snapshot Audit (`max_c`, `nan`) |
+|---|---:|---:|---:|---|---|---|
+| **P15** | 32,768 | 560.7s | **58.4 / 58.6 tok/s** (was 22.0) | `length` | `None` (gt `83`) | `790.9 MB`, `max_c=899`, `nan=0` |
+| **P24** | 3,800 | 54.2s | **70.1 / 73.5 tok/s** (was 20.1) | `stop` | `669` (**PASS**) | — |
+| **P28** | 17,301 | 311.8s | **55.5 / 55.7 tok/s** | `stop` | `107` (**PASS**) | `503.8 MB`, `max_c=442`, `nan=0` |
+| **P29** | 28,731 | 505.2s | **56.9 / 57.1 tok/s** | `stop` | `157` (**PASS**) | `715.3 MB`, `max_c=763`, `nan=0` |
+| **P30** | 29,156 | 481.1s | **60.6 / 60.9 tok/s** | `stop` | `393` (**PASS**) | `722.1 MB`, `max_c=754`, `nan=0` |
+
+- **Combined 30-problem HTTP/SSE throughput** (25 clean `stop` + 5 patched): **`248,003` tokens in `3,923.7s` = `63.2 tok/s` aggregate E2E** (up from `58.1 tok/s` in `c2f11f8b`), **median E2E `68.84 tok/s`** (`min 55.50`, `max 75.37`). Disk offload added only `2.54s` total (~`0.63s` per ~30K `ClusterKV` snapshot).
+- **Verification**: `1/1 ctest`, `ruff check` clean, **`36/36` `uv run --locked pytest -v --gpu-parity`** passed (including new regression tests `test_cluster_fast_layer_hot_split_same_batch_no_nan`, `test_cluster_fast_layer_mixed_decode_and_multiturn_prefill_parity`, `test_openai_server_single_gpu_thread_serialization`, and `test_opencode_agentic_multiturn_cluster_kv_and_stripped_thinking_parity`).

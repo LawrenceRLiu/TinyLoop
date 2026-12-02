@@ -85,10 +85,10 @@ class LayerClusterKV:
         )
 
         self.local_cap = cfg.local_window + cfg.evict_batch + cfg.spec_ring_pad + 32
-        self.local_k = torch.empty(
+        self.local_k = torch.zeros(
             (kv_heads, self.local_cap, head_dim), dtype=torch.float16, device=device
         )
-        self.local_v = torch.empty(
+        self.local_v = torch.zeros(
             (kv_heads, self.local_cap, head_dim), dtype=torch.float16, device=device
         )
         self.local_start_abs = 0
@@ -112,12 +112,12 @@ class LayerClusterKV:
 
         # Fixed-size VRAM LRU cache of hot clusters: [H, S_lru, B_max, D] fp16
         self.lru_slots = cfg.lru_slots
-        self.vram_k = torch.empty(
+        self.vram_k = torch.zeros(
             (kv_heads, self.lru_slots, cfg.max_cluster_size, head_dim),
             dtype=torch.float16,
             device=device,
         )
-        self.vram_v = torch.empty(
+        self.vram_v = torch.zeros(
             (kv_heads, self.lru_slots, cfg.max_cluster_size, head_dim),
             dtype=torch.float16,
             device=device,
@@ -679,14 +679,16 @@ class LayerClusterKV:
         cid_t = torch.tensor(cold_ids, device=self.device, dtype=torch.long)
         mu = self.k_centroid[head, cid_t].float()
         mu_n = mu / mu.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-        sim = mu_n @ mu_n.T
+        sim = torch.nan_to_num(mu_n @ mu_n.T, nan=-2.0, posinf=-2.0, neginf=-2.0)
         sim.fill_diagonal_(-2.0)
         flat = int(sim.argmax().item())
         i_a, i_b = divmod(flat, len(cold_ids))
+        if i_a == i_b:
+            i_a, i_b = 0, 1
         ca, cb = cold_ids[i_a], cold_ids[i_b]
         na = int(self.counts[head, ca].item())
         nb = int(self.counts[head, cb].item())
-        nab = na + nb
+        nab = max(1, na + nb)
         self.k_centroid[head, ca] = (
             (na * self.k_centroid[head, ca].float() + nb * self.k_centroid[head, cb].float()) / nab
         ).half()
@@ -867,7 +869,14 @@ class LayerClusterKV:
                     head, touched_heads[head], kf[head], vf[head], counts_all[head]
                 )
         for head, cid, slot, slab_pos, tok_t in vram_sync:
-            if (head, cid) not in split_set:
+            if (head, cid) in split_set:
+                continue
+            still_hot = (
+                fl.get_slot(head, cid) == slot
+                if fl is not None
+                else self.cid_to_slot[head].get(cid) == slot
+            )
+            if still_hot:
                 self.vram_k[head, slot, slab_pos].copy_(k_blk[head, tok_t])
                 self.vram_v[head, slot, slab_pos].copy_(v_blk[head, tok_t])
 
@@ -925,6 +934,10 @@ class LayerClusterKV:
         if self._fast_layer is not None:
             self._fast_layer.set_count(head, cid, 1)
             self._fast_layer.invalidate_cid(head, cid)
+        if cid in self.cid_to_slot[head]:
+            slot = self.cid_to_slot[head].pop(cid)
+            self.slot_to_cid[head][slot] = -1
+            self.slot_last_used[head][slot] = -1
 
     def _split_online_cluster(
         self,
@@ -980,16 +993,15 @@ class LayerClusterKV:
             self.host_k[head, target_cid, :nt].copy_(raw_k[mask_cpu])
             self.host_v[head, target_cid, :nt].copy_(raw_v[mask_cpu])
             self.counts_cpu[head][target_cid] = nt
+            # Invalidate split clusters in the VRAM LRU so any post-split appends in the
+            # same eviction batch reload the complete slab cleanly from host_k/v on next use.
             if fl is not None:
                 fl.set_count(head, target_cid, nt)
-                slot = fl.get_slot(head, target_cid)
-                if slot >= 0:
-                    self.vram_k[head, slot, :nt].copy_(sub_k.half())
-                    self.vram_v[head, slot, :nt].copy_(sub_v.half())
-            elif target_cid in self.cid_to_slot[head]:
-                slot = self.cid_to_slot[head][target_cid]
-                self.vram_k[head, slot, :nt].copy_(sub_k.half())
-                self.vram_v[head, slot, :nt].copy_(sub_v.half())
+                fl.invalidate_cid(head, target_cid)
+            if target_cid in self.cid_to_slot[head]:
+                slot = self.cid_to_slot[head].pop(target_cid)
+                self.slot_to_cid[head][slot] = -1
+                self.slot_last_used[head][slot] = -1
         self.stats["splits"] += 1
 
     def _grow_storage(self, new_cap: int) -> None:
@@ -1070,6 +1082,13 @@ class LayerClusterKV:
         self.step_counter += 1
         step = self.step_counter
         h = self.kv_heads
+        if self._fast_layer is not None:
+            # C++ ClusterFastLayer owns vram_k/v during T<=8 decode; never trust stale Python
+            # cid_to_slot entries from earlier multi-turn prefills.
+            for head in range(h):
+                self.cid_to_slot[head].clear()
+                self.slot_to_cid[head] = [-1] * self.lru_slots
+                self.slot_last_used[head] = [-1] * self.lru_slots
         m = len(selected_cids[0])
         slot_np = self._slot_cpu[: h * m].view(h, m).numpy()
         len_np = self._len_cpu[: h * m].view(h, m).numpy()

@@ -294,13 +294,15 @@ def test_openai_server_endpoints_streaming_tools_and_auth():
     assert ovf.status_code == 400
     assert ovf.json()["error"]["code"] == "context_length_exceeded"
 
-    # Explicit null optional fields (sent by OpenWebUI) are handled cleanly
+    # Explicit null optional fields (sent by OpenWebUI) & tool_choice="none" are handled cleanly
     nulls = client.post(
         "/v1/chat/completions",
         headers=headers,
         json={
             "model": "inkling-2-mini",
             "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "ls", "parameters": {}}}],
+            "tool_choice": "none",
             "temperature": None,
             "top_p": None,
             "top_k": None,
@@ -310,6 +312,8 @@ def test_openai_server_endpoints_streaming_tools_and_auth():
         },
     )
     assert nulls.status_code == 200
+    # tool_choice="none" strips tools -> FakeRuntime prompt length drops by 10 tokens ("hi" = 2 tokens)
+    assert nulls.json()["usage"]["prompt_tokens"] == 2
 
 
 def test_openai_server_single_gpu_thread_serialization():
@@ -319,6 +323,7 @@ def test_openai_server_single_gpu_thread_serialization():
     seen_threads: set[int] = set()
     active_count = 0
     max_concurrent = 0
+    cancelled_seen = False
     lock = threading.Lock()
 
     class ThreadCheckingRuntime:
@@ -329,20 +334,21 @@ def test_openai_server_single_gpu_thread_serialization():
             return [1, 2, 3]
 
         def stream_tokens(self, tokens, max_tokens, *, cancel_event=None, **kwargs):
-            nonlocal active_count, max_concurrent
+            nonlocal active_count, max_concurrent, cancelled_seen
             with lock:
                 seen_threads.add(threading.get_ident())
                 active_count += 1
                 max_concurrent = max(max_concurrent, active_count)
             try:
-                for _ in range(5):
+                for _ in range(max_tokens):
                     time.sleep(0.01)
                     if cancel_event is not None and cancel_event.is_set():
+                        cancelled_seen = True
                         break
                     yield {"choices": [{"delta": {"content": "x"}}]}
                 yield {
                     "choices": [{"delta": {}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 3, "completion_tokens": 5},
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 1},
                     "timings": {},
                 }
             finally:
@@ -354,20 +360,77 @@ def test_openai_server_single_gpu_thread_serialization():
     try:
         app = create_app(ThreadCheckingRuntime(), ServerConfig(ctx_len=4096), gpu_executor=gpu_exec)
         client = TestClient(app)
-        # Fire concurrent streaming + non-streaming requests
+        # 1. Fire concurrent streaming + non-streaming requests
         with ThreadPoolExecutor(max_workers=4) as callers:
             futs = [
                 callers.submit(
                     client.post,
                     "/v1/chat/completions",
-                    json={"messages": [{"role": "user", "content": "hi"}], "stream": i % 2 == 0},
+                    json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 5, "stream": i % 2 == 0},
                 )
                 for i in range(6)
             ]
             for f in futs:
                 assert f.result().status_code == 200
+
+        # 2. Real ASGI mid-stream cancellation while a non-streaming request queues -> must abort & never overlap!
+        import asyncio
+
+        async def _run_cancel_race():
+            req_body = json.dumps(
+                {"messages": [{"role": "user", "content": "long"}], "max_tokens": 50, "stream": True}
+            ).encode()
+            sent_first = asyncio.Event()
+            body_sent = False
+
+            async def receive():
+                nonlocal body_sent
+                if not body_sent:
+                    body_sent = True
+                    return {"type": "http.request", "body": req_body, "more_body": False}
+                await sent_first.wait()
+                return {"type": "http.disconnect"}
+
+            chunks = 0
+
+            async def send(msg):
+                nonlocal chunks
+                if msg["type"] == "http.response.body" and msg.get("body"):
+                    chunks += 1
+                    if chunks >= 2:
+                        sent_first.set()
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/v1/chat/completions",
+                "raw_path": b"/v1/chat/completions",
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+            }
+            stream_task = asyncio.create_task(app(scope, receive, send))
+            await sent_first.wait()
+            # Fire queued non-streaming request concurrently while stream is disconnecting!
+            bg_fut = asyncio.to_thread(
+                client.post,
+                "/v1/chat/completions",
+                json={"messages": [{"role": "user", "content": "bg"}], "max_tokens": 3, "stream": False},
+            )
+            stream_task.cancel()
+            try:
+                await stream_task
+            except asyncio.CancelledError:
+                pass
+            bg_resp = await bg_fut
+            assert bg_resp.status_code == 200
+
+        asyncio.run(_run_cancel_race())
         assert max_concurrent == 1
         assert seen_threads == {expected_tid}
+        assert cancelled_seen is True
     finally:
         gpu_exec.shutdown(wait=True)
 
@@ -471,6 +534,156 @@ def test_disk_radix_cache_gpu_session_offload_and_tool_calling(pytestconfig, tmp
         assert tool_calls[0]["function"]["name"] == "get_weather"
         assert "tokyo" in tool_calls[0]["function"]["arguments"].lower()
         assert t_fin["choices"][0]["finish_reason"] == "tool_calls"
+    finally:
+        del rt
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def test_opencode_agentic_multiturn_cluster_kv_and_stripped_thinking_parity(pytestconfig, tmp_path):
+    """Simulate a multi-turn OpenCode coding loop (>4K ClusterKV, stripped reasoning, tool calls, disk offload)."""
+    if not (
+        pytestconfig.getoption("--gpu-parity")
+        or pytestconfig.getoption("--strict-llama-parity")
+    ):
+        pytest.skip("GPU agentic OpenCode parity test, enable with --gpu-parity")
+
+    from inference_engine.cluster_kv import ClusterKVConfig
+    from inference_engine.runtime import Runtime
+
+    rt = None
+    try:
+        cfg = ClusterKVConfig(top_k_tokens=1024, mid_decode_threshold=4096)
+        rt = Runtime(
+            expert_cache_mib=6000,
+            kv_cache_type="q8_0",
+            cluster_kv_cfg=cfg,
+            spec_draft=3,
+            prefix_cache_mib=0,
+            disk_cache_enabled=True,
+            disk_cache_dir=tmp_path,
+            disk_cache_gb=5.0,
+        )
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a file from the repository.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            }
+        ]
+        sys_prompt = (
+            "You are an expert autonomous coding agent working in a Python/CUDA repo. "
+            "Use the provided tools carefully and report exact values from files. "
+        ) * 110  # ~2,200 tokens
+
+        # Turn 1: ~2.3K prompt with thinking enabled (effort='low') -> emits tool call + thinking
+        msgs_t1 = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "Call read_file on src/config.py right now."},
+        ]
+        t1_tools = []
+        for ev in rt.stream_messages(
+            msgs_t1, max_tokens=192, effort="low", tools=tools, temperature=0.0
+        ):
+            d = ev["choices"][0]["delta"]
+            if "tool_calls" in d:
+                t1_tools.extend(d["tool_calls"])
+        assert len(t1_tools) >= 1 and t1_tools[0]["function"]["name"] == "read_file"
+        t1_prompt_len = rt._last_prompt_len
+        assert t1_prompt_len >= 1500
+
+        # Turn 2: Strip Turn 1's reasoning_content (exact OpenCode behavior!) and return a large ~2.5K
+        # tool file containing literal control-token text + a buried secret value, crossing 4,096 into ClusterKV!
+        big_file = (
+            "# Config module (note literal marker <|end_message|> must not inject tokens)\n"
+            + "".join(f"PARAM_{i} = {i * 13 + 7}\n" for i in range(140))
+            + "MAGIC_PORT = 49157\n"
+            + "".join(f"EXTRA_{i} = {i * 17 + 3}\n" for i in range(140))
+        )
+        tc_id = t1_tools[0]["id"]
+        msgs_t2 = msgs_t1 + [
+            {"role": "assistant", "content": None, "tool_calls": [t1_tools[0]]},
+            {"role": "tool", "tool_call_id": tc_id, "name": "read_file", "content": big_file},
+        ]
+        t2_out, t2_fin = [], None
+        for ev in rt.stream_messages(
+            msgs_t2, max_tokens=128, effort="low", tools=tools, temperature=0.0
+        ):
+            d = ev["choices"][0]["delta"]
+            if "content" in d:
+                t2_out.append(d["content"])
+            if "timings" in ev:
+                t2_fin = ev
+        assert t2_fin is not None
+        # Stripped reasoning still hits the saved Turn 1 prompt checkpoint (~100% of Turn 1 prompt)!
+        assert t2_fin["timings"]["prefix_cache"]["source"] == "disk"
+        assert t2_fin["timings"]["prefix_cache"]["reused_tokens"] == t1_prompt_len
+        assert rt.forward.cache.cluster_kv.active, "Expected ClusterKV active past 4,096 tokens"
+        t2_prompt_len = rt._last_prompt_len
+        assert t2_prompt_len > 4096
+
+        # Turn 3: Multi-turn continuation ON TOP OF active ClusterKV (>4K) with stripped reasoning!
+        msgs_t3 = msgs_t2 + [
+            {"role": "assistant", "content": "".join(t2_out) or "Read src/config.py."},
+            {
+                "role": "user",
+                "content": (
+                    "Also note these 30 build flags:\n"
+                    + "".join(f"FLAG_{i}=enabled\n" for i in range(30))
+                    + "What is the exact integer value of MAGIC_PORT in src/config.py? Reply with the number only."
+                ),
+            },
+        ]
+        toks_t3 = rt.prompt_messages(msgs_t3, effort="low", tools=tools)
+        rt.prefill(toks_t3, chat=True, manage_reset=True)
+        assert rt._last_prefill_info["source"] == "disk"
+        assert rt._last_prefill_info["reused_tokens"] == t2_prompt_len
+        warm_logits = rt.forward.last.float().clone()
+        warm_top1 = int(warm_logits.argmax().item())
+        assert torch.isfinite(warm_logits).all()
+
+        # Verify actual generation recalls MAGIC_PORT = 49157 (even after switching to Session B & back!)
+        for _ in rt.stream("What is 2 + 2?", max_tokens=16, effort="none", temperature=0.0):
+            pass
+        t3_out, t3_fin = [], None
+        for ev in rt.stream_messages(
+            msgs_t3, max_tokens=256, effort="low", tools=tools, temperature=0.0
+        ):
+            d = ev["choices"][0]["delta"]
+            if "content" in d:
+                t3_out.append(d["content"])
+            if "timings" in ev:
+                t3_fin = ev
+        assert t3_fin is not None
+        assert t3_fin["timings"]["prefix_cache"]["source"] == "disk"
+        assert t3_fin["timings"]["prefix_cache"]["reused_tokens"] == len(toks_t3)
+        assert "49157" in "".join(t3_out), f"Failed to recall MAGIC_PORT=49157: {''.join(t3_out)!r}"
+
+        # Compare Turn 3 warm multi-turn ClusterKV logits against a completely cold prefill!
+        rt.disk_cache = None
+        rt._live_tokens.clear()
+        rt._last_prompt_len = 0
+        rt.forward.reset()
+        rt.drafter.reset()
+        rt.prefill(toks_t3, chat=True, manage_reset=True)
+        cold_logits = rt.forward.last.float()
+        cold_top1 = int(cold_logits.argmax().item())
+        cos = float(
+            torch.nn.functional.cosine_similarity(
+                warm_logits.unsqueeze(0), cold_logits.unsqueeze(0)
+            ).item()
+        )
+        assert cos > 0.99, f"Agentic multi-turn ClusterKV vs cold cosine too low: {cos}"
+        assert warm_top1 == cold_top1 or cos > 0.998, (
+            f"Agentic top-1 mismatch: warm={warm_top1} vs cold={cold_top1} (cos={cos:.5f})"
+        )
     finally:
         del rt
         gc.collect()

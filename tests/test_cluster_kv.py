@@ -427,3 +427,173 @@ def test_cluster_fast_layer_cuda_parity_and_online_sync(pytestconfig):
         del pool, k_pf, v_pf
         gc.collect()
         torch.cuda.empty_cache()
+
+
+def test_cluster_fast_layer_hot_split_same_batch_no_nan(pytestconfig):
+    """Regression: hot cluster split + post-split append in the same evict_batch must never read stale/NaN VRAM."""
+    if not (
+        pytestconfig.getoption("--gpu-parity")
+        or pytestconfig.getoption("--strict-llama-parity")
+    ):
+        pytest.skip("CUDA ClusterFastLayer regression test, enable with --gpu-parity")
+
+    mod = _load_inkling()
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(42)
+    h_q, h_kv, head_dim, extent = 24, 8, 128, 1024
+    scale = head_dim**-0.5
+    row_bytes = (head_dim // 32) * 34
+    pool = mod.ClusterFastPool(h_q, h_kv, 8, 512, 64, 64, row_bytes)
+    l_fast = None
+    try:
+        cfg = ClusterKVConfig(
+            local_window=256,
+            target_cluster_size=32,
+            max_cluster_size=64,
+            max_clusters=512,
+            lru_slots=64,
+            top_k_tokens=512,
+            evict_batch=128,
+        )
+        # Build with tightly clustered keys so every evicted token targets the same hot cluster & splits it repeatedly
+        base_k = torch.randn((1, h_kv, 1, head_dim), device=device, dtype=torch.float16, generator=gen) * 0.5
+        k_pf = base_k + torch.randn((1, h_kv, 512, head_dim), device=device, dtype=torch.float16, generator=gen) * 0.02
+        v_pf = torch.randn((1, h_kv, 512, head_dim), device=device, dtype=torch.float16, generator=gen) * 0.5
+
+        l_fast = LayerClusterKV(
+            35, h_kv, head_dim, cfg, device,
+            quantize_q8=mod._quantize_kv_q8,
+            dequantize_q8_f16=mod._dequantize_kv_q8_f16,
+            cluster_attend_f16=mod._cluster_attend_f16,
+            fast_pool=pool,
+            fast_layer_cls=mod.ClusterFastLayer,
+        )
+        l_fast.build_from_prefill(k_pf, v_pf)
+
+        # Explicitly poison unused VRAM LRU rows with NaN (worst-case uninitialized memory)
+        l_fast.vram_k.fill_(float("nan"))
+        l_fast.vram_v.fill_(float("nan"))
+
+        # Touch all clusters via attend() so every existing cluster is HOT in the C++ VRAM LRU
+        q0 = base_k.float().repeat_interleave(h_q // h_kv, dim=1)
+        logits0 = torch.zeros((1, h_q, 1, extent), device=device)
+        sinks0 = torch.zeros((1, h_q, 1, 1), device=device)
+        out0 = l_fast.attend(q0, logits0, sinks0, 512, scale, extent)
+        assert torch.isfinite(out0).all()
+
+        # Append 200 near-identical tokens in 4-token decode steps -> triggers evict_batch=128 with
+        # hot splits AND post-split appends to the SAME cid inside the SAME batch!
+        pos = 512
+        for _ in range(50):
+            kn = base_k.float() + torch.randn((1, h_kv, 4, head_dim), device=device, dtype=torch.float32, generator=gen) * 0.02
+            vn = torch.randn((1, h_kv, 4, head_dim), device=device, dtype=torch.float32, generator=gen) * 0.5
+            l_fast.append_local(kn, vn, pos)
+            q = base_k.float().repeat_interleave(h_q // h_kv, dim=1).expand(1, h_q, 4, head_dim).contiguous()
+            out = l_fast.attend(
+                q,
+                torch.zeros((1, h_q, 4, extent), device=device),
+                torch.zeros((1, h_q, 4, 1), device=device),
+                pos,
+                scale,
+                extent,
+            )
+            assert torch.isfinite(out).all(), f"NaN/Inf detected after hot split at pos={pos}"
+            pos += 4
+        assert l_fast.stats["splits"] > 0
+        assert torch.isfinite(l_fast.k_centroid[:, : max(l_fast.c_active), :]).all()
+
+        # Also verify _merge_closest_cold_pair never aliases ca == cb or crashes even on NaN/zero centroids
+        l_fast.k_centroid[0, 0].fill_(float("nan"))
+        freed_cid = l_fast._merge_closest_cold_pair(0)
+        assert 0 <= freed_cid < l_fast.c_active[0]
+        assert l_fast.counts_cpu[0][freed_cid] == 0
+    finally:
+        del l_fast, pool
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def test_cluster_fast_layer_mixed_decode_and_multiturn_prefill_parity(pytestconfig):
+    """Regression: alternating T<=8 C++ LRU decode and T>8 multi-turn prefill must never read stale VRAM slots."""
+    if not (
+        pytestconfig.getoption("--gpu-parity")
+        or pytestconfig.getoption("--strict-llama-parity")
+    ):
+        pytest.skip("CUDA ClusterFastLayer mixed-T regression test, enable with --gpu-parity")
+
+    mod = _load_inkling()
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(777)
+    h_q, h_kv, head_dim, extent = 24, 8, 128, 1024
+    scale = head_dim**-0.5
+    row_bytes = (head_dim // 32) * 34
+    pool = mod.ClusterFastPool(h_q, h_kv, 8, 512, 16, 64, row_bytes)
+    l_ref = l_fast = None
+    try:
+        # Tight lru_slots=16 with >80 clusters guarantees heavy slot eviction between T=4 and T=16 calls
+        cfg = ClusterKVConfig(
+            local_window=1024,
+            target_cluster_size=32,
+            max_cluster_size=64,
+            max_clusters=512,
+            lru_slots=16,
+            top_k_tokens=256,
+            use_cold_summary=True,
+            evict_batch=64,
+        )
+        ctx_len = 4096
+        k_pf = torch.randn((1, h_kv, ctx_len, head_dim), device=device, dtype=torch.float16, generator=gen) * 0.5
+        v_pf = torch.randn((1, h_kv, ctx_len, head_dim), device=device, dtype=torch.float16, generator=gen) * 0.5
+
+        l_ref = LayerClusterKV(
+            5, h_kv, head_dim, cfg, device,
+            quantize_q8=mod._quantize_kv_q8,
+            dequantize_q8_f16=mod._dequantize_kv_q8_f16,
+            cluster_attend_f16=mod._cluster_attend_f16,
+        )
+        l_ref.build_from_prefill(k_pf, v_pf)
+
+        l_fast = LayerClusterKV(
+            5, h_kv, head_dim, cfg, device,
+            quantize_q8=mod._quantize_kv_q8,
+            dequantize_q8_f16=mod._dequantize_kv_q8_f16,
+            cluster_attend_f16=mod._cluster_attend_f16,
+            fast_pool=pool,
+            fast_layer_cls=mod.ClusterFastLayer,
+        )
+        l_fast.build_from_prefill(k_pf, v_pf)
+        for attr in ("local_k", "local_v", "k_centroid", "v_centroid", "counts", "log_counts", "radii", "host_k", "host_v"):
+            getattr(l_fast, attr).copy_(getattr(l_ref, attr))
+        l_fast.local_start_abs = l_ref.local_start_abs
+        l_fast.counts_cpu = [list(r) for r in l_ref.counts_cpu]
+        l_fast.c_active = list(l_ref.c_active)
+        l_fast._fast_layer.reset()
+        l_fast._fast_layer.set_counts_2d(l_fast.counts_cpu)
+
+        # Alternate T=16 (multi-turn prefill via Python _lru_fetch) and T=4 (decode via C++ ClusterFastLayer)
+        pos = ctx_len
+        for tokens in (16, 4, 4, 4, 4, 16, 4, 4, 16):
+            kn = torch.randn((1, h_kv, tokens, head_dim), device=device, dtype=torch.float32, generator=gen) * 0.5
+            vn = torch.randn((1, h_kv, tokens, head_dim), device=device, dtype=torch.float32, generator=gen) * 0.5
+            l_ref.append_local(kn, vn, pos)
+            l_fast.append_local(kn, vn, pos)
+            q = torch.randn((1, h_q, tokens, head_dim), device=device, dtype=torch.float16, generator=gen).float()
+            logits = torch.randn((1, h_q, tokens, extent), device=device, dtype=torch.float32, generator=gen) * 0.2
+            sinks = torch.randn((1, h_q, tokens, 1), device=device, dtype=torch.float32, generator=gen) * 0.5
+            out_ref = l_ref.attend(q, logits, sinks, pos, scale, extent)
+            out_fast = l_fast.attend(q, logits, sinks, pos, scale, extent)
+            diff = (out_ref - out_fast).abs()
+            gqa = h_q // h_kv
+            for kv in range(h_kv):
+                h_err = float(diff[:, :, kv * gqa : (kv + 1) * gqa, :].max().item())
+                assert h_err < 5e-3, f"Stale VRAM slot mismatch at pos={pos}, T={tokens}, kv={kv}: {h_err}"
+            if tokens > 8:
+                # On T>8 both paths run exact same Python route+cluster_attend_f16 -> must match near-bitwisely!
+                assert float(diff.max().item()) < 5e-4, (
+                    f"T={tokens} multi-turn ClusterKV mismatch (stale cid_to_slot!): {float(diff.max().item())}"
+                )
+            pos += tokens
+    finally:
+        del l_ref, l_fast, pool
+        gc.collect()
+        torch.cuda.empty_cache()

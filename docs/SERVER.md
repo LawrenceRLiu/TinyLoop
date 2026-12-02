@@ -136,7 +136,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `--model-id` | `inkling-2-mini` | Model ID advertised by `GET /v1/models` |
 | `--api-key` | `None` | Optional Bearer API key (when unset, accepts any or no key) |
 | `--ctx-len` | `262144` | Max context window in tokens (validated fail-fast at startup) |
-| `--default-max-tokens` | `16384` | Default output token cap when omitted by client (clamped to remaining context) |
+| `--default-max-tokens` | `32768` | Default output token cap when omitted by client (clamped to remaining context) |
 | `--reasoning-effort` | `medium` | Default reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `--reasoning-format` | `reasoning_content` | Emit thinking via `reasoning_content` (OpenWebUI/OpenCode) or inline `<think>` tags (`think_tags`) |
 | `--skip-warmup` | `False` | Skip startup CUDA graph warmup & GPU KV headroom reservation |

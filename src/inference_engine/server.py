@@ -42,7 +42,7 @@ class ServerConfig:
     model_id: str = "inkling-2-mini"
     api_key: str | None = None
     ctx_len: int = 262144
-    default_max_tokens: int = 16384
+    default_max_tokens: int = 32768
     reasoning_effort: str = "medium"
     reasoning_format: str = "reasoning_content"  # "reasoning_content" | "think_tags"
     # Standardized 256K deployment defaults (AGENTS.md)
@@ -182,6 +182,8 @@ def create_app(
             return _openai_error(400, "`messages` must be a non-empty list")
 
         tools = body.get("tools")
+        if body.get("tool_choice") == "none":
+            tools = None
         stream = bool(body.get("stream", False))
         stream_options = body.get("stream_options") or {}
         include_usage = bool(stream_options.get("include_usage", False))
@@ -480,7 +482,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--default-max-tokens",
         type=int,
-        default=16384,
+        default=32768,
         help="Default max_tokens when omitted by the client (clamped to remaining context)",
     )
     parser.add_argument(

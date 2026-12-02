@@ -176,6 +176,7 @@ class Runtime:
         self.prefix_cache = None
         self.disk_cache = None
         self._live_tokens = []
+        self._last_prompt_len = 0
         self._last_prefill_info = {}
         self.decode_settings = resolve_decode_settings(
             backend=backend,
@@ -635,6 +636,16 @@ class Runtime:
                 restore_ms = (perf_counter() - t_mat) * 1000.0
         else:
             if manage_reset:
+                # If the incoming turn extends our previous prompt boundary (e.g. an OpenCode /
+                # OpenAI client stripped prior reasoning_content), keep the pre-decode prompt
+                # checkpoint intact instead of overwriting it with the discarded thinking tail.
+                same_conv_stripped_thinking = (
+                    self._last_prompt_len >= 64
+                    and len(tokens) >= self._last_prompt_len
+                    and len(self._live_tokens) >= self._last_prompt_len
+                    and tokens[: self._last_prompt_len]
+                    == self._live_tokens[: self._last_prompt_len]
+                )
                 # Offload outgoing live session before resetting VRAM for the new session.
                 if (
                     live_len >= 64
@@ -648,7 +659,7 @@ class Runtime:
                         and not pc.has(self._live_tokens)
                     ):
                         pc.capture(self._live_tokens, cache, self.drafter)
-                    if dc is not None:
+                    if dc is not None and not same_conv_stripped_thinking:
                         dc.save(
                             self._live_tokens,
                             cache,
@@ -742,10 +753,29 @@ class Runtime:
                     pc.capture(tokens, cache, self.drafter, last_logits=self.forward.last)
 
         self._live_tokens = list(tokens[:done_to])
+        self._last_prompt_len = done_to
         if done_to == total:
             begin_decode = getattr(self.forward, "begin_decode", None)
             if begin_decode is not None:
                 begin_decode()
+            # Persist end-of-prompt checkpoint (post begin_decode so >=4K saves compact ClusterKV)
+            # so multi-turn agentic clients that strip reasoning_content still get ~95-99% hits!
+            if (
+                dc is not None
+                and total >= 64
+                and (done_to - start) >= 128
+                and cache is not None
+                and cache.get_seq_length() == total
+                and (self.drafter is None or self.drafter.ctx_len == total)
+            ):
+                dc.save(
+                    tokens,
+                    cache,
+                    self.drafter,
+                    last_logits=getattr(self.forward, "last", None),
+                    is_prefix_checkpoint=False,
+                    kv_cache_type=self.kv_cache_type,
+                )
         self._last_prefill_info = {
             "source": source,
             "reused_tokens": reused,
