@@ -1303,3 +1303,18 @@ Combined `Q8_0 + ClusterKV (k=1024, B=32, cold=True)` achieved **`0.0082` mean K
 | Mean Disk Restore Latency (24 session switches) | — | **`147.7 ms/restore`** (`3.55s` total) |
 | Coding / Agentic Decode Speed (median full / steady) | `46.9 / 55.6 tok/s` | **`46.6 / 49.0 tok/s`** (`mean 47.6 / 52.5 tok/s`) |
 | Finish Reasons & Disk Snapshot NaN Audit | `21 stop, 7 tool_calls, 0 length` | **`21 stop, 7 tool_calls, 0 length` · `57` `.kvsnap` (`50` ClusterKV), `0` NaNs** |
+
+## 20261202T083329Z-inkling-3ccd38c4
+
+- Status: completed
+- Source commit: `b284ee663f7fc35d5d9751f4c536ac1f4169f329`
+- Engine: inkling · b284ee663f7fc35d5d9751f4c536ac1f4169f329 / libllama f5e6915c28f10330885fcb9243a93ae98d3115ab / transformers 5.24.1
+- Checkpoint: unsloth/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_M.gguf@8078d149286eec7193795413b9e0643da6d11fa1
+- Dataset: data/aime2026/data/train-00000-of-00001.parquet · 3 requests per rep
+- Settings: 3 reps, 3 loop passes, reasoning medium, cap 32768 tokens
+- Configuration: Transformers Inkling2LoopForCausalLM, packed ggml projections, loop experts + attention on GPU, Q8_0 KV, threads 8, execution async-graphs, attention flash, short convolution fused, RMSNorm fused, decode path native-moe, graph scope all-loops-attention, DSpark spec_draft 3, dynamic expert cache 6000 MiB, ClusterKV (k=1024, cold=True, fused CUDA, 256K host-stream)
+- Experiment notes: Standardized 256K profile post-C++ LRU + hot-split NaN fix (3 problems x 3 reps, natural stop 32K cap)
+- [Detailed stats](20261202T083329Z-inkling-3ccd38c4/stats.json)
+- Mean throughput: 71.91 output tok/s
+- pass@1: 100.0% (3 problems)
+- pass@3: 100.0% (3 problems)
