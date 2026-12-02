@@ -1287,3 +1287,19 @@ Combined `Q8_0 + ClusterKV (k=1024, B=32, cold=True)` achieved **`0.0082` mean K
 
 - **Combined 30-problem HTTP/SSE throughput** (25 clean `stop` + 5 patched): **`248,003` tokens in `3,923.7s` = `63.2 tok/s` aggregate E2E** (up from `58.1 tok/s` in `c2f11f8b`), **median E2E `68.84 tok/s`** (`min 55.50`, `max 75.37`). Disk offload added only `2.54s` total (~`0.63s` per ~30K `ClusterKV` snapshot).
 - **Verification**: `1/1 ctest`, `ruff check` clean, **`36/36` `uv run --locked pytest -v --gpu-parity`** passed (including new regression tests `test_cluster_fast_layer_hot_split_same_batch_no_nan`, `test_cluster_fast_layer_mixed_decode_and_multiturn_prefill_parity`, `test_openai_server_single_gpu_thread_serialization`, and `test_opencode_agentic_multiturn_cluster_kv_and_stripped_thinking_parity`).
+
+#### 8. Uncapped Natural-Stop SWE-Agent Multi-Turn Coding Benchmark (`inkling-serve`, Interleaved 4 Sessions × 7 Turns)
+
+- **Workload & Profile**: `data/prefill/swe_agent_trajectories.jsonl` (4 real GitHub coding trajectories × 7 turns = **28 interleaved multi-turn requests**, `T1` of all 4 repos → `T2` → … → `T7`, up to `6,566` prompt tokens) run live through `inkling-serve` under the standardized 256K profile (`--expert-cache-mib 6000 --kv-cache-type q8_0 --cluster-kv --spec-draft 3 --ctx-len 262144 --default-max-tokens 32768 --prefix-cache-mib 0 --disk-cache`), `reasoning_effort="medium"`, `temperature=1.0`, **no `max_tokens` cap (natural stop)**.
+- **Bug Caught & Fixed**: The initial interleaved run showed `0/24` disk hits (`superseded=27`) because [runtime.py](file:///home/lawrence-liu/projects/inference-engine/src/inference_engine/runtime.py) saved end-of-prompt checkpoints with `is_prefix_checkpoint=False`, causing the subsequent post-decode offload (`prompt + generated_thinking`) to supersede/delete the pre-decode prompt boundary whenever another session intervened. Fixed by saving end-of-prompt checkpoints with `is_prefix_checkpoint=True` (and lowering delta threshold `128 → 32`), plus regression test in [test_server_and_disk_cache.py](file:///home/lawrence-liu/projects/inference-engine/tests/test_server_and_disk_cache.py).
+- **Results** ([swe_agent_server_eval.json](file:///home/lawrence-liu/projects/inference-engine/experiment_results/swe_agent_server_eval.json)):
+
+| Metric (Interleaved 4 Sessions × 7 Turns, Natural Stop) | Before Fix | **After `is_prefix_checkpoint=True` Fix** |
+|---|---:|---:|
+| Turn 2+ Disk Cache Hit Rate | `0 / 24` (`0.0%`) | **`24 / 24` (`100.0%`)** |
+| Turn 2+ Prompt Token Reuse (`cached / total`) | `0.0%` (`0 / 75,733`) | **`78.6%` (`59,555 / 75,733`; `74.6%` overall)** |
+| Turn 2+ Median TTFT | `7,542 ms` | **`2,910 ms`** (`2.59×` faster; `T7 Azure 6.6K` `18.1s → 1.73s` = **`10.4×`**) |
+| Turn 2+ Effective Prefill Throughput | `356.5 tok/s` | **`616.2 tok/s`** (`1.73×`) |
+| Mean Disk Restore Latency (24 session switches) | — | **`147.7 ms/restore`** (`3.55s` total) |
+| Coding / Agentic Decode Speed (median full / steady) | `46.9 / 55.6 tok/s` | **`46.6 / 49.0 tok/s`** (`mean 47.6 / 52.5 tok/s`) |
+| Finish Reasons & Disk Snapshot NaN Audit | `21 stop, 7 tool_calls, 0 length` | **`21 stop, 7 tool_calls, 0 length` · `57` `.kvsnap` (`50` ClusterKV), `0` NaNs** |

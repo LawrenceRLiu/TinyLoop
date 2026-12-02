@@ -188,6 +188,19 @@ def test_disk_radix_cache_tree_split_lru_eviction_and_supersede(tmp_path):
     assert dc.match(conv_b + [999]).node_id == n_b.node_id
     assert dc.match(conv_a2 + [999]).node_id == n_a2.node_id
 
+    # Regression: interleaved Session A prompt checkpoint (is_prefix_checkpoint=True) MUST survive
+    # when Session A's post-decode offload (prompt + thinking tail) is saved upon switching to Session B,
+    # so Session A Turn 2 with stripped reasoning still hits the Turn 1 prompt checkpoint!
+    a_prompt1 = list(range(100, 180))
+    a_decode1 = a_prompt1 + list(range(500, 540))  # generated thinking + answer
+    a_prompt2_stripped = a_prompt1 + list(range(700, 730))  # stripped thinking + next user turn
+    n_p1 = dc.save(a_prompt1, _fake_cache(12, 5), is_prefix_checkpoint=True)
+    assert n_p1 is not None
+    n_d1 = dc.save(a_decode1, _fake_cache(12, 6), is_prefix_checkpoint=False)
+    assert n_d1 is not None
+    matched_p1 = dc.match(a_prompt2_stripped)
+    assert matched_p1 is not None and matched_p1.node_id == n_p1.node_id and matched_p1.depth == len(a_prompt1)
+
     # Force LRU eviction by reopening with a budget smaller than current disk usage
     tight_gb = (dc.used_bytes * 0.65) / (1024**3)
     dc2 = DiskRadixCache(cache_dir=tmp_path, budget_gb=tight_gb)

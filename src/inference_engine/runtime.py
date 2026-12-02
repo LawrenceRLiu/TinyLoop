@@ -759,11 +759,12 @@ class Runtime:
             if begin_decode is not None:
                 begin_decode()
             # Persist end-of-prompt checkpoint (post begin_decode so >=4K saves compact ClusterKV)
-            # so multi-turn agentic clients that strip reasoning_content still get ~95-99% hits!
+            # with is_prefix_checkpoint=True so subsequent post-decode offloads (prompt + thinking
+            # tail) never supersede/delete this prompt boundary across interleaved sessions!
             if (
                 dc is not None
                 and total >= 64
-                and (done_to - start) >= 128
+                and (done_to - start) >= 32
                 and cache is not None
                 and cache.get_seq_length() == total
                 and (self.drafter is None or self.drafter.ctx_len == total)
@@ -773,7 +774,7 @@ class Runtime:
                     cache,
                     self.drafter,
                     last_logits=getattr(self.forward, "last", None),
-                    is_prefix_checkpoint=False,
+                    is_prefix_checkpoint=True,
                     kv_cache_type=self.kv_cache_type,
                 )
         self._last_prefill_info = {
