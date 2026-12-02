@@ -2,6 +2,8 @@
 
 A custom local, batch-size-one inference engine for `thinkingmachines/Inkling-2-Mini` on an RTX 3080 (70+ tok/s, up to 256K context with Q8_0 KV, ClusterKV, dynamic 6 GiB 2-slab expert caching, and ringed DSpark speculative decoding).
 
+Read the write-up: **[TinyLoop: A Custom Inference Engine for Inkling 2 Mini](https://lawrencerliu.github.io/blog/2026/inkling-2-mini-inference-engine/)**
+
 ## OpenAI-Compatible Server (OpenWebUI / OpenCode)
 
 Spin up the local OpenAI-compatible endpoint at the standardized 256K profile with a single command:
