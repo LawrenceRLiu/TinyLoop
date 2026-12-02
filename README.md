@@ -1,14 +1,14 @@
-# Inkling 2 Mini inference engine
+# TinyLoop
 
-Local, batch-size-one inference on an RTX 3080 (up to 256K context with Q8_0 KV, ClusterKV, dynamic 6 GiB expert caching, and ringed DSpark speculative decoding).
+A custom local, batch-size-one inference engine for `thinkingmachines/Inkling-2-Mini` on an RTX 3080 (70+ tok/s, up to 256K context with Q8_0 KV, ClusterKV, dynamic 6 GiB 2-slab expert caching, and ringed DSpark speculative decoding).
 
 ## OpenAI-Compatible Server (OpenWebUI / OpenCode)
 
 Spin up the local OpenAI-compatible endpoint at the standardized 256K profile with a single command:
 
 ```sh
-uv run --locked inkling-serve
-# (or: uv run --locked inference-engine serve)
+uv run --locked tinyloop-serve
+# (or: uv run --locked tinyloop serve)
 ```
 
 - Exposes `http://0.0.0.0:8000/v1` (`GET /v1/models`, `POST /v1/chat/completions`, `GET /health`) with native tool calling, streaming `reasoning_content`, BS=1 request queueing, and mid-stream disconnect cancellation.
@@ -50,7 +50,7 @@ Build the upstream libraries above, then build the Python extension and run a sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ctest --test-dir build --output-on-failure
-uv run --locked inference-engine 'What is 2 + 2?' --max-tokens 128
+uv run --locked tinyloop 'What is 2 + 2?' --max-tokens 128
 uv run --locked python scripts/benchmark_single_turn.py --limit 1 --reps 1 --max-tokens 64
 ```
 

@@ -1,16 +1,16 @@
-# Inkling-2-Mini OpenAI-Compatible Server (`inkling-serve`)
+# TinyLoop OpenAI-Compatible Server (`tinyloop-serve`)
 
-A single-command, batch-size-1 OpenAI-compatible HTTP server for `thinkingmachines/Inkling-2-Mini` designed for **OpenWebUI**, **OpenCode**, and any OpenAI SDK client.
+A single-command, batch-size-1 OpenAI-compatible HTTP server for `thinkingmachines/Inkling-2-Mini` powered by **TinyLoop**, designed for **OpenWebUI**, **OpenCode**, and any OpenAI SDK client.
 
 ## Quick Start
 
 From the repository root (after building `build/_inkling.so`):
 
 ```sh
-uv run --locked inkling-serve
+uv run --locked tinyloop-serve
 ```
 
-*(Equivalently: `uv run --locked inference-engine serve` or `uv run --locked python -m inference_engine.server`.)*
+*(Equivalently: `uv run --locked tinyloop serve`, `uv run --locked inkling-serve` [alias], or `uv run --locked python -m inference_engine.server`.)*
 
 With zero arguments, the server launches in the **standardized 256K deployment profile**:
 - **API**: `http://0.0.0.0:8000/v1` (`GET /v1/models`, `POST /v1/chat/completions`, `GET /health`)
@@ -24,7 +24,7 @@ With zero arguments, the server launches in the **standardized 256K deployment p
 
 ## Startup Fail-Fast Memory Checks & Pre-Allocation
 
-Before loading weights, `inkling-serve` computes exact itemized budgets for:
+Before loading weights, `tinyloop-serve` computes exact itemized budgets for:
 1. **GPU VRAM** — base weights + packed projections + expert cache + DSpark + SWA KV + Full KV (`O(1)` when `--cluster-kv` is on, linear in `--ctx-len` when off) + CUDA graph & scratch headroom.
 2. **Host CPU RAM** — runtime working set + worst-case `HostStreamPrefill` / `ClusterKV` pinned slabs at `--ctx-len` + optional `--prefix-cache-mib` + OS floor (`1.5 GiB`).
 3. **Disk Space** — checks usable space at `--disk-cache-dir` against `--disk-cache-gb` (accounting for existing cache bytes minus a `2 GiB` OS floor).
@@ -56,7 +56,7 @@ Install OpenWebUI in its own isolated `uv` Python 3.11 tool environment (so its 
 uv tool install --python 3.11 open-webui
 ```
 
-Launch OpenWebUI with `CUDA_VISIBLE_DEVICES=""` (so OpenWebUI's embedding/helper models use **0 MiB** of RTX 3080 VRAM), pre-wired to `inkling-serve`, and with all background helper LLM calls disabled (so your active chat stays in VRAM for `0 ms` multi-turn continuation and titles simply use the first user message):
+Launch OpenWebUI with `CUDA_VISIBLE_DEVICES=""` (so OpenWebUI's embedding/helper models use **0 MiB** of RTX 3080 VRAM), pre-wired to `tinyloop-serve`, and with all background helper LLM calls disabled (so your active chat stays in VRAM for `0 ms` multi-turn continuation and titles simply use the first user message):
 
 ```sh
 CUDA_VISIBLE_DEVICES="" \
@@ -86,9 +86,9 @@ Add a custom OpenAI-compatible provider to your `opencode.json`:
 {
   "$schema": "https://opencode.ai/config.json",
   "provider": {
-    "inkling": {
+    "tinyloop": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Inkling Local",
+      "name": "TinyLoop Local",
       "options": {
         "baseURL": "http://127.0.0.1:8000/v1",
         "apiKey": "local"

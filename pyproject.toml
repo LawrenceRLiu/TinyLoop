@@ -1,7 +1,7 @@
 [project]
-name = "inference-engine"
+name = "tinyloop"
 version = "0.1.0"
-description = "Add your description here"
+description = "TinyLoop: A custom batch-size-1 local inference engine for Inkling 2 Mini"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -15,8 +15,13 @@ dependencies = [
 ]
 
 [project.scripts]
+tinyloop = "inference_engine:main"
+tinyloop-serve = "inference_engine.server:main"
 inference-engine = "inference_engine:main"
 inkling-serve = "inference_engine.server:main"
+
+[tool.uv.build-backend]
+module-name = "inference_engine"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

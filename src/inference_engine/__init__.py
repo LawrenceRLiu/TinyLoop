@@ -20,7 +20,8 @@ def main():
     )
 
     parser = argparse.ArgumentParser(
-        description="Generate with the pinned Inkling Q4 baseline"
+        prog="tinyloop",
+        description="TinyLoop: batch-size-1 local inference engine for Inkling 2 Mini",
     )
     parser.add_argument("prompt")
     parser.add_argument("--max-tokens", type=int, default=256)

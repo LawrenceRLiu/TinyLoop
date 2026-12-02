@@ -112,11 +112,11 @@ def create_app(
             try:
                 executor.submit(runtime.flush_session_to_disk).result(timeout=30)
             except (OSError, RuntimeError, TimeoutError) as exc:
-                print(f"[inkling-serve] warning: failed to flush session on shutdown: {exc}", file=sys.stderr)
+                print(f"[tinyloop-serve] warning: failed to flush session on shutdown: {exc}", file=sys.stderr)
         if owns_executor:
             executor.shutdown(wait=True)
 
-    app = FastAPI(title="Inkling-2-Mini Local Inference Server", lifespan=lifespan)
+    app = FastAPI(title="TinyLoop — Local Inference Server for Inkling 2 Mini", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -158,7 +158,7 @@ def create_app(
                     "id": cfg.model_id,
                     "object": "model",
                     "created": created_ts,
-                    "owned_by": "inkling",
+                    "owned_by": "tinyloop",
                     "max_model_len": runtime.max_ctx,
                     "context_window": runtime.max_ctx,
                 }
@@ -461,7 +461,7 @@ def create_app(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="inkling-serve",
+        prog="tinyloop-serve",
         description=(
             "OpenAI-compatible BS=1 local inference server for Inkling-2-Mini "
             "(defaults to the standardized 256K deployment profile)."
@@ -629,7 +629,7 @@ def main(argv: list[str] | None = None) -> None:
         deviations.append(f"--execution={cfg.execution}")
     if deviations:
         print(
-            f"[inkling-serve] Non-default profile overrides active: {', '.join(deviations)}",
+            f"[tinyloop-serve] Non-default profile overrides active: {', '.join(deviations)}",
             file=sys.stderr,
         )
 
@@ -646,7 +646,7 @@ def main(argv: list[str] | None = None) -> None:
         disk_cache_dir=cfg.disk_cache_dir,
         disk_cache_gb=cfg.disk_cache_gb,
     )
-    print("[inkling-serve] Startup resource check:")
+    print("[tinyloop-serve] Startup resource check:")
     for line in est.summary_lines():
         print(f"  {line}")
     try:
@@ -688,12 +688,12 @@ def main(argv: list[str] | None = None) -> None:
             disk_cache_gb=cfg.disk_cache_gb,
         )
 
-    print("[inkling-serve] Loading Inkling-2-Mini runtime...")
+    print("[tinyloop-serve] Loading Inkling-2-Mini runtime...")
     runtime = gpu_executor.submit(_init_runtime).result()
 
     startup_info: dict[str, Any] = {}
     if not cfg.skip_warmup:
-        print("[inkling-serve] Warming CUDA graphs & reserving GPU KV headroom...")
+        print("[tinyloop-serve] Warming CUDA graphs & reserving GPU KV headroom...")
         try:
             startup_info = gpu_executor.submit(warmup_and_hold_gpu_pools, runtime, est).result()
         except MemoryError as exc:
@@ -701,14 +701,14 @@ def main(argv: list[str] | None = None) -> None:
             print(f"\nERROR: {exc}", file=sys.stderr)
             sys.exit(1)
         print(
-            f"[inkling-serve] Ready! GPU reserved={startup_info['gpu_reserved_mib']:.0f} MiB, "
+            f"[tinyloop-serve] Ready! GPU reserved={startup_info['gpu_reserved_mib']:.0f} MiB, "
             f"free={startup_info['gpu_free_mib']:.0f} MiB, KV verified={startup_info['kv_verified_mib']:.0f} MiB"
         )
     else:
-        print("[inkling-serve] Ready (warmup skipped)!")
+        print("[tinyloop-serve] Ready (warmup skipped)!")
 
     app = create_app(runtime, cfg, startup_info=startup_info, gpu_executor=gpu_executor)
-    print(f"[inkling-serve] Serving OpenAI API on http://{cfg.host}:{cfg.port}/v1 (model={cfg.model_id})")
+    print(f"[tinyloop-serve] Serving OpenAI API on http://{cfg.host}:{cfg.port}/v1 (model={cfg.model_id})")
     try:
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
     finally:
